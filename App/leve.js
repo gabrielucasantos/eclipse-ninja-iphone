@@ -77,11 +77,16 @@
     },
   });
 
-  // Memória do Ruffle (WebAssembly), enviada ao app a cada 2 s. Só o número sai da página.
+  // Memória do Ruffle (WebAssembly), enviada ao app a cada 2 s. Só os números saem da página.
+  // `mb` é a reservada (o WebAssembly nunca devolve); `uso` e `texturas` são o que o jogo ocupa agora.
   let memoria = null;
+  let funcoes = {};
   const guardar = (resultado) => {
     const instancia = resultado.instance || resultado;
-    if (instancia.exports && instancia.exports.memory) memoria = instancia.exports.memory;
+    if (instancia.exports && instancia.exports.memory) {
+      memoria = instancia.exports.memory;
+      funcoes = instancia.exports;
+    }
     return resultado;
   };
   for (const nome of ["instantiate", "instantiateStreaming"]) {
@@ -89,9 +94,12 @@
     if (original) WebAssembly[nome] = (...args) => original.apply(WebAssembly, args).then(guardar);
   }
   window.eclipseMemoria = () => (memoria ? Math.round(memoria.buffer.byteLength / 1048576) : 0);
+  const emMB = (nome) => (funcoes[nome] ? Math.round((funcoes[nome]() >>> 0) / 1048576) : 0);
   setInterval(() => {
+    const uso = emMB("ruffle_live_bytes");
+    const texturas = emMB("ruffle_texture_bytes");
     const canal = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.memoria;
-    if (canal) canal.postMessage({ mb: window.eclipseMemoria(), motor });
+    if (canal) canal.postMessage({ mb: window.eclipseMemoria(), uso, texturas, motor });
     const onde = document.getElementById("onde");
     if (!onde) return;
     let campo = document.getElementById("eclipse-memoria");
@@ -100,6 +108,6 @@
       campo.id = "eclipse-memoria";
       onde.after(campo);
     }
-    campo.textContent = `Memória: ${window.eclipseMemoria()} MB (motor ${motor})`;
+    campo.textContent = `Memória: ${uso} MB em uso, ${window.eclipseMemoria()} MB reservados, ${texturas} MB de imagens (motor ${motor})`;
   }, 2000);
 })();

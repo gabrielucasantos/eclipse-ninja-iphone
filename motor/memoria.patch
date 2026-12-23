@@ -1,5 +1,42 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 7139e907..c04f93e5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -208,6 +208,8 @@ inherits = "release"
+ 
+ [profile.web-wasm-extensions]
+ inherits = "release"
++lto = "fat"
++codegen-units = 1
+ 
+ [profile.ci]
+ inherits = "release"
+diff --git a/core/common/src/tag_utils.rs b/core/common/src/tag_utils.rs
+index 369c5cc3..b75eccd0 100644
+--- a/core/common/src/tag_utils.rs
++++ b/core/common/src/tag_utils.rs
+@@ -1,6 +1,6 @@
+ use crate::sandbox::SandboxType;
+ 
+-use gc_arena::{Collect, Gc, GcWeak, Mutation};
++use gc_arena::{Collect, Finalization, Gc, GcWeak, Mutation};
+ use std::fmt::{Debug, Formatter};
+ use std::hash::{Hash, Hasher};
+ use std::ops::Deref;
+@@ -31,6 +31,11 @@ impl<'gc> SwfMovie<'gc> {
+     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+         std::ptr::eq(this.as_ptr(), other.as_ptr())
+     }
++
++    /// Whether nothing reaches this movie, once the arena is fully marked.
++    pub fn is_dead(self, fc: &Finalization<'gc>) -> bool {
++        Gc::is_dead(fc, self.0)
++    }
+ }
+ 
+ impl Deref for SwfMovie<'_> {
 diff --git a/core/src/avm2.rs b/core/src/avm2.rs
-index b500c9c..9a7c4e8 100644
+index b500c9c0..9a7c4e89 100644
 --- a/core/src/avm2.rs
 +++ b/core/src/avm2.rs
 @@ -417,6 +417,21 @@ impl<'gc> Avm2<'gc> {
@@ -24,8 +61,26 @@ index b500c9c..9a7c4e8 100644
      /// Dispatch an event on all objects in the current execution list.
      ///
      /// `on_type` specifies a class or interface constructor whose instances,
+diff --git a/core/src/avm2/class.rs b/core/src/avm2/class.rs
+index 438da116..41007f4d 100644
+--- a/core/src/avm2/class.rs
++++ b/core/src/avm2/class.rs
+@@ -101,6 +101,13 @@ enum ClassLink<'gc> {
+ #[collect(no_drop)]
+ pub struct Class<'gc>(Gc<'gc, ClassData<'gc>>);
+ 
++impl<'gc> Class<'gc> {
++    /// Whether nothing reaches this class, once the arena is fully marked.
++    pub fn is_dead(self, fc: &gc_arena::Finalization<'gc>) -> bool {
++        Gc::is_dead(fc, self.0)
++    }
++}
++
+ /// A loaded ABC Class which can be used to construct objects with.
+ #[derive(Collect)]
+ #[collect(no_drop)]
 diff --git a/core/src/avm2/globals/flash/display/loader.rs b/core/src/avm2/globals/flash/display/loader.rs
-index d9f22f1..7788fa4 100644
+index d9f22f16..66e2ee92 100644
 --- a/core/src/avm2/globals/flash/display/loader.rs
 +++ b/core/src/avm2/globals/flash/display/loader.rs
 @@ -15,7 +15,7 @@ use crate::avm2::object::LoaderStream;
@@ -37,7 +92,7 @@ index d9f22f1..7788fa4 100644
  use crate::avm2_stub_method;
  use crate::backend::navigator::{NavigationMethod, Request};
  use crate::config::NetworkingAccessMode;
-@@ -343,6 +343,32 @@ pub fn unload_and_stop<'gc>(
+@@ -343,6 +343,31 @@ pub fn unload_and_stop<'gc>(
      this: Value<'gc>,
      args: FunctionArgs<'_, 'gc>,
  ) -> Result<Value<'gc>, Error<'gc>> {
@@ -60,8 +115,7 @@ index d9f22f1..7788fa4 100644
 +
 +    if let Some(movie) = loaded_movie {
 +        let root = *activation.context.root_swf;
-+        if !SwfMovie::ptr_eq(&movie, &root)
-+            && activation.context.library.release_movie(movie, root)
++        if !SwfMovie::ptr_eq(&movie, &root) && activation.context.library.release_movie(movie, root)
 +        {
 +            Avm2::unregister_broadcast_listeners_of_movie(activation.context, movie);
 +        }
@@ -73,7 +127,7 @@ index d9f22f1..7788fa4 100644
 +    Ok(Value::Undefined)
  }
 diff --git a/core/src/avm2/globals/flash/system/System.as b/core/src/avm2/globals/flash/system/System.as
-index 45f4e53..f459e98 100644
+index 45f4e530..f459e982 100644
 --- a/core/src/avm2/globals/flash/system/System.as
 +++ b/core/src/avm2/globals/flash/system/System.as
 @@ -4,7 +4,7 @@ package flash.system {
@@ -86,7 +140,7 @@ index 45f4e53..f459e98 100644
          public static function pauseForGCIfCollectionImminent(imminence:Number = 0.75):void {
              stub_method("flash.system.System", "pauseForGCIfCollectionImminent");
 diff --git a/core/src/avm2/globals/flash/system/system.rs b/core/src/avm2/globals/flash/system/system.rs
-index 8576305..93c224c 100644
+index 85763058..93c224c1 100644
 --- a/core/src/avm2/globals/flash/system/system.rs
 +++ b/core/src/avm2/globals/flash/system/system.rs
 @@ -31,6 +31,16 @@ pub fn set_clipboard<'gc>(
@@ -106,8 +160,205 @@ index 8576305..93c224c 100644
  pub fn exit<'gc>(
      activation: &mut Activation<'_, 'gc>,
      _this: Value<'gc>,
+diff --git a/core/src/avm2/object/sound_object.rs b/core/src/avm2/object/sound_object.rs
+index c9f50d31..83064adc 100644
+--- a/core/src/avm2/object/sound_object.rs
++++ b/core/src/avm2/object/sound_object.rs
+@@ -165,6 +165,10 @@ impl<'gc> SoundObject<'gc> {
+     }
+ 
+     pub fn set_sound(self, context: &mut UpdateContext<'gc>, sound: SoundHandle) {
++        context
++            .library
++            .track_sound(SoundObjectWeak(Gc::downgrade(self.0)), sound);
++
+         let mut sound_data =
+             unlock!(Gc::write(context.gc(), self.0), SoundObjectData, sound_data).borrow_mut();
+ 
+diff --git a/core/src/backend/audio.rs b/core/src/backend/audio.rs
+index cd3d0a15..3fb5f55e 100644
+--- a/core/src/backend/audio.rs
++++ b/core/src/backend/audio.rs
+@@ -101,6 +101,10 @@ pub trait AudioBackend: Any {
+     /// Registers an sound embedded in an SWF.
+     fn register_sound(&mut self, swf_sound: &swf::Sound) -> Result<SoundHandle, RegisterError>;
+ 
++    /// Frees the data of a sound that can't be started anymore.
++    /// Instances that are already playing are not affected.
++    fn unregister_sound(&mut self, sound: SoundHandle);
++
+     /// Registers MP3 audio from an external source.
+     fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError>;
+ 
+@@ -254,6 +258,10 @@ impl AudioBackend for NullAudioBackend {
+         }))
+     }
+ 
++    fn unregister_sound(&mut self, sound: SoundHandle) {
++        self.sounds.remove(sound);
++    }
++
+     fn register_mp3(&mut self, _data: &[u8]) -> Result<SoundHandle, DecodeError> {
+         Ok(self.sounds.insert(NullSound {
+             size: 0,
+diff --git a/core/src/backend/audio/decoders.rs b/core/src/backend/audio/decoders.rs
+index 380df739..0f8d0594 100644
+--- a/core/src/backend/audio/decoders.rs
++++ b/core/src/backend/audio/decoders.rs
+@@ -43,6 +43,9 @@ pub enum Error {
+ 
+     #[error("Too many sounds are playing")]
+     TooManySounds,
++
++    #[error("The sound is no longer registered")]
++    UnregisteredSound,
+ }
+ 
+ /// An audio decoder. Can be used as an `Iterator` to return stereo sample frames.
+diff --git a/core/src/backend/audio/mixer.rs b/core/src/backend/audio/mixer.rs
+index 67eac572..252930b9 100644
+--- a/core/src/backend/audio/mixer.rs
++++ b/core/src/backend/audio/mixer.rs
+@@ -531,6 +531,11 @@ impl AudioMixer {
+         Ok(self.sounds.insert(sound))
+     }
+ 
++    /// Forgets a registered sound. Instances that are already playing are not affected.
++    pub fn unregister_sound(&mut self, sound: SoundHandle) {
++        self.sounds.remove(sound);
++    }
++
+     /// Registers an external MP3 with the audio mixer.
+     #[cfg(feature = "mp3")]
+     pub fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
+@@ -583,7 +588,10 @@ impl AudioMixer {
+         sound_handle: SoundHandle,
+         settings: &swf::SoundInfo,
+     ) -> Result<SoundInstanceHandle, DecodeError> {
+-        let sound = &self.sounds[sound_handle];
++        let sound = self
++            .sounds
++            .get(sound_handle)
++            .ok_or(DecodeError::UnregisteredSound)?;
+         let data = Cursor::new(ArcAsRef(Arc::clone(&sound.data)));
+         // Create a stream that decodes and resamples the sound.
+         let stream = if sound.skip_sample_frames == 0
+@@ -1074,6 +1082,11 @@ macro_rules! impl_audio_mixer_backend {
+             self.$mixer.register_sound(swf_sound)
+         }
+ 
++        #[inline]
++        fn unregister_sound(&mut self, sound: SoundHandle) {
++            self.$mixer.unregister_sound(sound)
++        }
++
+         #[inline]
+         fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
+             self.$mixer.register_mp3(data)
+diff --git a/core/src/bitmap/bitmap_data.rs b/core/src/bitmap/bitmap_data.rs
+index 851671aa..a657eadc 100644
+--- a/core/src/bitmap/bitmap_data.rs
++++ b/core/src/bitmap/bitmap_data.rs
+@@ -386,6 +386,10 @@ pub struct BitmapRawData<'gc> {
+     #[collect(require_static)]
+     bitmap_handle: Option<BitmapHandle>,
+ 
++    /// Accounts for the memory used by `bitmap_handle`.
++    #[collect(require_static)]
++    texture_memory: Option<crate::heap::TextureMemory>,
++
+     /// The AVM2 side of this `BitmapData`.
+     ///
+     /// AVM1 cannot retrieve `BitmapData` back from the display object tree, so
+@@ -482,6 +486,7 @@ mod wrapper {
+                     transparency: false,
+                     disposed: true,
+                     bitmap_handle: None,
++                    texture_memory: None,
+                     avm2_object: None,
+                     display_objects: vec![],
+                     dirty_state: DirtyState::Clean,
+@@ -505,6 +510,7 @@ mod wrapper {
+                 transparency: data.transparency,
+                 disposed: data.disposed,
+                 bitmap_handle: None,
++                texture_memory: None,
+                 avm2_object: None,
+                 display_objects: vec![],
+                 // We have no GPU texture, so there's no need to mark as dirty
+@@ -741,6 +747,7 @@ impl<'gc> BitmapRawData<'gc> {
+             transparency,
+             disposed: false,
+             bitmap_handle: None,
++            texture_memory: None,
+             avm2_object: None,
+             display_objects: vec![],
+             dirty_state: DirtyState::Clean,
+@@ -761,6 +768,7 @@ impl<'gc> BitmapRawData<'gc> {
+             height,
+             transparency,
+             bitmap_handle: None,
++            texture_memory: None,
+             avm2_object: None,
+             disposed: false,
+             dirty_state: DirtyState::Clean,
+@@ -779,6 +787,7 @@ impl<'gc> BitmapRawData<'gc> {
+         self.height = 0;
+         self.pixels = Vec::new(); // free the CPU pixel buffer
+         self.bitmap_handle = None;
++        self.texture_memory = None;
+         // There's no longer a handle to update
+         self.dirty_state = DirtyState::Clean;
+         self.disposed = true;
+@@ -802,6 +811,7 @@ impl<'gc> BitmapRawData<'gc> {
+         if let Ok(ref handle) = bitmap_handle {
+             self.dirty_state = DirtyState::Clean;
+             self.bitmap_handle = Some(handle.clone());
++            self.texture_memory = Some(crate::heap::TextureMemory::new(self.width, self.height));
+         }
+         bitmap_handle
+     }
+diff --git a/core/src/character.rs b/core/src/character.rs
+index 3780cd41..6fd9b33b 100644
+--- a/core/src/character.rs
++++ b/core/src/character.rs
+@@ -6,6 +6,7 @@ use crate::display_object::{
+     Avm1Button, Avm2Button, BitmapClass, EditText, Graphic, MorphShape, MovieClip, Text, Video,
+ };
+ use crate::font::Font;
++use crate::heap::TextureMemory;
+ use crate::tag_utils::SwfSlice;
+ use gc_arena::barrier::unlock;
+ use gc_arena::lock::Lock;
+@@ -39,7 +40,7 @@ pub struct BitmapCharacter<'gc> {
+     compressed: CompressedBitmap,
+     /// A lazily constructed GPU handle, used when performing fills with this bitmap
+     #[collect(require_static)]
+-    handle: OnceCell<BitmapHandle>,
++    handle: OnceCell<(BitmapHandle, TextureMemory)>,
+     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
+     /// a `Bitmap` displayobject.
+     avm2_class: Lock<BitmapClass<'gc>>,
+@@ -71,13 +72,14 @@ impl<'gc> BitmapCharacter<'gc> {
+         backend: &mut dyn RenderBackend,
+     ) -> Result<BitmapHandle, RenderError> {
+         // FIXME - use `OnceCell::get_or_try_init` when stabilized.
+-        if let Some(handle) = self.handle.get() {
++        if let Some((handle, _)) = self.handle.get() {
+             return Ok(handle.clone());
+         }
+         let decoded = self.compressed.decode()?;
++        let memory = TextureMemory::new(decoded.width(), decoded.height());
+         let new_handle = backend.register_bitmap(decoded)?;
+-        // FIXME - do we ever want to release this handle, to avoid taking up GPU memory?
+-        self.handle.set(new_handle.clone()).unwrap();
++        // The handle is released along with the library of the movie.
++        self.handle.set((new_handle.clone(), memory)).unwrap();
+         Ok(new_handle)
+     }
+ }
 diff --git a/core/src/context.rs b/core/src/context.rs
-index 8b02cb5..935256a 100644
+index 8b02cb56..935256a1 100644
 --- a/core/src/context.rs
 +++ b/core/src/context.rs
 @@ -98,6 +98,9 @@ pub struct UpdateContext<'gc> {
@@ -122,14 +373,16 @@ index 8b02cb5..935256a 100644
  
 diff --git a/core/src/heap.rs b/core/src/heap.rs
 new file mode 100644
-index 0000000..5e34533
+index 00000000..d8cf031d
 --- /dev/null
 +++ b/core/src/heap.rs
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,87 @@
 +//! Counts the bytes currently allocated, so the player can tell when garbage piles up.
 +//!
 +//! The size of the WebAssembly memory is no substitute: it never shrinks, so garbage that refills
 +//! space freed by an earlier collection would go unnoticed.
++
++use std::sync::atomic::{AtomicUsize, Ordering};
 +
 +#[cfg(target_family = "wasm")]
 +mod counting {
@@ -184,42 +437,224 @@ index 0000000..5e34533
 +    #[cfg(not(target_family = "wasm"))]
 +    return 0;
 +}
++
++static TEXTURES: AtomicUsize = AtomicUsize::new(0);
++
++/// Accounts for the texture memory of a bitmap for as long as this value exists.
++///
++/// Textures live outside of the WebAssembly memory, so `live_bytes` can't see them.
++#[derive(Debug)]
++pub struct TextureMemory(usize);
++
++impl TextureMemory {
++    pub fn new(width: u32, height: u32) -> Self {
++        let bytes = width as usize * height as usize * 4;
++        TEXTURES.fetch_add(bytes, Ordering::Relaxed);
++        Self(bytes)
++    }
++}
++
++impl Drop for TextureMemory {
++    fn drop(&mut self) {
++        TEXTURES.fetch_sub(self.0, Ordering::Relaxed);
++    }
++}
++
++/// Approximate bytes used by the textures of bitmaps.
++pub fn texture_bytes() -> usize {
++    TEXTURES.load(Ordering::Relaxed)
++}
 diff --git a/core/src/lib.rs b/core/src/lib.rs
-index 25758f8..71398b0 100644
+index 25758f83..289a2222 100644
 --- a/core/src/lib.rs
 +++ b/core/src/lib.rs
 @@ -28,6 +28,7 @@ pub mod focus_tracker;
  pub mod font;
  mod frame_lifecycle;
  pub mod fte;
-+mod heap;
++pub mod heap;
  mod html;
  mod input;
  mod library;
 diff --git a/core/src/library.rs b/core/src/library.rs
-index 8954fb2..17f7783 100644
+index 8954fb23..0aaf9510 100644
 --- a/core/src/library.rs
 +++ b/core/src/library.rs
-@@ -85,6 +85,12 @@ impl<'gc> Avm2ClassRegistry<'gc> {
+@@ -1,4 +1,5 @@
+ use crate::avm1::{PropertyMap as Avm1PropertyMap, PropertyMap};
++use crate::avm2::object::SoundObjectWeak;
+ use crate::avm2::{Class as Avm2Class, Domain as Avm2Domain};
+ use crate::backend::audio::SoundHandle;
+ use crate::character::Character;
+@@ -6,7 +7,7 @@ use crate::display_object::{Bitmap, DisplayObject, Graphic, MorphShape, Text};
+ use crate::font::{Font, FontDescriptor, FontLike, FontQuery, FontType};
+ use crate::string::AvmString;
+ use crate::tag_utils::{SwfMovie, SwfSlice};
+-use gc_arena::{Collect, Mutation};
++use gc_arena::{Collect, Finalization, Mutation};
+ use ruffle_render::backend::RenderBackend;
+ use ruffle_render::bitmap::BitmapHandle;
+ use ruffle_wstr::{WStr, WString};
+@@ -15,7 +16,89 @@ use swf::CharacterId;
+ use crate::backend::ui::{FontDefinition, UiBackend};
+ use crate::font::DefaultFont;
+ use fnv::{FnvHashMap, FnvHashSet};
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
++use std::hash::Hash;
++
++/// A map whose entries keep their value alive only while something else keeps their key alive.
++///
++/// This only holds for collections done through `Player::collect_unreachable_movies`, as it takes
++/// several marking passes; any other collection treats every entry as reachable.
++struct EphemeronMap<K, V>(HashMap<K, Ephemeron<V>>);
++
++struct Ephemeron<V> {
++    value: V,
++    /// Always `true`, except between `begin_collection` and `remove_unreachable`.
++    reachable: bool,
++}
++
++// SAFETY: Every entry is traced, except for those with `reachable` unset. The flag is only unset
++// during `Player::collect_unreachable_movies`, which removes these entries before sweeping.
++unsafe impl<'gc, K: Collect<'gc>, V: Collect<'gc>> Collect<'gc> for EphemeronMap<K, V> {
++    fn trace<T: gc_arena::collect::Trace<'gc>>(&self, cc: &mut T) {
++        for (key, entry) in &self.0 {
++            if entry.reachable {
++                cc.trace(key);
++                cc.trace(&entry.value);
++            }
++        }
++    }
++}
++
++impl<K: Copy + Eq + Hash, V> EphemeronMap<K, V> {
++    fn new() -> Self {
++        Self(HashMap::new())
++    }
++
++    fn get(&self, key: &K) -> Option<&V> {
++        self.0.get(key).map(|entry| &entry.value)
++    }
++
++    fn get_or_insert_with(&mut self, key: K, value: impl FnOnce() -> V) -> &mut V {
++        let entry = self.0.entry(key).or_insert_with(|| Ephemeron {
++            value: value(),
++            reachable: true,
++        });
++        &mut entry.value
++    }
++
++    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
++        self.0.iter().map(|(key, entry)| (key, &entry.value))
++    }
++
++    fn remove(&mut self, key: &K) -> Option<V> {
++        self.0.remove(key).map(|entry| entry.value)
++    }
++
++    fn retain(&mut self, f: impl Fn(&V) -> bool) {
++        self.0.retain(|_, entry| f(&entry.value));
++    }
++
++    fn begin_collection(&mut self) {
++        for entry in self.0.values_mut() {
++            entry.reachable = false;
++        }
++    }
++
++    /// Flags the entries whose key was reached. Returns whether there were any new ones, which
++    /// have to be traced before looking again.
++    fn find_reachable(&mut self, is_dead: impl Fn(K) -> bool) -> bool {
++        let mut found = false;
++        for (key, entry) in &mut self.0 {
++            if !entry.reachable && !is_dead(*key) {
++                entry.reachable = true;
++                found = true;
++            }
++        }
++        found
++    }
++
++    fn remove_unreachable(&mut self) -> Vec<V> {
++        self.0
++            .extract_if(|_, entry| !entry.reachable)
++            .map(|(_, entry)| entry.value)
++            .collect()
++    }
++}
+ 
+ #[derive(Clone, Collect)]
+ #[collect(no_drop)]
+@@ -28,7 +111,7 @@ struct MovieSymbol<'gc>(SwfMovie<'gc>, CharacterId);
+ pub struct Avm2ClassRegistry<'gc> {
+     /// A list of AVM2 class objects and the character IDs they are expected to
+     /// instantiate.
+-    class_map: HashMap<Avm2Class<'gc>, MovieSymbol<'gc>>,
++    class_map: EphemeronMap<Avm2Class<'gc>, MovieSymbol<'gc>>,
+ }
+ 
+ impl Default for Avm2ClassRegistry<'_> {
+@@ -40,7 +123,7 @@ impl Default for Avm2ClassRegistry<'_> {
+ impl<'gc> Avm2ClassRegistry<'gc> {
+     pub fn new() -> Self {
+         Self {
+-            class_map: HashMap::new(),
++            class_map: EphemeronMap::new(),
          }
-         self.class_map.insert(class_def, MovieSymbol(movie, symbol));
      }
+ 
+@@ -83,7 +166,14 @@ impl<'gc> Avm2ClassRegistry<'gc> {
+             // instantiates the clip on the timeline.
+             return;
+         }
+-        self.class_map.insert(class_def, MovieSymbol(movie, symbol));
++        self.class_map
++            .get_or_insert_with(class_def, || MovieSymbol(movie, symbol));
++    }
 +
 +    /// Forget every class associated with a symbol of the given movie.
 +    fn release_movie(&mut self, movie: SwfMovie<'gc>) {
 +        self.class_map
-+            .retain(|_, MovieSymbol(symbol_movie, _)| !SwfMovie::ptr_eq(symbol_movie, &movie));
-+    }
++            .retain(|MovieSymbol(symbol_movie, _)| !SwfMovie::ptr_eq(symbol_movie, &movie));
+     }
  }
  
- /// Symbol library for a single given SWF.
-@@ -377,26 +383,54 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
+@@ -98,6 +188,9 @@ pub struct MovieLibrary<'gc> {
+     jpeg_tables: Option<SwfSlice>,
+     fonts: FontMap<'gc>,
+     avm2_domain: Option<Avm2Domain<'gc>>,
++    /// The sounds among `characters`.
++    #[collect(require_static)]
++    sounds: Vec<SoundHandle>,
+ }
+ 
+ impl<'gc> MovieLibrary<'gc> {
+@@ -110,6 +203,7 @@ impl<'gc> MovieLibrary<'gc> {
+             jpeg_tables: None,
+             fonts: Default::default(),
+             avm2_domain: None,
++            sounds: Vec::new(),
+         }
+     }
+ 
+@@ -122,6 +216,9 @@ impl<'gc> MovieLibrary<'gc> {
+                 if let Character::Font(font) = character {
+                     self.fonts.register(font);
+                 }
++                if let Character::Sound(sound) = character {
++                    self.sounds.push(sound);
++                }
+                 e.insert(character);
+                 true
+             }
+@@ -377,25 +474,53 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
  
  #[derive(Collect)]
  #[collect(no_drop)]
 -struct MovieLibraries<'gc>(HashMap<SwfMovie<'gc>, MovieLibrary<'gc>>);
 +struct MovieLibraries<'gc>(
-+    HashMap<SwfMovie<'gc>, MovieLibrary<'gc>>,
++    EphemeronMap<SwfMovie<'gc>, MovieLibrary<'gc>>,
 +    /// Empty library handed out for movies that were released while some object still refers to
 +    /// them. Only present once a movie has been released.
 +    Option<MovieLibrary<'gc>>,
@@ -228,7 +663,7 @@ index 8954fb2..17f7783 100644
  impl<'gc> MovieLibraries<'gc> {
      fn new() -> Self {
 -        Self(HashMap::new())
-+        Self(HashMap::new(), None)
++        Self(EphemeronMap::new(), None)
      }
  
      fn get(&self, key: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
@@ -241,7 +676,7 @@ index 8954fb2..17f7783 100644
 -            .entry(movie)
 -            .or_insert_with(|| MovieLibrary::new(movie))
 +        let fallback_domain = self.1.as_ref().and_then(|l| l.try_avm2_domain());
-+        self.0.entry(movie).or_insert_with(|| {
++        self.0.get_or_insert_with(movie, || {
 +            let mut library = MovieLibrary::new(movie);
 +            library.avm2_domain = fallback_domain;
 +            library
@@ -249,63 +684,197 @@ index 8954fb2..17f7783 100644
      }
  
      fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
-         self.0.keys().copied()
-     }
+-        self.0.keys().copied()
++        self.0.iter().map(|(movie, _)| *movie)
++    }
 +
 +    /// Removes a movie, but only if no other movie shares its application domain: classes in a
 +    /// shared domain can still be instantiated after the movie that defined them is unloaded.
-+    fn release(&mut self, movie: SwfMovie<'gc>, root: SwfMovie<'gc>) -> bool {
++    fn release(&mut self, movie: SwfMovie<'gc>, root: SwfMovie<'gc>) -> Option<MovieLibrary<'gc>> {
 +        let Some(domain) = self.0.get(&movie).and_then(|l| l.try_avm2_domain()) else {
-+            return false;
++            return None;
 +        };
 +        let shared = self.0.iter().any(|(other, library)| {
 +            !SwfMovie::ptr_eq(other, &movie) && library.try_avm2_domain() == Some(domain)
 +        });
 +        if shared {
-+            return false;
++            return None;
 +        }
 +        if self.1.is_none() {
 +            let mut fallback = MovieLibrary::new(root);
 +            fallback.avm2_domain = self.0.get(&root).and_then(|l| l.try_avm2_domain());
 +            self.1 = Some(fallback);
 +        }
-+        self.0.remove(&movie).is_some()
-+    }
++        self.0.remove(&movie)
+     }
  }
  
- /// Symbol library for multiple movies.
-@@ -458,6 +492,16 @@ impl<'gc> Library<'gc> {
+@@ -430,8 +555,19 @@ pub struct Library<'gc> {
+     /// A list of the symbols associated with specific AVM2 constructor
+     /// prototypes.
+     avm2_class_registry: Avm2ClassRegistry<'gc>,
++
++    /// Every AVM2 `Sound` with data, to know when that data is no longer needed.
++    sound_objects: Vec<(SoundObjectWeak<'gc>, TrackedSound)>,
++
++    /// Sounds of AVM2 movies that were released, but may still be used by a `Sound`.
++    #[collect(require_static)]
++    released_sounds: Vec<SoundHandle>,
+ }
+ 
++#[derive(Clone, Copy, Collect)]
++#[collect(require_static)]
++struct TrackedSound(SoundHandle);
++
+ impl<'gc> Library<'gc> {
+     pub fn empty() -> Self {
+         Self {
+@@ -443,6 +579,8 @@ impl<'gc> Library<'gc> {
+             default_font_names: Default::default(),
+             default_font_cache: Default::default(),
+             avm2_class_registry: Default::default(),
++            sound_objects: Vec::new(),
++            released_sounds: Vec::new(),
+         }
+     }
+ 
+@@ -458,6 +596,71 @@ impl<'gc> Library<'gc> {
          self.movie_libraries.known_movies()
      }
  
 +    /// Drops the symbols of a movie unloaded with `Loader.unloadAndStop`, so that its data can be
 +    /// garbage collected. Returns `false` if the movie had to be kept.
 +    pub fn release_movie(&mut self, movie: SwfMovie<'gc>, root: SwfMovie<'gc>) -> bool {
-+        let released = self.movie_libraries.release(movie, root);
-+        if released {
-+            self.avm2_class_registry.release_movie(movie);
++        let Some(library) = self.movie_libraries.release(movie, root) else {
++            return false;
++        };
++        self.avm2_class_registry.release_movie(movie);
++        if movie.is_action_script_3() {
++            self.released_sounds.extend(library.sounds);
 +        }
-+        released
++        true
++    }
++
++    pub fn track_sound(&mut self, object: SoundObjectWeak<'gc>, sound: SoundHandle) {
++        self.sound_objects.push((object, TrackedSound(sound)));
++    }
++
++    /// Stops keeping movies alive, until the end of the current collection.
++    ///
++    /// The collector must be asleep, and has to run `continue_collection` whenever it's done
++    /// marking, until that returns `Some`. Nothing else may use the arena in between.
++    pub fn begin_collection(&mut self) {
++        self.movie_libraries.0.begin_collection();
++        self.avm2_class_registry.class_map.begin_collection();
++    }
++
++    /// Finds the movies still in use. If this returns `None`, more marking is needed.
++    /// Otherwise every movie out of use was removed, and the returned sounds can be freed.
++    pub fn continue_collection(&mut self, fc: &Finalization<'gc>) -> Option<Vec<SoundHandle>> {
++        let movies = &mut self.movie_libraries.0;
++        let classes = &mut self.avm2_class_registry.class_map;
++
++        let found_movies = movies.find_reachable(|movie| movie.is_dead(fc));
++        // An object of a class with a symbol needs the library of the movie with that symbol.
++        let found_classes = classes.find_reachable(|class| class.is_dead(fc));
++        if found_movies || found_classes {
++            return None;
++        }
++
++        classes.remove_unreachable();
++        let mut unused = std::mem::take(&mut self.released_sounds);
++        for library in movies.remove_unreachable() {
++            // AVM1 sound objects aren't tracked, so keep whatever they could be using.
++            if library.swf.is_action_script_3() {
++                unused.extend(library.sounds);
++            }
++        }
++
++        let mut used: HashSet<SoundHandle> = HashSet::new();
++        for (_, library) in movies.iter() {
++            used.extend(&library.sounds);
++        }
++        self.sound_objects.retain(|(object, sound)| {
++            if object.0.is_dead(fc) {
++                unused.push(sound.0);
++                false
++            } else {
++                used.insert(sound.0);
++                true
++            }
++        });
++        unused.retain(|sound| !used.contains(sound));
++        Some(unused)
 +    }
 +
      /// Returns the default Font implementations behind the built in names (ie `_sans`)
      pub fn default_font(
          &mut self,
+diff --git a/core/src/loader.rs b/core/src/loader.rs
+index bb2c6afa..4c48bda0 100644
+--- a/core/src/loader.rs
++++ b/core/src/loader.rs
+@@ -495,9 +495,15 @@ impl<'gc> LoadManager<'gc> {
+         }
+         let handles: Vec<_> = context.load_manager.0.iter().map(|(h, _)| h).collect();
+         for handle in handles {
+-            if let Some(MovieLoader { target_clip, .. }) = context.load_manager.get_loader(handle)
+-                && let Some(movie) = target_clip.as_movie_clip()
+-                && movie.try_fire_loaderinfo_events(context)
++            let Some(loader) = context.load_manager.get_loader(handle) else {
++                continue;
++            };
++            let has_no_more_events = loader.has_no_more_avm2_events();
++            if has_no_more_events
++                || loader
++                    .target_clip
++                    .as_movie_clip()
++                    .is_some_and(|movie| movie.try_fire_loaderinfo_events(context))
+             {
+                 context.load_manager.remove_loader(handle)
+             }
+@@ -2248,6 +2254,25 @@ impl<'gc> MovieLoader<'gc> {
+         Ok(())
+     }
+ 
++    /// Whether this AVM2 load is over, with no 'init' or 'complete' event left to fire. Such a
++    /// loader must be removed, as it keeps the loaded content alive.
++    fn has_no_more_avm2_events(&self) -> bool {
++        let MovieLoaderVMData::Avm2 { loader_info, .. } = self.vm_data else {
++            return false;
++        };
++        if !matches!(self.loader_status, LoaderStatus::Succeeded) {
++            return false;
++        }
++        match loader_info.loader_stream() {
++            // The events of an image were already fired by `movie_loader_complete`.
++            LoaderStream::Swf(movie, content) => {
++                Some(movie) != self.movie || content.as_movie_clip().is_none()
++            }
++            // The content was unloaded in the meantime.
++            LoaderStream::NotYetLoaded(..) => true,
++        }
++    }
++
+     /// Report a movie loader error to script code.
+     ///
+     /// This is an associated function because we cannot borrow both the update
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff4450..c45ce37 100644
+index 2ff44500..c3c5d900 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
-@@ -339,6 +339,9 @@ pub struct Player {
+@@ -339,6 +339,10 @@ pub struct Player {
  
      run_state: RunState,
      needs_render: bool,
 +    needs_gc: bool,
 +    last_full_gc: Option<Instant>,
 +    live_after_full_gc: usize,
++    textures_after_full_gc: usize,
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2332,6 +2335,7 @@ impl Player {
+@@ -2332,6 +2336,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -313,7 +882,7 @@ index 2ff4450..c45ce37 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2423,10 +2427,40 @@ impl Player {
+@@ -2423,10 +2428,66 @@ impl Player {
  
          // GC
          self.gc_arena.borrow_mut().collect_debt();
@@ -327,9 +896,12 @@ index 2ff4450..c45ce37 100644
 +    /// one, or when the memory in use has grown noticeably since the last one.
 +    fn collect_large_memory(&mut self) {
 +        const GROWTH: usize = 48 * 1024 * 1024;
++        const TEXTURE_GROWTH: usize = 96 * 1024 * 1024;
 +        const INTERVAL: Duration = Duration::from_secs(3);
 +
-+        let grew = crate::heap::live_bytes().saturating_sub(self.live_after_full_gc) >= GROWTH;
++        let grew = crate::heap::live_bytes().saturating_sub(self.live_after_full_gc) >= GROWTH
++            || crate::heap::texture_bytes().saturating_sub(self.textures_after_full_gc)
++                >= TEXTURE_GROWTH;
 +        let requested = self.needs_gc
 +            && self
 +                .last_full_gc
@@ -339,28 +911,146 @@ index 2ff4450..c45ce37 100644
 +        }
 +
 +        self.needs_gc = false;
-+        {
-+            // A cycle in progress may have marked objects that died since; finish it and start over.
-+            let mut arena = self.gc_arena.borrow_mut();
-+            if arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
-+                arena.finish_cycle();
-+            }
++        self.collect_unreachable_movies();
++        self.live_after_full_gc = crate::heap::live_bytes();
++        self.textures_after_full_gc = crate::heap::texture_bytes();
++        self.last_full_gc = Some(Instant::now());
++    }
++
++    /// Runs a full collection that also frees the movies, images and sounds that only the library
++    /// refers to. Content often drops a `Loader` without calling `unloadAndStop`.
++    fn collect_unreachable_movies(&mut self) {
++        let mut arena = self.gc_arena.borrow_mut();
++        // A cycle in progress may have marked objects that died since; finish it and start over.
++        if arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
 +            arena.finish_cycle();
 +        }
-+        self.live_after_full_gc = crate::heap::live_bytes();
-+        self.last_full_gc = Some(Instant::now());
++
++        arena.mutate(|mc, root| root.data.borrow_mut(mc).library.begin_collection());
++        let unused_sounds = loop {
++            let marked = arena
++                .finish_marking()
++                .expect("The arena can't be sweeping, since it was asleep");
++            // Borrowing the root data mutably also makes the next pass trace the library again.
++            if let Some(sounds) =
++                marked.finalize(|fc, root| root.data.borrow_mut(fc).library.continue_collection(fc))
++            {
++                break sounds;
++            }
++        };
++        arena.finish_cycle();
++        drop(arena);
++
++        for sound in unused_sounds {
++            self.audio.unregister_sound(sound);
++        }
 +    }
 +
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3161,9 @@ impl PlayerBuilder {
+@@ -3127,6 +3188,10 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
 +                needs_gc: false,
 +                last_full_gc: None,
 +                live_after_full_gc: 0,
++                textures_after_full_gc: 0,
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
+@@ -3379,3 +3444,70 @@ mod frame_pacing_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::backend::audio::SoundHandle;
++    use crate::character::Character;
++    use crate::display_object::MovieClip;
++    use crate::tag_utils::SwfMovieData;
++
++    fn add_movie<'gc>(context: &mut UpdateContext<'gc>) -> (SwfMovie<'gc>, SoundHandle) {
++        // An empty movie, with the ActionScript 3 bit set in its FileAttributes tag.
++        let swf = b"FWS\x14\x15\0\0\0\0\0\x18\x01\0\x44\x11\x08\0\0\0\0\0";
++        let movie = SwfMovieData::from_data(swf, "file:///".into(), None, None).unwrap();
++        assert!(movie.is_action_script_3());
++        let movie = SwfMovie::new(context.gc(), movie);
++        let sound = context.audio.register_mp3(&[]).unwrap();
++        context
++            .library
++            .library_for_movie_mut(movie)
++            .register_character(1, Character::Sound(sound));
++        (movie, sound)
++    }
++
++    #[test]
++    fn frees_only_unreachable_movies() {
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++
++        let (dropped, kept, nested) = player.mutate_with_update_context(|context| {
++            let (_, dropped) = add_movie(context);
++            let (movie, kept) = add_movie(context);
++            let (inner, nested) = add_movie(context);
++            // `movie` is in use, and `inner` only through a character of `movie`.
++            let clip = MovieClip::new(inner, context.gc());
++            context
++                .library
++                .library_for_movie_mut(movie)
++                .register_character(2, Character::MovieClip(clip));
++            let clip = MovieClip::new(movie, context.gc());
++            context.post_frame_callbacks.push(PostFrameCallback {
++                callback: Box::new(|_, _| {}),
++                data: clip.into(),
++            });
++            (dropped, kept, nested)
++        });
++        let movies = |player: &mut Player| {
++            player.mutate_with_update_context(|context| context.library.known_movies().count())
++        };
++        let before = movies(&mut player);
++
++        // Regular collections must not free anything from the library.
++        player.gc_arena.borrow_mut().finish_cycle();
++        assert_eq!(movies(&mut player), before);
++
++        player.collect_unreachable_movies();
++        assert_eq!(movies(&mut player), before - 1);
++        assert!(player.audio.get_sound_duration(dropped).is_none());
++        assert!(player.audio.get_sound_duration(kept).is_some());
++        assert!(player.audio.get_sound_duration(nested).is_some());
++
++        player.mutate_with_update_context(|context| context.post_frame_callbacks.clear());
++        player.collect_unreachable_movies();
++        assert_eq!(movies(&mut player), before - 3);
++        assert!(player.audio.get_sound_duration(kept).is_none());
++        assert!(player.audio.get_sound_duration(nested).is_none());
++    }
++}
+diff --git a/web/src/lib.rs b/web/src/lib.rs
+index 10e85cb3..3cda7c5d 100644
+--- a/web/src/lib.rs
++++ b/web/src/lib.rs
+@@ -245,6 +245,18 @@ pub enum DeviceFontRenderer {
+     Canvas,
+ }
+ 
++/// Bytes in use within the WebAssembly memory, which itself never shrinks.
++#[unsafe(no_mangle)]
++pub extern "C" fn ruffle_live_bytes() -> usize {
++    ruffle_core::heap::live_bytes()
++}
++
++/// Approximate bytes used by the textures of bitmaps.
++#[unsafe(no_mangle)]
++pub extern "C" fn ruffle_texture_bytes() -> usize {
++    ruffle_core::heap::texture_bytes()
++}
++
+ #[wasm_bindgen]
+ impl RuffleHandle {
+     /// Stream an arbitrary movie file from (presumably) the Internet.

@@ -44,7 +44,9 @@ final class JogoViewController: UIViewController, WKNavigationDelegate, WKScript
     private var web: WKWebView!
     private var inicio = Date()
     private var memoria = 0
-    private var pico = 0
+    private var uso = 0
+    private var texturas = 0
+    private var picoTexturas = 0
     private var motor = "?"
 
     override var prefersStatusBarHidden: Bool { true }
@@ -96,7 +98,9 @@ final class JogoViewController: UIViewController, WKNavigationDelegate, WKScript
     private func abrir() {
         inicio = Date()
         memoria = 0
-        pico = 0
+        uso = 0
+        texturas = 0
+        picoTexturas = 0
         web.load(URLRequest(url: endereco))
     }
 
@@ -104,14 +108,16 @@ final class JogoViewController: UIViewController, WKNavigationDelegate, WKScript
         guard let dados = message.body as? [String: Any], let valor = dados["mb"] as? NSNumber else { return }
         memoria = valor.intValue
         motor = dados["motor"] as? String ?? "?"
-        pico = max(pico, memoria)
+        uso = (dados["uso"] as? NSNumber)?.intValue ?? 0
+        texturas = (dados["texturas"] as? NSNumber)?.intValue ?? 0
+        picoTexturas = max(picoTexturas, texturas)
     }
 
     // O iOS encerrou a página: em vez de voltar calado ao login, mostra os números da queda.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         let minutos = Int(Date().timeIntervalSince(inicio) / 60)
         avisar("O iOS fechou o jogo",
-               "Tempo aberto: \(minutos) min\nMemória do jogo: \(memoria) MB\nPico: \(pico) MB\nMotor: \(motor)\n\nTire um print desta tela.")
+               "Tempo aberto: \(minutos) min\nMemória em uso: \(uso) MB\nReservada: \(memoria) MB\nImagens: \(texturas) MB (pico \(picoTexturas) MB)\nMotor: \(motor)\n\nTire um print desta tela.")
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

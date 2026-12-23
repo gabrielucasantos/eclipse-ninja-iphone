@@ -59,6 +59,11 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/saida"
           cp packages/selfhosted/dist/ruffle.js "$GITHUB_WORKSPACE/saida/motor.js"
           cp packages/selfhosted/dist/ruffle_web_bg.*.wasm "$GITHUB_WORKSPACE/saida/motor.wasm"
+          node -e '
+            const m = new WebAssembly.Module(require("fs").readFileSync(process.env.GITHUB_WORKSPACE + "/saida/motor.wasm"));
+            const nomes = WebAssembly.Module.exports(m).map((e) => e.name);
+            for (const n of ["memory", "ruffle_live_bytes", "ruffle_texture_bytes"])
+              if (!nomes.includes(n)) throw new Error("falta " + n + " no motor");'
       - uses: actions/upload-artifact@v4
         with:
           name: motor
