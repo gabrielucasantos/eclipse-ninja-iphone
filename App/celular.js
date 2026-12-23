@@ -15,6 +15,7 @@
   const DENSIDADE_MAXIMA = 1;
   const LARGURA_MINIMA = 1020;
   const ALTURA_MINIMA = 600;
+  const FOLGA = 12;
 
   // Precisa valer antes de o Ruffle ser carregado (jogo.js só o carrega ao abrir o jogo).
   const densidade = Math.min(window.devicePixelRatio || 1, DENSIDADE_MAXIMA);
@@ -34,6 +35,7 @@
   estilo.textContent = `
     .moldura { grid-template-rows: minmax(0, 1fr); touch-action: none; overscroll-behavior: none;
       -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    .moldura { padding-bottom: 8px; }
     .moldura .palco { overflow: hidden; }
     .moldura .barra { display: none; position: absolute; top: 0; left: 0; right: 0; z-index: 2; padding-left: 4.5rem; }
     .moldura.com-barra .barra { display: flex; }
@@ -59,7 +61,8 @@
     if (!moldura.hidden) {
       // A proporção da janela não muda com o zoom, então serve de base mesmo com a página já ajustada.
       const proporcao = window.innerWidth / window.innerHeight;
-      const largura = Math.ceil(Math.max(LARGURA_MINIMA, ALTURA_MINIMA * proporcao));
+      // FOLGA: sobra um pouco de altura para a borda da tela não cortar a barra de baixo do jogo.
+      const largura = Math.ceil(Math.max(LARGURA_MINIMA, (ALTURA_MINIMA + FOLGA) * proporcao));
       conteudo = `width=${largura}, user-scalable=no`;
     }
     if (viewport.content !== conteudo) viewport.content = conteudo;

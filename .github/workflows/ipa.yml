@@ -5,11 +5,73 @@ on:
 permissions:
   contents: read
 jobs:
+  motor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - id: pronto
+        uses: actions/cache@v4
+        with:
+          path: saida
+          key: motor-${{ hashFiles('motor/memoria.patch') }}
+      - if: steps.pronto.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ruffle-rs/ruffle
+          ref: nightly-2026-12-17
+          path: ruffle
+      - if: steps.pronto.outputs.cache-hit != 'true'
+        run: git -C ruffle apply --verbose ../motor/memoria.patch
+      - if: steps.pronto.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - if: steps.pronto.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ruffle
+          cache-on-failure: true
+      - if: steps.pronto.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - if: steps.pronto.outputs.cache-hit != 'true'
+        name: Ferramentas
+        run: |
+          set -euo pipefail
+          mkdir -p ferramentas && cd ferramentas
+          curl -sSfL https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.127/wasm-bindgen-0.2.127-x86_64-unknown-linux-musl.tar.gz | tar xz --strip-components=1
+          curl -sSfL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar xz --strip-components=1
+          echo "$PWD" >> "$GITHUB_PATH"
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+      - if: steps.pronto.outputs.cache-hit != 'true'
+        name: Compilar o Ruffle
+        working-directory: ruffle/web
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build --workspace=ruffle-core
+          npm run build --workspace=ruffle-selfhosted
+          ls -l packages/selfhosted/dist
+          mkdir -p "$GITHUB_WORKSPACE/saida"
+          cp packages/selfhosted/dist/ruffle.js "$GITHUB_WORKSPACE/saida/motor.js"
+          cp packages/selfhosted/dist/ruffle_web_bg.*.wasm "$GITHUB_WORKSPACE/saida/motor.wasm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: motor
+          path: saida
+          if-no-files-found: error
   ipa:
+    needs: motor
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: motor
+          path: saida
       - name: Compilar
         run: |
           set -euo pipefail
@@ -18,7 +80,7 @@ jobs:
           xcrun -sdk iphoneos swiftc -O -swift-version 5 -parse-as-library \
             -target arm64-apple-ios16.0 -module-name EclipseNinja \
             App/App.swift -o "$APP/EclipseNinja"
-          cp App/Info.plist App/leve.js App/celular.js "$APP/"
+          cp App/Info.plist App/leve.js App/celular.js saida/motor.js saida/motor.wasm "$APP/"
           plutil -lint "$APP/Info.plist"
           codesign --force --sign - "$APP"
           zip -qry EclipseNinja.ipa Payload

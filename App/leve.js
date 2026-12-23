@@ -31,6 +31,42 @@
       return fonte;
     };
   }
+  // Troca o Ruffle do site pelo corrigido que vem no app (menos memória). Se algo falhar antes de ele
+  // assumir, o do site é carregado normalmente.
+  let motor = "site";
+  const inserir = Node.prototype.appendChild;
+  Node.prototype.appendChild = function (no) {
+    if (no instanceof HTMLScriptElement && /\/ruffle\.js$/.test(no.src) && window.eclipseMotor) {
+      const iniciar = window.eclipseMotor;
+      window.eclipseMotor = null; // libera o texto do motor depois de usado
+      try {
+        iniciar();
+        motor = "corrigido";
+        queueMicrotask(() => no.onload && no.onload());
+        return no;
+      } catch (falha) {
+        console.error("[Eclipse] Motor do app falhou; usando o do site.", falha);
+      }
+    }
+    return inserir.call(this, no);
+  };
+  function decodificar(texto) {
+    if (Uint8Array.fromBase64) return Uint8Array.fromBase64(texto);
+    const bruto = atob(texto);
+    const bytes = new Uint8Array(bruto.length);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = bruto.charCodeAt(i);
+    return bytes;
+  }
+  const buscar = window.fetch.bind(window);
+  window.fetch = async (entrada, init) => {
+    const endereco = String((entrada && entrada.url) || entrada);
+    if (motor === "corrigido" && /\/ruffle_web_bg\.[^/]*\.wasm$/.test(endereco)) {
+      const bytes = decodificar(await window.webkit.messageHandlers.motor.postMessage("wasm"));
+      return new Response(bytes, { headers: { "Content-Type": "application/wasm", "Content-Length": bytes.length } });
+    }
+    return buscar(entrada, init);
+  };
+
   let atual;
   Object.defineProperty(window, "RufflePlayer", {
     configurable: true,
@@ -55,6 +91,15 @@
   window.eclipseMemoria = () => (memoria ? Math.round(memoria.buffer.byteLength / 1048576) : 0);
   setInterval(() => {
     const canal = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.memoria;
-    if (canal) canal.postMessage(window.eclipseMemoria());
+    if (canal) canal.postMessage({ mb: window.eclipseMemoria(), motor });
+    const onde = document.getElementById("onde");
+    if (!onde) return;
+    let campo = document.getElementById("eclipse-memoria");
+    if (!campo) {
+      campo = document.createElement("span");
+      campo.id = "eclipse-memoria";
+      onde.after(campo);
+    }
+    campo.textContent = `Memória: ${window.eclipseMemoria()} MB (motor ${motor})`;
   }, 2000);
 })();

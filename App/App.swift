@@ -27,11 +27,25 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
+/// Entrega à página o Ruffle corrigido que vem dentro do app (a página só aceita arquivos do próprio site).
+final class MotorHandler: NSObject, WKScriptMessageHandlerWithReply {
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
+        guard let url = Bundle.main.url(forResource: "motor", withExtension: "wasm"),
+              let dados = try? Data(contentsOf: url) else {
+            replyHandler(nil, "motor.wasm ausente")
+            return
+        }
+        replyHandler(dados.base64EncodedString(), nil)
+    }
+}
+
 final class JogoViewController: UIViewController, WKNavigationDelegate, WKScriptMessageHandler {
     private var web: WKWebView!
     private var inicio = Date()
     private var memoria = 0
     private var pico = 0
+    private var motor = "?"
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -47,6 +61,8 @@ final class JogoViewController: UIViewController, WKNavigationDelegate, WKScript
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.add(self, name: "memoria")
+        config.userContentController.addScriptMessageHandler(MotorHandler(), contentWorld: .page, name: "motor")
+        incluir("motor", .atDocumentStart, em: config) { "window.eclipseMotor = function () {\n\($0)\n};" }
         incluir("leve", .atDocumentStart, em: config)
         incluir("celular", .atDocumentEnd, em: config)
 
@@ -67,13 +83,14 @@ final class JogoViewController: UIViewController, WKNavigationDelegate, WKScript
         abrir()
     }
 
-    private func incluir(_ nome: String, _ momento: WKUserScriptInjectionTime, em config: WKWebViewConfiguration) {
+    private func incluir(_ nome: String, _ momento: WKUserScriptInjectionTime, em config: WKWebViewConfiguration,
+                         ajustar: (String) -> String = { $0 }) {
         guard let url = Bundle.main.url(forResource: nome, withExtension: "js"),
               let codigo = try? String(contentsOf: url, encoding: .utf8) else {
             fatalError("Falta o arquivo \(nome).js no app")
         }
         config.userContentController.addUserScript(
-            WKUserScript(source: codigo, injectionTime: momento, forMainFrameOnly: true))
+            WKUserScript(source: ajustar(codigo), injectionTime: momento, forMainFrameOnly: true))
     }
 
     private func abrir() {
@@ -84,8 +101,9 @@ final class JogoViewController: UIViewController, WKNavigationDelegate, WKScript
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let valor = message.body as? NSNumber else { return }
+        guard let dados = message.body as? [String: Any], let valor = dados["mb"] as? NSNumber else { return }
         memoria = valor.intValue
+        motor = dados["motor"] as? String ?? "?"
         pico = max(pico, memoria)
     }
 
@@ -93,7 +111,7 @@ final class JogoViewController: UIViewController, WKNavigationDelegate, WKScript
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         let minutos = Int(Date().timeIntervalSince(inicio) / 60)
         avisar("O iOS fechou o jogo",
-               "Tempo aberto: \(minutos) min\nMemória do jogo: \(memoria) MB\nPico: \(pico) MB\n\nTire um print desta tela.")
+               "Tempo aberto: \(minutos) min\nMemória do jogo: \(memoria) MB\nPico: \(pico) MB\nMotor: \(motor)\n\nTire um print desta tela.")
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
