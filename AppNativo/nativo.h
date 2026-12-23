@@ -8,8 +8,9 @@ typedef struct {
     uint64_t antecipado, antecipado_total, antecipado_falhas;
     uint64_t som_segundos;
     uint64_t logica, desenho, limpeza;
+    uint64_t trocas_ms, eventos_ms, fora_da_tela_ms, coleta_ms, trocas, fora_da_tela;
     uint32_t som_pico, pontos;
-    bool antecipando, antecipando_tudo;
+    bool antecipando, antecipando_tudo, em_luta;
 } Numeros;
 
 bool en_preparar(const char *pasta, const char *registro);

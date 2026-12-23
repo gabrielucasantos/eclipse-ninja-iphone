@@ -287,7 +287,8 @@ pub struct Jogo {
     tamanho: Tamanho,
     /// Quanto o palco está maior que `tamanho`, para caber uma janela alta, ou menor, na luta.
     afastado: f64,
-    em_luta: bool,
+    pub em_luta: bool,
+    carregando: bool,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
     proposta: f64,
     voltas: u32,
@@ -301,6 +302,10 @@ const LUTA: &str = "com.tencent.morefun.naruto.plugin.battle.view::BattleView";
 const LARGURA_DA_LUTA: f64 = 1300.0;
 /// Altura mínima do palco para o jogo não cortar nada.
 const ALTURA_MINIMA: f64 = 600.0;
+/// A tela de carregamento, que cobre tudo ao trocar de mapa.
+const CARREGANDO: &str = "ui.loading::FullScreenProgressLoadingUI";
+/// Com menos memória livre que isto, a limpeza não espera a troca de tela.
+const RESERVA: usize = 1500 << 20;
 /// De quantos em quantos quadros da tela ver se uma luta começou ou terminou.
 const INTERVALO_DA_LUTA: u32 = 4;
 /// Além desta altura, os textos ficariam pequenos demais no iPhone.
@@ -323,6 +328,20 @@ fn altura_para(atual: f64, (topo, fundo): (f64, f64)) -> f64 {
 fn altura_da_luta(largura: u32, altura: u32) -> f64 {
     let (largura, altura) = (f64::from(largura), f64::from(altura));
     (altura * LARGURA_DA_LUTA / largura).max(ALTURA_MINIMA).min(altura)
+}
+
+/// Quanta memória o iOS ainda deixa o app usar; `None` onde não há esse limite.
+fn memoria_livre() -> Option<usize> {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn os_proc_available_memory() -> usize;
+        }
+        // SAFETY: função do iOS sem parâmetros, que só lê um número.
+        Some(unsafe { os_proc_available_memory() })
+    }
+    #[cfg(not(target_os = "ios"))]
+    None
 }
 
 /// O jogo tem 30 quadros por segundo. Só conta como lento quando o culpado é o desenho, e não a lógica.
@@ -399,7 +418,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, afastado: 1.0, em_luta: false, proposta: 0.0, voltas: 0 }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, afastado: 1.0, em_luta: false, carregando: false, proposta: 0.0, voltas: 0 }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -411,9 +430,14 @@ impl Jogo {
         self.voltas = self.voltas.wrapping_add(1);
         if !self.de_fundo && self.voltas.is_multiple_of(INTERVALO_DA_LUTA) {
             self.ajustar_a_luta();
+            self.limpar_na_troca_de_tela();
         }
         if !self.de_fundo && self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
             self.enquadrar();
+        }
+        if self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
+            let sobra = memoria_livre().is_none_or(|livre| livre > RESERVA);
+            self.player.lock().unwrap().defer_full_collections(sobra);
         }
         let mut player = self.player.lock().unwrap();
         player.tick(FloatDuration::from_secs(passou.as_secs_f64()));
@@ -490,6 +514,17 @@ impl Jogo {
             self.proposta = 0.0;
             self.afastado = self.altura_normal() / f64::from(self.tamanho.altura);
             self.aplicar_tamanho();
+            self.player.lock().unwrap().collect_at_good_moment();
+        }
+    }
+
+    /// A limpeza de memória para o jogo por um instante, que não se nota enquanto ele troca de mapa.
+    fn limpar_na_troca_de_tela(&mut self) {
+        let mut player = self.player.lock().unwrap();
+        let carregando = player.is_on_stage(CARREGANDO);
+        if carregando != self.carregando {
+            self.carregando = carregando;
+            player.collect_at_good_moment();
         }
     }
 

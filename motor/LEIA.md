@@ -17,6 +17,10 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
   (`nativo/src/video.rs`), e funcionam mesmo sem os metadados no começo do arquivo;
 - `set_smooth_all_bitmaps` suaviza todas as imagens quando a tela é desenhada ampliada (imagem nítida);
 - `set_submissions_paused` segura o trabalho da placa de vídeo em segundo plano, onde o iOS o recusa;
+- `Player::defer_full_collections` segura essa coleta completa enquanto há memória de sobra, e
+  `collect_at_good_moment` a faz nas trocas de tela, quando a parada não se nota;
+- `stats.rs` soma o tempo gasto em cada parte da lógica, para o registro do app;
+- o cadastro das animações fora da tela não percorre mais a lista toda a cada uma criada ou retirada;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.
 

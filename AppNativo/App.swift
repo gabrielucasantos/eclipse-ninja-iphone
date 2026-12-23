@@ -162,6 +162,12 @@ final class Medicao {
         var limpeza: UInt64 = 0
         var pontos: UInt32 = 0
         var minutosNoFundo = 0.0
+        /// Uma linha por minuto, para ver o que muda ao longo da partida. As partes estão em milissegundos.
+        var colunas = "minuto, segundos, quadros, lógica, desenho, limpeza, trocas ms, eventos ms, fora da tela ms, "
+            + "coleta ms, trocas, fora da tela, memória MB, motor MB, imagens MB, pior pausa ms, em luta"
+        var porMinuto: [[Int]] = []
+        /// Pausas de mais de meio segundo: segundo da partida, duração, e quanto dela foi limpeza, lógica e desenho.
+        var pausas: [[Int]] = []
         var terminouBem = false
         var rede = ""
         var som = ""
@@ -174,6 +180,8 @@ final class Medicao {
     private var proxima = 0.0
     private var segundo = (tempo: 0.0, quadros: UInt64(0))
     private var saiu: Double?
+    private var minuto = (comeco: 0.0, piorPausa: 0, numeros: en_numeros())
+    private var antesDoQuadro = en_numeros()
     private var inicioDosNumeros = en_numeros()
 
     init(arquivo: URL) { self.arquivo = arquivo }
@@ -201,6 +209,7 @@ final class Medicao {
         ativo += passou
         // A pausa de abertura não conta como engasgo.
         if ativo > 5 { resumo.piorPausa = max(resumo.piorPausa, Int(passou * 1000)) }
+        anotar(pausa: Int(passou * 1000))
         segundo.tempo += passou
         if segundo.tempo >= 1 {
             let quadros = en_numeros().quadros
@@ -211,6 +220,29 @@ final class Medicao {
             proxima = ativo + 10
             salvar()
         }
+    }
+
+    private func anotar(pausa: Int) {
+        let agora = en_numeros()
+        defer { antesDoQuadro = agora }
+        let desde = { (parte: KeyPath<Numeros, UInt64>, antes: Numeros) -> Int in
+            Int(agora[keyPath: parte]) - Int(antes[keyPath: parte])
+        }
+        minuto.piorPausa = max(minuto.piorPausa, pausa)
+        if ativo > 5, pausa > 500, resumo.pausas.count < 200 {
+            let partes = [\Numeros.limpeza, \.logica, \.desenho].map { desde($0, antesDoQuadro) }
+            resumo.pausas.append([Int(ativo), pausa] + partes)
+        }
+        guard ativo - minuto.comeco >= 60 else { return }
+        let partes: [KeyPath<Numeros, UInt64>] = [
+            \.quadros, \.logica, \.desenho, \.limpeza, \.trocas_ms, \.eventos_ms, \.fora_da_tela_ms, \.coleta_ms, \.trocas,
+        ]
+        var linha = [Int(ativo / 60), Int(ativo - minuto.comeco)]
+        linha += partes.map { desde($0, minuto.numeros) }
+        linha += [Int(agora.fora_da_tela), mb(Self.emUso()), mb(agora.motor), mb(agora.imagens)]
+        linha += [minuto.piorPausa, agora.em_luta ? 1 : 0]
+        resumo.porMinuto.append(linha)
+        minuto = (ativo, 0, agora)
     }
 
     func foiParaOFundo() {

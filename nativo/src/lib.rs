@@ -12,6 +12,7 @@ use arquivos::{Antecipado, Armazem, Publicacao};
 use conta::{SERVIDORES, Sessao};
 use jogo::{Jogo, Tamanho, Toque};
 use ruffle_core::backend::audio::AudioMixerProxy;
+use ruffle_core::stats;
 use ruffle_render::backend::RenderBackend;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
@@ -373,19 +374,29 @@ pub struct Numeros {
     pub logica: u64,
     pub desenho: u64,
     pub limpeza: u64,
+    /// Partes da lógica, em milissegundos: trocas de quadro de animação, código que o jogo roda a cada
+    /// quadro, animações fora da tela e a coleta de memória aos poucos.
+    pub trocas_ms: u64,
+    pub eventos_ms: u64,
+    pub fora_da_tela_ms: u64,
+    pub coleta_ms: u64,
+    pub trocas: u64,
+    /// Animações fora da tela que o motor ainda processa.
+    pub fora_da_tela: u64,
     pub som_pico: u32,
     /// Altura desenhada, em pontos reais; 0 sem a imagem nítida.
     pub pontos: u32,
     pub antecipando: bool,
     pub antecipando_tudo: bool,
+    pub em_luta: bool,
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn en_numeros() -> Numeros {
     let app = app();
     let antecipado = &app.antecipado;
-    let (quadros, logica, desenho, pontos) =
-        com_jogo(|jogo| (jogo.quadros, jogo.logica, jogo.desenho, jogo.pontos())).unwrap_or_default();
+    let (quadros, logica, desenho, pontos, em_luta) =
+        com_jogo(|jogo| (jogo.quadros, jogo.logica, jogo.desenho, jogo.pontos(), jogo.em_luta)).unwrap_or_default();
     Numeros {
         motor: ruffle_core::heap::live_bytes() as u64,
         imagens: ruffle_core::heap::texture_bytes() as u64,
@@ -393,6 +404,12 @@ pub extern "C" fn en_numeros() -> Numeros {
         logica: logica.as_millis() as u64,
         desenho: desenho.as_millis() as u64,
         limpeza: ruffle_core::heap::collection_millis() as u64,
+        trocas_ms: stats::GOTOS.millis(),
+        eventos_ms: stats::ENTER_FRAME.millis(),
+        fora_da_tela_ms: stats::ORPHANS.millis(),
+        coleta_ms: stats::INCREMENTAL_GC.millis(),
+        trocas: stats::GOTOS.count(),
+        fora_da_tela: stats::ORPHAN_COUNT.load(Relaxed),
         pontos,
         baixados: app.armazem.baixados.load(Relaxed),
         do_aparelho: app.armazem.do_aparelho.load(Relaxed),
@@ -403,6 +420,7 @@ pub extern "C" fn en_numeros() -> Numeros {
         som_pico: PICO_DO_SOM.load(Relaxed),
         antecipando: antecipado.ativo.load(Relaxed),
         antecipando_tudo: antecipado.tudo.load(Relaxed),
+        em_luta,
     }
 }
 

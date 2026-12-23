@@ -368,6 +368,34 @@ index 8b02cb56..935256a1 100644
      /// The root SWF file.
      pub root_swf: &'gc mut SwfMovie<'gc>,
  
+diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
+index 560f0c77..3a583633 100644
+--- a/core/src/frame_lifecycle.rs
++++ b/core/src/frame_lifecycle.rs
+@@ -134,6 +134,13 @@ pub fn run_inner_goto_frame<'gc>(
+         return;
+     }
+ 
++    crate::stats::GOTOS.measure(|| run_nested_frame(context, removed_frame_scripts));
++}
++
++fn run_nested_frame<'gc>(
++    context: &mut UpdateContext<'gc>,
++    removed_frame_scripts: &[DisplayObject<'gc>],
++) {
+     let stage = context.stage;
+     let old_phase = *context.frame_phase;
+ 
+@@ -181,7 +188,8 @@ pub fn run_inner_goto_frame<'gc>(
+ pub fn broadcast_frame_entered(context: &mut UpdateContext) {
+     let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
+     let dobject_constr = context.avm2.classes().display_object;
+-    Avm2::broadcast_event(context, enter_frame_evt, dobject_constr);
++    crate::stats::ENTER_FRAME
++        .measure(|| Avm2::broadcast_event(context, enter_frame_evt, dobject_constr));
+ }
+ 
+ /// Broadcast a `frameConstructed` event to all `DisplayObject`s.
 diff --git a/core/src/heap.rs b/core/src/heap.rs
 new file mode 100644
 index 00000000..f72b34d5
@@ -477,7 +505,7 @@ index 00000000..f72b34d5
 +    TEXTURES.load(Ordering::Relaxed)
 +}
 diff --git a/core/src/lib.rs b/core/src/lib.rs
-index 25758f83..289a2222 100644
+index 25758f83..4f5d781f 100644
 --- a/core/src/lib.rs
 +++ b/core/src/lib.rs
 @@ -28,6 +28,7 @@ pub mod focus_tracker;
@@ -488,6 +516,14 @@ index 25758f83..289a2222 100644
  mod html;
  mod input;
  mod library;
+@@ -40,6 +41,7 @@ pub mod pixel_bender;
+ mod player;
+ mod shared_object;
+ pub mod socket;
++pub mod stats;
+ mod streams;
+ pub mod string;
+ mod system_properties;
 diff --git a/core/src/library.rs b/core/src/library.rs
 index 8954fb23..545dae6e 100644
 --- a/core/src/library.rs
@@ -807,8 +843,113 @@ index bb2c6afa..4c48bda0 100644
      /// Report a movie loader error to script code.
      ///
      /// This is an associated function because we cannot borrow both the update
+diff --git a/core/src/orphan_manager.rs b/core/src/orphan_manager.rs
+index 432b31c3..1dbacc23 100644
+--- a/core/src/orphan_manager.rs
++++ b/core/src/orphan_manager.rs
+@@ -2,8 +2,10 @@
+ 
+ use crate::context::UpdateContext;
+ use crate::display_object::{DisplayObject, DisplayObjectWeak, TDisplayObject};
++use fnv::FnvHashSet;
+ use gc_arena::{Collect, Mutation};
+ use std::rc::Rc;
++use std::sync::atomic::Ordering;
+ 
+ /// The list of 'orphan' objects - these objects have no parent,
+ /// so we need to manually run their frames in `run_all_phases_avm2` to match
+@@ -18,6 +20,10 @@ use std::rc::Rc;
+ #[collect(no_drop)]
+ pub struct OrphanManager<'gc> {
+     orphans: Rc<Vec<DisplayObjectWeak<'gc>>>,
++
++    /// The addresses of everything in `orphans`, as looking through a long list for every object
++    /// that is created or removed gets slow.
++    addresses: FnvHashSet<usize>,
+ }
+ 
+ impl<'gc> OrphanManager<'gc> {
+@@ -33,15 +39,22 @@ impl<'gc> OrphanManager<'gc> {
+     pub fn add_orphan_obj(&mut self, dobj: DisplayObject<'gc>) {
+         // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
+         // so the pointers can't overlap by accident.
+-        if self
+-            .orphans
+-            .iter()
+-            .all(|d| !std::ptr::eq(d.as_ptr(), dobj.as_ptr()))
+-        {
++        if self.addresses.insert(dobj.as_ptr() as *const () as usize) {
+             self.orphans_mut().push(dobj.downgrade());
+         }
+     }
+ 
++    /// How many of them haven't been garbage collected.
++    pub fn live_count(&self, mc: &Mutation<'gc>) -> u64 {
++        let live = self.orphans.iter().filter(|d| d.upgrade(mc).is_some());
++        live.count() as u64
++    }
++
++    #[cfg(test)]
++    pub fn is_consistent(&self) -> bool {
++        self.orphans.len() == self.addresses.len()
++    }
++
+     pub fn each_orphan_obj(
+         context: &mut UpdateContext<'gc>,
+         mut f: impl FnMut(DisplayObject<'gc>, &mut UpdateContext<'gc>),
+@@ -52,19 +65,22 @@ impl<'gc> OrphanManager<'gc> {
+         // the iteration in this method.
+         let orphan_objs: Rc<_> = context.orphan_manager.orphans.clone();
+ 
+-        for orphan in orphan_objs.iter() {
+-            if let Some(dobj) = valid_orphan(*orphan, context.gc()) {
+-                f(dobj, context);
++        crate::stats::ORPHANS.measure(|| {
++            for orphan in orphan_objs.iter() {
++                if let Some(dobj) = valid_orphan(*orphan, context.gc()) {
++                    f(dobj, context);
++                }
+             }
+-        }
++        });
+     }
+ 
+     /// Called at the end of `run_all_phases_avm2` - removes any movies
+     /// that have been garbage collected, or are no longer orphans
+     /// (they've since acquired a parent).
+     pub fn cleanup_dead_orphans(&mut self, mc: &Mutation<'gc>) {
++        let mut addresses = std::mem::take(&mut self.addresses);
+         self.orphans_mut().retain(|d| {
+-            if let Some(dobj) = valid_orphan(*d, mc) {
++            let keep = if let Some(dobj) = valid_orphan(*d, mc) {
+                 // All clips that become orphaned (have their parent removed, or start out with no parent)
+                 // get added to the orphan list. However, there's a distinction between clips
+                 // that are removed from a RemoveObject tag, and clips that are removed from ActionScript.
+@@ -88,8 +104,14 @@ impl<'gc> OrphanManager<'gc> {
+                 dobj.placed_by_avm2_script()
+             } else {
+                 false
++            };
++            if !keep {
++                addresses.remove(&(d.as_ptr() as *const () as usize));
+             }
++            keep
+         });
++        self.addresses = addresses;
++        crate::stats::ORPHAN_COUNT.store(self.orphans.len() as u64, Ordering::Relaxed);
+     }
+ }
+ 
+@@ -97,6 +119,7 @@ impl Default for OrphanManager<'_> {
+     fn default() -> Self {
+         Self {
+             orphans: Rc::new(Vec::new()),
++            addresses: Default::default(),
+         }
+     }
+ }
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..a22398cd 100644
+index 2ff44500..db87da92 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -7,7 +7,8 @@ use crate::avm1::Value;
@@ -834,7 +975,15 @@ index 2ff44500..a22398cd 100644
  };
  use crate::events::GamepadButton;
  use crate::events::PlayerNotification;
-@@ -339,6 +340,11 @@ pub struct Player {
+@@ -78,6 +79,7 @@ use std::fmt;
+ use std::ops::{Deref, DerefMut};
+ use std::rc::{Rc, Weak as RcWeak};
+ use std::str::FromStr;
++use std::sync::atomic::Ordering::Relaxed;
+ use std::sync::{Arc, Mutex, Weak};
+ use std::time::Duration;
+ use swf::{Color, Point, Rectangle, Twips};
+@@ -339,6 +341,13 @@ pub struct Player {
  
      run_state: RunState,
      needs_render: bool,
@@ -843,10 +992,12 @@ index 2ff44500..a22398cd 100644
 +    full_gc_duration: Duration,
 +    live_after_full_gc: usize,
 +    textures_after_full_gc: usize,
++    orphans_after_full_gc: u64,
++    defer_full_gc: bool,
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2332,6 +2338,7 @@ impl Player {
+@@ -2332,6 +2341,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -854,10 +1005,12 @@ index 2ff44500..a22398cd 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2423,10 +2430,152 @@ impl Player {
+@@ -2422,11 +2432,198 @@ impl Player {
+         self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
-         self.gc_arena.borrow_mut().collect_debt();
+-        self.gc_arena.borrow_mut().collect_debt();
++        crate::stats::INCREMENTAL_GC.measure(|| self.gc_arena.borrow_mut().collect_debt());
 +        self.collect_large_memory();
  
          rval
@@ -868,17 +1021,20 @@ index 2ff44500..a22398cd 100644
 +    /// one, or when the memory in use has grown noticeably since the last one.
 +    ///
 +    /// The content stands still meanwhile, for longer the more memory is in use. So with more in
-+    /// use, collections get rarer.
++    /// use, collections get rarer, and the app may ask to choose the moment itself.
 +    fn collect_large_memory(&mut self) {
 +        const GROWTH: usize = 48 * 1024 * 1024;
 +        const TEXTURE_GROWTH: usize = 192 * 1024 * 1024;
++
++        if self.defer_full_gc {
++            return;
++        }
++
 +        const INTERVAL: Duration = Duration::from_secs(3);
 +
 +        let growth = GROWTH.max(self.live_after_full_gc / 8);
 +        let interval = INTERVAL.max(self.full_gc_duration * 30);
-+        let grew = crate::heap::live_bytes().saturating_sub(self.live_after_full_gc) >= growth
-+            || crate::heap::texture_bytes().saturating_sub(self.textures_after_full_gc)
-+                >= TEXTURE_GROWTH;
++        let grew = self.memory_grew(growth, TEXTURE_GROWTH);
 +        let requested = self.needs_gc
 +            && self
 +                .last_full_gc
@@ -887,6 +1043,46 @@ index 2ff44500..a22398cd 100644
 +            return;
 +        }
 +
++        self.run_full_collection();
++    }
++
++    /// While on, full collections only happen when `collect_at_good_moment` is called.
++    pub fn defer_full_collections(&mut self, defer: bool) {
++        self.defer_full_gc = defer;
++    }
++
++    /// Runs a full collection if there may be something worth freeing. To be called when a pause
++    /// goes unnoticed, such as during a change of scene.
++    pub fn collect_at_good_moment(&mut self) -> bool {
++        const GROWTH: usize = 32 * 1024 * 1024;
++        /// A change of scene may go through several of these moments.
++        const INTERVAL: Duration = Duration::from_secs(15);
++
++        /// Display objects without a parent keep running their frames until they are collected.
++        const ORPHANS: u64 = 200;
++
++        let orphans = crate::stats::ORPHAN_COUNT.load(Relaxed);
++        let recent = self
++            .last_full_gc
++            .is_some_and(|instant| instant.elapsed() < INTERVAL);
++        let worth = !recent
++            && (self.needs_gc
++                || self.memory_grew(GROWTH, GROWTH)
++                || orphans >= self.orphans_after_full_gc + ORPHANS);
++        if worth {
++            self.run_full_collection();
++        }
++        worth
++    }
++
++    /// Whether the memory in use grew this much since the last full collection.
++    fn memory_grew(&self, bytes: usize, texture_bytes: usize) -> bool {
++        crate::heap::live_bytes().saturating_sub(self.live_after_full_gc) >= bytes
++            || crate::heap::texture_bytes().saturating_sub(self.textures_after_full_gc)
++                >= texture_bytes
++    }
++
++    fn run_full_collection(&mut self) {
 +        self.needs_gc = false;
 +        let start = Instant::now();
 +        self.collect_unreachable_movies();
@@ -894,6 +1090,8 @@ index 2ff44500..a22398cd 100644
 +        crate::heap::add_collection_time(self.full_gc_duration);
 +        self.live_after_full_gc = crate::heap::live_bytes();
 +        self.textures_after_full_gc = crate::heap::texture_bytes();
++        self.orphans_after_full_gc = self
++            .mutate_with_update_context(|context| context.orphan_manager.live_count(context.gc()));
 +        self.last_full_gc = Some(Instant::now());
 +    }
 +
@@ -1007,7 +1205,7 @@ index 2ff44500..a22398cd 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3276,11 @@ impl PlayerBuilder {
+@@ -3127,6 +3324,13 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -1016,10 +1214,12 @@ index 2ff44500..a22398cd 100644
 +                full_gc_duration: Duration::ZERO,
 +                live_after_full_gc: 0,
 +                textures_after_full_gc: 0,
++                orphans_after_full_gc: 0,
++                defer_full_gc: false,
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3533,165 @@ mod frame_pacing_tests {
+@@ -3379,3 +3583,212 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -1129,6 +1329,53 @@ index 2ff44500..a22398cd 100644
 +    }
 +
 +    #[test]
++    fn forgets_collected_orphans() {
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++        let count = |player: &mut Player| {
++            player.mutate_with_update_context(|context| {
++                context.orphan_manager.cleanup_dead_orphans(context.gc());
++                assert!(context.orphan_manager.is_consistent());
++                context.orphan_manager.live_count(context.gc())
++            })
++        };
++        let before = count(&mut player);
++        player.mutate_with_update_context(|context| {
++            let domain = context.avm2.stage_domain();
++            let mut act = crate::avm2::Activation::from_domain(context, domain);
++            let movie = act.caller_movie_or_root();
++            let clip: DisplayObject = MovieClip::new(movie, act.gc()).into();
++            act.context.orphan_manager.add_orphan_obj(clip);
++            act.context.orphan_manager.add_orphan_obj(clip);
++        });
++        assert_eq!(count(&mut player), before + 1);
++        player.run_full_collection();
++        assert_eq!(player.orphans_after_full_gc, before);
++        assert_eq!(count(&mut player), before);
++    }
++
++    #[test]
++    fn waits_for_a_good_moment_to_collect() {
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++        player.run_full_collection();
++        player.last_full_gc = None;
++
++        player.defer_full_collections(true);
++        player.needs_gc = true;
++        player.collect_large_memory();
++        assert!(player.needs_gc && player.last_full_gc.is_none());
++        assert!(player.collect_at_good_moment());
++        assert!(!player.needs_gc && player.last_full_gc.is_some());
++
++        player.defer_full_collections(false);
++        player.last_full_gc = None;
++        player.needs_gc = true;
++        player.collect_large_memory();
++        assert!(!player.needs_gc && player.last_full_gc.is_some());
++    }
++
++    #[test]
 +    fn measures_visible_part_of_window() {
 +        use crate::avm2::{Activation as Act, Value as Avm2Value};
 +
@@ -1185,6 +1432,61 @@ index 2ff44500..a22398cd 100644
 +        assert_eq!(player.tallest_object(WINDOW, "none"), None);
 +    }
 +}
+diff --git a/core/src/stats.rs b/core/src/stats.rs
+new file mode 100644
+index 00000000..6a87ec56
+--- /dev/null
++++ b/core/src/stats.rs
+@@ -0,0 +1,49 @@
++//! Adds up where the time of the content's logic goes, so that an app can tell what slows it down.
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use web_time::Instant;
++
++#[derive(Default)]
++pub struct Timer {
++    nanos: AtomicU64,
++    count: AtomicU64,
++}
++
++impl Timer {
++    const fn new() -> Self {
++        Self {
++            nanos: AtomicU64::new(0),
++            count: AtomicU64::new(0),
++        }
++    }
++
++    pub fn measure<R>(&self, f: impl FnOnce() -> R) -> R {
++        let start = Instant::now();
++        let result = f();
++        let nanos = start.elapsed().as_nanos() as u64;
++        self.nanos.fetch_add(nanos, Relaxed);
++        self.count.fetch_add(1, Relaxed);
++        result
++    }
++
++    pub fn millis(&self) -> u64 {
++        self.nanos.load(Relaxed) / 1_000_000
++    }
++
++    pub fn count(&self) -> u64 {
++        self.count.load(Relaxed)
++    }
++}
++
++/// Gotos that run the frame of the whole stage, and of everything that is off it.
++/// One started by the scripts of another counts in both.
++pub static GOTOS: Timer = Timer::new();
++/// Listeners of `enterFrame`.
++pub static ENTER_FRAME: Timer = Timer::new();
++/// Frames of the display objects without a parent.
++pub static ORPHANS: Timer = Timer::new();
++/// The collector's work in small steps, as opposed to `heap::collection_millis`.
++pub static INCREMENTAL_GC: Timer = Timer::new();
++
++/// How many display objects without a parent there were at the end of the last frame.
++pub static ORPHAN_COUNT: AtomicU64 = AtomicU64::new(0);
 diff --git a/core/src/streams.rs b/core/src/streams.rs
 index 633fc1f0..9c6eb6f2 100644
 --- a/core/src/streams.rs
