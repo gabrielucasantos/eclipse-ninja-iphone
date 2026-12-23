@@ -1,16 +1,17 @@
-//! Login e túnel do jogo: as mesmas rotas que a página do site usa (api.js).
-//! A senha e o cookie ficam só na memória e nunca vão para o registro.
+//! Login e túnel do jogo, do mesmo jeito que o launcher do computador: cada conexão pede um código de
+//! entrada de uso único e se identifica com ele no começo do túnel.
+//! A senha fica só na memória, enquanto o jogo está aberto, e nunca vai para o registro.
 
 use crate::arquivos::ORIGEM;
 use async_channel::{Receiver, Sender};
 use futures::{SinkExt, StreamExt};
-use reqwest::header::{COOKIE, HeaderValue, ORIGIN, SET_COOKIE};
+use reqwest::header::ORIGIN;
 use ruffle_core::socket::{ConnectionState, SocketAction, SocketHandle};
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Clone, Copy)]
 pub struct Servidor {
@@ -48,7 +49,8 @@ fn como_texto(valor: &serde_json::Value) -> String {
 pub struct Sessao {
     pub uin: u32,
     servidor: Servidor,
-    cookie: String,
+    /// Nada na sessão de teste, que abre o jogo sem conta.
+    conta: Option<(String, String)>,
     cliente: reqwest::Client,
 }
 
@@ -58,10 +60,10 @@ async fn ler(resposta: reqwest::Response) -> (u16, Corpo) {
     (status, serde_json::from_slice(&corpo).unwrap_or_default())
 }
 
-fn falha(status: u16, corpo: &Corpo, recusa: &str) -> String {
+fn falha(status: u16, corpo: &Corpo) -> String {
     corpo.mensagem().unwrap_or_else(|| {
         match status {
-            401 => recusa,
+            401 => "Usuário ou senha errados.",
             403 => "O servidor recusou o pedido.",
             429 => "Muitas tentativas. Espere um pouco e tente de novo.",
             _ => "O servidor está fora do ar ou em manutenção.",
@@ -72,78 +74,59 @@ fn falha(status: u16, corpo: &Corpo, recusa: &str) -> String {
 
 const SEM_REDE: &str = "Não deu para falar com o servidor. Confira a sua internet.";
 
+async fn pedir_codigo(
+    cliente: &reqwest::Client,
+    servidor: Servidor,
+    (usuario, senha): &(String, String),
+) -> Result<(u32, String), String> {
+    let formulario = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("usuario", usuario)
+        .append_pair("senha", senha)
+        .finish();
+    let resposta = cliente
+        .post(format!("{ORIGEM}{}/teste/codigo-de-entrada", servidor.prefixo))
+        .header(ORIGIN, ORIGEM)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(formulario)
+        .send()
+        .await
+        .map_err(|_| SEM_REDE)?;
+    let (status, corpo) = ler(resposta).await;
+    if status != 200 {
+        return Err(falha(status, &corpo));
+    }
+    let codigo = como_texto(&corpo.codigo);
+    match corpo.uin() {
+        Some(uin) if !codigo.is_empty() && codigo.is_ascii() => Ok((uin, codigo)),
+        _ => Err("Resposta inesperada do servidor.".into()),
+    }
+}
+
 impl Sessao {
+    /// Confere a conta e descobre o personagem.
     pub async fn entrar(
         cliente: reqwest::Client,
         servidor: Servidor,
-        usuario: &str,
-        senha: &str,
+        usuario: String,
+        senha: String,
     ) -> Result<Self, String> {
-        let raiz = format!("{ORIGEM}{}", servidor.prefixo);
-        let formulario = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("usuario", usuario)
-            .append_pair("senha", senha)
-            .finish();
-        let resposta = cliente
-            .post(format!("{raiz}/teste/codigo-de-entrada"))
-            .header(ORIGIN, ORIGEM)
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(formulario)
-            .send()
-            .await
-            .map_err(|_| SEM_REDE)?;
-        let (status, corpo) = ler(resposta).await;
-        let uin = corpo.uin().filter(|_| status == 200);
-        let Some(uin) = uin else {
-            return Err(falha(status, &corpo, "Usuário ou senha errados."));
-        };
-        let mut entrada = HeaderValue::from_str(&format!("{uin}.{}", como_texto(&corpo.codigo)))
-            .map_err(|_| "Resposta inesperada do servidor.")?;
-        entrada.set_sensitive(true);
-        let resposta = cliente
-            .get(format!("{raiz}/teste/jogo/web/sessao"))
-            .header(ORIGIN, ORIGEM)
-            .header("X-Eclipse-Entrada", entrada)
-            .send()
-            .await
-            .map_err(|_| SEM_REDE)?;
-        let cookie = resposta
-            .headers()
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|valor| valor.to_str().ok()?.split(';').next())
-            .collect::<Vec<_>>()
-            .join("; ");
-        let (status, corpo) = ler(resposta).await;
-        match corpo.uin() {
-            Some(uin) if status == 200 && !cookie.is_empty() => Ok(Self { uin, servidor, cookie, cliente }),
-            _ => Err(falha(status, &corpo, "O servidor recusou a entrada. Tente de novo.")),
-        }
+        let conta = (usuario, senha);
+        let (uin, _) = pedir_codigo(&cliente, servidor, &conta).await?;
+        Ok(Self { uin, servidor, conta: Some(conta), cliente })
     }
 
-    /// Sessão sem conta, só para os testes automáticos: abre o jogo, mas o servidor recusa o túnel.
     pub fn de_teste(cliente: reqwest::Client) -> Self {
-        Self { uin: 1, servidor: SERVIDORES[0], cookie: String::new(), cliente }
+        Self { uin: 1, servidor: SERVIDORES[0], conta: None, cliente }
     }
 
-    /// Renova a sessão, como a página faz a cada 10 minutos.
-    pub async fn renovar(&self) {
-        self.pedir("sessao").await;
-    }
-
-    pub async fn sair(&self) {
-        self.pedir("sair").await;
-    }
-
-    async fn pedir(&self, rota: &str) {
-        let _ = self
-            .cliente
-            .get(format!("{ORIGEM}{}/teste/jogo/web/{rota}", self.servidor.prefixo))
-            .header(ORIGIN, ORIGEM)
-            .header(COOKIE, &self.cookie)
-            .header("X-Eclipse", "1")
-            .send()
-            .await;
+    /// Primeiro pacote do túnel: o personagem em 4 bytes e um código novo.
+    async fn identificacao(&self) -> Result<Vec<u8>, String> {
+        let conta = self.conta.as_ref().ok_or("Sessão de teste, sem conta.")?;
+        let (uin, codigo) = pedir_codigo(&self.cliente, self.servidor, conta).await?;
+        if uin != self.uin {
+            return Err("O personagem associado à conta mudou.".into());
+        }
+        Ok([&uin.to_be_bytes()[..], codigo.as_bytes()].concat())
     }
 }
 
@@ -190,24 +173,27 @@ pub async fn tunel(
     para_o_jogo: Sender<SocketAction>,
 ) {
     let abrir = async {
+        let primeiro = sessao.identificacao().await?;
         let endereco = format!(
-            "{}{}/teste/jogo/web/{}",
+            "{}{}/teste/jogo/{}",
             ORIGEM.replacen("https", "wss", 1),
             sessao.servidor.prefixo,
             porta + sessao.servidor.deslocamento
         );
-        let mut pedido = endereco.into_client_request().map_err(|e| e.to_string())?;
-        pedido.headers_mut().insert("Origin", HeaderValue::from_static(ORIGEM));
-        if let Ok(mut cookie) = HeaderValue::from_str(&sessao.cookie) {
-            cookie.set_sensitive(true);
-            pedido.headers_mut().insert("Cookie", cookie);
-        }
         // Sem atraso de Nagle: os pacotes do jogo são pequenos.
-        tokio_tungstenite::connect_async_with_config(pedido, None, true).await.map_err(|e| e.to_string())
+        let (mut canal, _) = tokio_tungstenite::connect_async_with_config(endereco, None, true)
+            .await
+            .map_err(|e| e.to_string())?;
+        canal.send(Message::binary(primeiro)).await.map_err(|e| e.to_string())?;
+        match canal.next().await {
+            Some(Ok(Message::Binary(dados))) if dados[..] == [1] => Ok(canal),
+            Some(Ok(Message::Close(motivo))) => Err(format!("O servidor recusou a entrada: {motivo:?}")),
+            _ => Err("O servidor não confirmou a entrada.".to_owned()),
+        }
     };
     let limite = limite.max(Duration::from_secs(20));
     let canal = match tokio::time::timeout(limite, abrir).await {
-        Ok(Ok((canal, _))) => canal,
+        Ok(Ok(canal)) => canal,
         falhou => {
             let estado = if let Ok(Err(e)) = falhou {
                 tracing::error!("Túnel da porta {porta}: {e}");

@@ -1,7 +1,8 @@
-//! Prova no computador: abre o jogo sem conta e sem janela, e grava a tela em PNG.
+//! Prova no computador: abre o jogo sem janela e grava a tela em PNG. Com EN_USUARIO, EN_SENHA e EN_SERVIDOR
+//! (0 ou 1) no ambiente, entra na conta e só observa; sem eles, abre sem conta.
 //! Uso: prova <pasta dos arquivos> <pasta das imagens> <segundos>
 
-use nativo::jogo::{Jogo, Toque};
+use nativo::jogo::Jogo;
 use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::target::TextureTarget;
 use ruffle_render_wgpu::wgpu;
@@ -19,7 +20,15 @@ fn main() -> Result<(), String> {
     nativo::registrar_em(&imagens.join("registro.txt"));
     let app = nativo::App::novo(arquivos.into())?;
     let antes = Instant::now();
-    let pronto = app.rede.block_on(app.preparar(app.sessao_de_teste()))?;
+    let variavel = |nome| std::env::var(nome).ok();
+    let sessao = match (variavel("EN_USUARIO"), variavel("EN_SENHA")) {
+        (Some(usuario), Some(senha)) => {
+            let servidor = variavel("EN_SERVIDOR").and_then(|s| s.parse().ok()).unwrap_or(0);
+            app.rede.block_on(app.entrar(servidor, usuario, senha))?
+        }
+        _ => app.sessao_de_teste(),
+    };
+    let pronto = app.rede.block_on(app.preparar(sessao, |feito, total| println!("entrada: {feito} de {total}")))?;
     println!("preparado em {:?}", antes.elapsed());
     let tamanho = (1298, 600);
     let desenho =
@@ -61,8 +70,6 @@ fn main() -> Result<(), String> {
             );
             pior = Duration::ZERO;
             foto += 5;
-            jogo.toque(Toque::Comecou, 649.0, 300.0);
-            jogo.toque(Toque::Terminou, 649.0, 300.0);
         }
         std::thread::sleep(Duration::from_millis(16).saturating_sub(quadro.elapsed()));
     }

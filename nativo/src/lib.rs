@@ -21,6 +21,7 @@ use std::time::Duration;
 use tracing_subscriber::prelude::*;
 
 pub const AMOSTRAS_POR_SEGUNDO: u32 = 44100;
+const SESSAO_DE_TESTE: u32 = 99;
 
 /// Tudo o que é preciso para abrir o jogo.
 pub struct Pronto {
@@ -31,7 +32,7 @@ pub struct Pronto {
 
 enum Fase {
     Parado,
-    Ocupado(&'static str),
+    Ocupado(String),
     Falhou(String),
     Pronto(Box<Pronto>),
 }
@@ -48,7 +49,7 @@ static APP: OnceLock<App> = OnceLock::new();
 static SOM: Mutex<Option<AudioMixerProxy>> = Mutex::new(None);
 
 thread_local! {
-    static JOGO: RefCell<Option<(Jogo, Arc<Sessao>)>> = const { RefCell::new(None) };
+    static JOGO: RefCell<Option<Jogo>> = const { RefCell::new(None) };
 }
 
 impl App {
@@ -69,12 +70,19 @@ impl App {
         Ok(Self { rede, cliente, armazem, antecipado: Arc::default(), fase: Mutex::new(Fase::Parado) })
     }
 
-    pub async fn preparar(&self, sessao: Sessao) -> Result<Pronto, String> {
+    pub async fn preparar(&self, sessao: Sessao, avisar: impl Fn(u64, u64)) -> Result<Pronto, String> {
         let publicacao = Arc::new(Publicacao::abrir(self.armazem.clone()).await?);
         let fontes = publicacao.fontes().await?;
+        publicacao.preparar_entrada(avisar).await?;
         Ok(Pronto { publicacao, sessao: Arc::new(sessao), fontes })
     }
 
+    pub async fn entrar(&self, servidor: usize, usuario: String, senha: String) -> Result<Sessao, String> {
+        let servidor = SERVIDORES.get(servidor).ok_or("Servidor desconhecido.")?;
+        Sessao::entrar(self.cliente.clone(), *servidor, usuario, senha).await
+    }
+
+    /// Sem conta, só para as provas automáticas: abre o jogo, mas não conecta.
     pub fn sessao_de_teste(&self) -> Sessao {
         Sessao::de_teste(self.cliente.clone())
     }
@@ -127,7 +135,7 @@ unsafe fn ler(texto: *const c_char) -> String {
 }
 
 fn com_jogo<R>(f: impl FnOnce(&mut Jogo) -> R) -> Option<R> {
-    JOGO.with_borrow_mut(|jogo| jogo.as_mut().map(|(jogo, _)| f(jogo)))
+    JOGO.with_borrow_mut(|jogo| jogo.as_mut().map(f))
 }
 
 /// Primeira chamada. `pasta` guarda os arquivos do jogo; `registro` é o arquivo de erros.
@@ -146,23 +154,32 @@ pub unsafe extern "C" fn en_preparar(pasta: *const c_char, registro: *const c_ch
     }
 }
 
-/// Entra na conta e prepara os arquivos; o andamento sai em `en_estado`. Servidor 0 ou 1; outro
-/// número abre a sessão de teste, sem conta.
+/// Entra na conta e prepara os arquivos; o andamento sai em `en_estado`. Servidor 0 ou 1, ou
+/// `SESSAO_DE_TESTE`.
 /// # Safety
 /// Os dois textos devem ser textos C válidos.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn en_entrar(servidor: u32, usuario: *const c_char, senha: *const c_char) {
     let (usuario, senha) = unsafe { (ler(usuario), ler(senha)) };
     let app = app();
-    app.dizer(Fase::Ocupado("Entrando na conta…"));
+    app.dizer(Fase::Ocupado("Entrando na conta…".into()));
     app.rede.spawn(async move {
         let resultado = async {
-            let sessao = match SERVIDORES.get(servidor as usize) {
-                Some(servidor) => Sessao::entrar(app.cliente.clone(), *servidor, &usuario, &senha).await?,
-                None => app.sessao_de_teste(),
+            let sessao = if servidor == SESSAO_DE_TESTE {
+                app.sessao_de_teste()
+            } else {
+                app.entrar(servidor as usize, usuario, senha).await?
             };
-            app.dizer(Fase::Ocupado("Conferindo a versão do jogo…"));
-            app.preparar(sessao).await
+            app.dizer(Fase::Ocupado("Conferindo a versão do jogo…".into()));
+            app.preparar(sessao, |feito, total| {
+                let mb = |bytes: u64| bytes as f64 / 1e6;
+                app.dizer(Fase::Ocupado(format!(
+                    "Baixando o necessário para entrar: {:.1} de {:.1} MB. Só na primeira vez.",
+                    mb(feito),
+                    mb(total)
+                )));
+            })
+            .await
         };
         app.dizer(match resultado.await {
             Ok(pronto) => Fase::Pronto(Box::new(pronto)),
@@ -177,7 +194,7 @@ pub extern "C" fn en_estado() -> *mut c_char {
     let app = app();
     let (fase, texto) = match &*app.fase.lock().unwrap() {
         Fase::Parado => ("parado", String::new()),
-        Fase::Ocupado(texto) => ("ocupado", (*texto).to_owned()),
+        Fase::Ocupado(texto) => ("ocupado", texto.clone()),
         Fase::Falhou(texto) => ("falhou", texto.clone()),
         Fase::Pronto(_) => ("pronto", String::new()),
     };
@@ -232,17 +249,9 @@ pub fn abrir(desenho: Box<dyn RenderBackend>, tamanho: (u32, u32)) -> Result<(),
     };
     let Pronto { publicacao, sessao, fontes } = *pronto;
     let (jogo, som) =
-        Jogo::abrir(app.rede.handle().clone(), publicacao, sessao.clone(), fontes, desenho, tamanho)?;
+        Jogo::abrir(app.rede.handle().clone(), publicacao, sessao, fontes, desenho, tamanho)?;
     *SOM.lock().unwrap() = Some(som);
-    let fraca = Arc::downgrade(&sessao);
-    app.rede.spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(600)).await;
-            let Some(sessao) = fraca.upgrade() else { break };
-            sessao.renovar().await;
-        }
-    });
-    JOGO.set(Some((jogo, sessao)));
+    JOGO.set(Some(jogo));
     Ok(())
 }
 
@@ -256,14 +265,11 @@ pub extern "C" fn en_quadro() -> *mut c_char {
     motivo.flatten().map_or(std::ptr::null_mut(), |motivo| devolver(motivo.to_owned()))
 }
 
-/// Fecha o jogo, solta a memória dele e encerra a sessão no servidor.
+/// Fecha o jogo e solta a memória dele; as conexões se encerram junto.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_fechar() {
     *SOM.lock().unwrap() = None;
-    if let Some((jogo, sessao)) = JOGO.take() {
-        drop(jogo);
-        app().rede.spawn(async move { sessao.sair().await });
-    }
+    JOGO.take();
 }
 
 #[unsafe(no_mangle)]

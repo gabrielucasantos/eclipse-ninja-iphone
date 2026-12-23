@@ -1,12 +1,13 @@
 //! Arquivos do jogo: lê a publicação do site e guarda cada objeto dentro do app, com o sha256 conferido.
 //! As regras de caminho são as mesmas de tradutor.js e manifesto.js, do site.
 
+use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -129,6 +130,8 @@ pub struct Armazem {
     pasta: PathBuf,
     cliente: reqwest::Client,
     vagas: tokio::sync::Semaphore,
+    /// Downloads em andamento: quem pede o mesmo arquivo espera o primeiro terminar.
+    andamento: Mutex<HashMap<Hash, Weak<tokio::sync::Mutex<()>>>>,
     pub baixados: AtomicU64,
     pub do_aparelho: AtomicU64,
 }
@@ -139,6 +142,7 @@ impl Armazem {
             pasta,
             cliente,
             vagas: tokio::sync::Semaphore::new(8),
+            andamento: Mutex::default(),
             baixados: AtomicU64::new(0),
             do_aparelho: AtomicU64::new(0),
         }
@@ -154,7 +158,19 @@ impl Armazem {
             self.do_aparelho.fetch_add(1, Relaxed);
             return Ok(dados);
         }
-        self.baixar(hash).await
+        let vez = {
+            let mut andamento = self.andamento.lock().unwrap();
+            andamento.retain(|_, vez| vez.strong_count() > 0);
+            let vez = andamento.get(hash).and_then(Weak::upgrade).unwrap_or_default();
+            andamento.insert(*hash, Arc::downgrade(&vez));
+            vez
+        };
+        let _minha = vez.lock().await;
+        // Outro pedido pode ter acabado de baixar.
+        match tokio::fs::read(self.lugar(hash)).await {
+            Ok(dados) => Ok(dados),
+            Err(_) => self.baixar(hash).await,
+        }
     }
 
     async fn baixar(&self, hash: &Hash) -> Result<Vec<u8>, String> {
@@ -189,27 +205,52 @@ impl Armazem {
     }
 }
 
-/// Baixa um endereço do site, com até 4 tentativas, e confere o sha256 quando ele é conhecido.
+/// Baixa um endereço do site e confere o sha256 quando ele é conhecido. O site é lento e às vezes corta no
+/// meio: enquanto chega alguma coisa, continua de onde parou; desiste após 8 tentativas seguidas sem avanço.
 async fn baixar(cliente: &reqwest::Client, endereco: &str, hash: Option<&Hash>) -> Result<Vec<u8>, String> {
-    let mut erro = String::new();
-    for tentativa in 0..4u64 {
-        tokio::time::sleep(Duration::from_millis(700 * tentativa)).await;
-        match tentar(cliente, endereco).await {
-            Ok(dados) if hash.is_none_or(|h| Hash::from(Sha256::digest(&dados)) == *h) => return Ok(dados),
-            Ok(_) => erro = "O arquivo baixado não confere.".into(),
-            Err(e) => erro = e,
+    let mut dados = Vec::new();
+    let mut sem_avanco = 0;
+    loop {
+        let antes = dados.len();
+        let erro = match continuar(cliente, endereco, &mut dados).await {
+            Ok(()) if hash.is_none_or(|h| Hash::from(Sha256::digest(&dados)) == *h) => return Ok(dados),
+            Ok(()) => {
+                dados.clear();
+                "O arquivo baixado não confere.".to_owned()
+            }
+            Err(e) => e,
+        };
+        sem_avanco = if dados.len() > antes { 0 } else { sem_avanco + 1 };
+        tracing::warn!("Parou em {} bytes: {erro}", dados.len());
+        if sem_avanco == 8 {
+            return Err(erro);
         }
-        tracing::warn!("Tentativa {}: {erro}", tentativa + 1);
+        tokio::time::sleep(Duration::from_millis(700 * sem_avanco)).await;
     }
-    Err(erro)
 }
 
-async fn tentar(cliente: &reqwest::Client, endereco: &str) -> Result<Vec<u8>, String> {
-    let resposta = cliente.get(endereco).send().await.map_err(|e| e.to_string())?;
-    if !resposta.status().is_success() {
-        return Err(format!("O site respondeu {} para {endereco}", resposta.status().as_u16()));
+/// Pede o que falta de `dados` e junta o que chegar, mesmo que a conexão caia no meio.
+async fn continuar(cliente: &reqwest::Client, endereco: &str, dados: &mut Vec<u8>) -> Result<(), String> {
+    let mut pedido = cliente.get(endereco);
+    if !dados.is_empty() {
+        pedido = pedido.header(RANGE, format!("bytes={}-", dados.len()));
     }
-    Ok(resposta.bytes().await.map_err(|e| e.to_string())?.to_vec())
+    let mut resposta = pedido.send().await.map_err(|e| e.to_string())?;
+    let inicio = format!("bytes {}-", dados.len());
+    let faixa = resposta.headers().get(CONTENT_RANGE).and_then(|f| f.to_str().ok());
+    match resposta.status().as_u16() {
+        206 if faixa.is_some_and(|f| f.starts_with(&inicio)) => {}
+        // Veio inteiro, ou a faixa não serve: recomeça.
+        200 => dados.clear(),
+        status => {
+            dados.clear();
+            return Err(format!("O site respondeu {status} para {endereco}"));
+        }
+    }
+    while let Some(pedaco) = resposta.chunk().await.map_err(|e| e.to_string())? {
+        dados.extend_from_slice(&pedaco);
+    }
+    Ok(())
 }
 
 /// Uma versão publicada do jogo, pronta para atender os pedidos do Ruffle.
@@ -267,6 +308,30 @@ impl Publicacao {
         Ok(Some(pronto.into_bytes()))
     }
 
+    /// Baixa o que o jogo pede até entrar no mundo. Se um desses arquivos demora, o cliente desiste de
+    /// esperar e segue sem ele (sem o menu principal, por exemplo); por isso vêm antes de o jogo abrir.
+    pub async fn preparar_entrada(&self, avisar: impl Fn(u64, u64)) -> Result<(), String> {
+        use futures::StreamExt;
+        let mut faltam = Vec::new();
+        for caminho in include_str!("entrada.txt").lines() {
+            if let Some((hash, tamanho)) = self.mapa.entradas.get(caminho)
+                && !tokio::fs::try_exists(self.armazem.lugar(hash)).await.unwrap_or(false)
+            {
+                faltam.push((*hash, *tamanho));
+            }
+        }
+        let total = faltam.iter().map(|(_, t)| t).sum();
+        let mut feito = 0;
+        let mut downloads = futures::stream::iter(faltam)
+            .map(async |(hash, tamanho)| self.armazem.pegar(&hash).await.map(|_| tamanho))
+            .buffer_unordered(6);
+        while let Some(resultado) = downloads.next().await {
+            feito += resultado.map_err(|_| "O site do jogo parou de responder. Tente de novo; o que já baixou está guardado.")?;
+            avisar(feito, total);
+        }
+        Ok(())
+    }
+
     pub async fn fontes(&self) -> Result<Vec<Vec<u8>>, String> {
         let pasta = self.armazem.pasta.join("fontes");
         tokio::fs::create_dir_all(&pasta).await.map_err(|e| e.to_string())?;
@@ -320,7 +385,7 @@ impl Antecipado {
         self.feitos.store(0, Relaxed);
         self.falhas.store(0, Relaxed);
         self.total.store(lista.iter().map(|(_, t)| t).sum(), Relaxed);
-        let fila = Arc::new(std::sync::Mutex::new(lista));
+        let fila = Arc::new(Mutex::new(lista));
         let mut tarefas = tokio::task::JoinSet::new();
         for _ in 0..6 {
             let (eu, armazem, fila) = (self.clone(), armazem.clone(), fila.clone());
@@ -368,6 +433,56 @@ mod tests {
         assert_eq!(achar("EN_NarutoAlpha9.99Build1/m/a.swf"), Some(2));
         assert_eq!(achar("x/%C3%A7.png"), Some(3));
         assert_eq!(achar("nada.swf"), None);
+    }
+
+    /// Servidor que manda só 10 bytes por conexão e corta, como o site faz às vezes.
+    fn servidor_que_corta(conteudo: &'static [u8], aceita_faixa: bool) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let escuta = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endereco = format!("http://{}/x", escuta.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for canal in escuta.incoming() {
+                let mut canal = canal.unwrap();
+                let mut inicio = 0;
+                for linha in BufReader::new(canal.try_clone().unwrap()).lines().map_while(Result::ok) {
+                    if linha.is_empty() {
+                        break;
+                    }
+                    if let Some(faixa) = linha.to_lowercase().strip_prefix("range: bytes=") {
+                        inicio = faixa.trim_end_matches('-').parse().unwrap();
+                    }
+                }
+                let resto = if aceita_faixa { &conteudo[inicio..] } else { conteudo };
+                let cabecalho = if aceita_faixa && inicio > 0 {
+                    let fim = conteudo.len();
+                    format!("206 Partial Content\r\nContent-Range: bytes {inicio}-{}/{fim}", fim - 1)
+                } else {
+                    "200 OK".to_owned()
+                };
+                write!(canal, "HTTP/1.1 {cabecalho}\r\nContent-Length: {}\r\n\r\n", resto.len()).unwrap();
+                canal.write_all(&resto[..resto.len().min(10)]).unwrap();
+            }
+        });
+        endereco
+    }
+
+    #[test]
+    fn continua_de_onde_parou() {
+        let conteudo = b"um arquivo do jogo com mais de quarenta bytes, cortado varias vezes";
+        let hash = Hash::from(Sha256::digest(conteudo));
+        let rede = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cliente = reqwest::Client::new();
+        let baixado = rede.block_on(baixar(&cliente, &servidor_que_corta(conteudo, true), Some(&hash)));
+        assert_eq!(baixado.unwrap(), conteudo);
+        // Sem retomada, o servidor nunca entrega tudo: precisa desistir, e não ficar preso.
+        assert!(rede.block_on(baixar(&cliente, &servidor_que_corta(conteudo, false), Some(&hash))).is_err());
+    }
+
+    #[test]
+    fn lista_de_entrada_no_formato_do_mapa() {
+        for caminho in include_str!("entrada.txt").lines() {
+            assert_eq!(normalizar(caminho), caminho);
+        }
     }
 
     #[test]
