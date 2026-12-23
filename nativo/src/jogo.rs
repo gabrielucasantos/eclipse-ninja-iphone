@@ -285,8 +285,9 @@ pub struct Jogo {
     /// O app está em segundo plano, onde o iOS não deixa desenhar.
     de_fundo: bool,
     tamanho: Tamanho,
-    /// Quanto o palco está maior que `tamanho`, para caber uma janela alta.
+    /// Quanto o palco está maior que `tamanho`, para caber uma janela alta, ou menor, na luta.
     afastado: f64,
+    em_luta: bool,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
     proposta: f64,
     voltas: u32,
@@ -295,6 +296,13 @@ pub struct Jogo {
 /// Classe das janelas do jogo, e a das que já se ajustam sozinhas ao tamanho da tela.
 const JANELA: &str = "com.tencent.morefun.naruto.plugin.ui.box::BaseBox";
 const TELA_CHEIA: &str = "com.tencent.morefun.naruto.plugin.ui.box::IFullScreenBox";
+/// A tela de luta, que o jogo não deixa passar desta largura: o que sobra vira faixa dos lados.
+const LUTA: &str = "com.tencent.morefun.naruto.plugin.battle.view::BattleView";
+const LARGURA_DA_LUTA: f64 = 1300.0;
+/// Altura mínima do palco para o jogo não cortar nada.
+const ALTURA_MINIMA: f64 = 600.0;
+/// De quantos em quantos quadros da tela ver se uma luta começou ou terminou.
+const INTERVALO_DA_LUTA: u32 = 4;
 /// Além desta altura, os textos ficariam pequenos demais no iPhone.
 const ALTURA_MAXIMA: f64 = 800.0;
 /// O jogo centraliza pelo fundo da janela, e os enfeites podem sobrar mais de um lado que do outro.
@@ -309,6 +317,12 @@ fn altura_para(atual: f64, (topo, fundo): (f64, f64)) -> f64 {
     let janela = fundo - topo;
     let centralizada = (atual - 2.0 * topo).max(2.0 * fundo - atual);
     centralizada.clamp(janela, janela + FOLGA_MAXIMA).min(ALTURA_MAXIMA)
+}
+
+/// Altura do palco na luta: com a mesma proporção da tela, a que dá a maior largura que o jogo aceita.
+fn altura_da_luta(largura: u32, altura: u32) -> f64 {
+    let (largura, altura) = (f64::from(largura), f64::from(altura));
+    (altura * LARGURA_DA_LUTA / largura).max(ALTURA_MINIMA).min(altura)
 }
 
 /// O jogo tem 30 quadros por segundo. Só conta como lento quando o culpado é o desenho, e não a lógica.
@@ -385,7 +399,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, afastado: 1.0, proposta: 0.0, voltas: 0 }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, afastado: 1.0, em_luta: false, proposta: 0.0, voltas: 0 }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -395,6 +409,9 @@ impl Jogo {
         let passou = agora - self.antes;
         self.antes = agora;
         self.voltas = self.voltas.wrapping_add(1);
+        if !self.de_fundo && self.voltas.is_multiple_of(INTERVALO_DA_LUTA) {
+            self.ajustar_a_luta();
+        }
         if !self.de_fundo && self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
             self.enquadrar();
         }
@@ -448,15 +465,39 @@ impl Jogo {
     }
 
     pub fn redimensionar(&mut self, tamanho: Tamanho) {
+        let mudou = (tamanho.largura, tamanho.altura) != (self.tamanho.largura, self.tamanho.altura);
         self.tamanho = tamanho;
+        if mudou {
+            self.afastado = self.altura_normal() / f64::from(tamanho.altura);
+        }
         self.aplicar_tamanho();
+    }
+
+    /// Altura do palco sem nenhuma janela alta aberta.
+    fn altura_normal(&self) -> f64 {
+        if self.em_luta {
+            altura_da_luta(self.tamanho.largura, self.tamanho.altura)
+        } else {
+            f64::from(self.tamanho.altura)
+        }
+    }
+
+    /// A luta ocupa a tela toda, sem as faixas dos lados.
+    fn ajustar_a_luta(&mut self) {
+        let em_luta = self.player.lock().unwrap().is_on_stage(LUTA);
+        if em_luta != self.em_luta {
+            self.em_luta = em_luta;
+            self.proposta = 0.0;
+            self.afastado = self.altura_normal() / f64::from(self.tamanho.altura);
+            self.aplicar_tamanho();
+        }
     }
 
     /// Algumas janelas do jogo são mais altas que o palco do iPhone e ficariam cortadas: enquanto
     /// uma delas está aberta, o palco aumenta.
     fn enquadrar(&mut self) {
-        let base = f64::from(self.tamanho.altura);
-        let atual = base * self.afastado;
+        let base = self.altura_normal();
+        let atual = f64::from(self.tamanho.altura) * self.afastado;
         let janela = self.player.lock().unwrap().tallest_object(JANELA, TELA_CHEIA);
         let altura = match janela {
             Some((topo, fundo)) if fundo - topo > base && fundo > 0.0 && topo < atual => {
@@ -468,7 +509,7 @@ impl Jogo {
         let repetida = (altura - self.proposta).abs() < 1.0;
         self.proposta = altura;
         if repetida && (altura - atual).abs() >= 1.0 {
-            self.afastado = altura / base;
+            self.afastado = altura / f64::from(self.tamanho.altura);
             self.aplicar_tamanho();
         }
     }
@@ -546,6 +587,19 @@ mod tests {
         assert_eq!(medidas(1290, 800.0 / 750.0), (2442, 1290, 161.0));
         assert_eq!(medidas(0, 1.0), (1420, 750, 100.0));
         assert_eq!(medidas(0, 800.0 / 750.0), (1515, 800, 100.0));
+    }
+
+    #[test]
+    fn luta_ocupa_a_tela_toda() {
+        for (largura, altura) in [(1420, 750), (1626, 750), (1334, 750)] {
+            let afastado = altura_da_luta(largura, altura) / f64::from(altura);
+            let d = Tamanho { largura, altura, pontos: 1290 }.dimensoes(afastado);
+            let palco = (f64::from(d.width) / d.scale_factor, f64::from(d.height) / d.scale_factor);
+            assert!((palco.0 - 1300.0).abs() < 1.0 || palco.1 <= 600.5, "{palco:?}");
+            assert_eq!(d.height, 1290);
+        }
+        // Em telas mais quadradas não há faixas, e o palco não muda.
+        assert_eq!(altura_da_luta(1020, 765), 765.0);
     }
 
     #[test]

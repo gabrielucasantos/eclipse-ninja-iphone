@@ -1,4 +1,4 @@
-# Versão 2.0 (protótipo)
+# Versão 2.0
 
 O Ruffle roda dentro do app, sem navegador.
 

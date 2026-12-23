@@ -808,7 +808,7 @@ index bb2c6afa..4c48bda0 100644
      ///
      /// This is an associated function because we cannot borrow both the update
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..45fba2f5 100644
+index 2ff44500..a22398cd 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -7,7 +7,8 @@ use crate::avm1::Value;
@@ -854,7 +854,7 @@ index 2ff44500..45fba2f5 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2423,10 +2430,130 @@ impl Player {
+@@ -2423,10 +2430,152 @@ impl Player {
  
          // GC
          self.gc_arena.borrow_mut().collect_debt();
@@ -926,6 +926,35 @@ index 2ff44500..45fba2f5 100644
 +        }
 +    }
 +
++    /// Whether an object of exactly this class is on the stage, in one of the layers close to it.
++    pub fn is_on_stage(&mut self, class_name: &str) -> bool {
++        use crate::avm2::object::TObject as _;
++
++        const MAX_DEPTH: usize = 3;
++
++        self.mutate_with_update_context(|context| {
++            let mc = context.gc_context;
++            let mut pending = vec![(DisplayObject::from(context.stage), 0)];
++            while let Some((parent, depth)) = pending.pop() {
++                let Some(container) = parent.as_container() else {
++                    continue;
++                };
++                for child in container.iter_render_list() {
++                    if child.object2().is_some_and(|object| {
++                        let class = Avm2Object::from(object).instance_class();
++                        is_class_named(mc, class, class_name)
++                    }) {
++                        return true;
++                    }
++                    if depth < MAX_DEPTH {
++                        pending.push((child, depth + 1));
++                    }
++                }
++            }
++            false
++        })
++    }
++
 +    /// The top and bottom, in stage pixels, of what shows of the tallest visible object whose class
 +    /// derives from `base_class`. Classes implementing the interface `except` are skipped.
 +    pub fn tallest_object(&mut self, base_class: &str, except: &str) -> Option<(f64, f64)> {
@@ -933,13 +962,6 @@ index 2ff44500..45fba2f5 100644
 +
 +        /// Windows sit in layers close to the stage; don't walk through everything inside them.
 +        const MAX_DEPTH: usize = 6;
-+
-+        fn named<'gc>(mc: &gc_arena::Mutation<'gc>, class: Avm2Class<'gc>, name: &str) -> bool {
-+            let class = class.name();
-+            // Most classes differ in the last part, so avoid building the whole name for them.
-+            name.ends_with(&*class.local_name().to_utf8_lossy())
-+                && class.to_qualified_name(mc).to_utf8_lossy() == name
-+        }
 +
 +        self.mutate_with_update_context(|context| {
 +            let mc = context.gc_context;
@@ -955,7 +977,7 @@ index 2ff44500..45fba2f5 100644
 +                        .map(|object| Avm2Object::from(object).instance_class());
 +                    let is_window = class.is_some_and(|class| {
 +                        std::iter::successors(Some(class), |class| class.super_class())
-+                            .any(|class| named(mc, class, base_class))
++                            .any(|class| is_class_named(mc, class, base_class))
 +                    });
 +                    if !is_window {
 +                        if depth < MAX_DEPTH {
@@ -965,7 +987,7 @@ index 2ff44500..45fba2f5 100644
 +                    }
 +                    if class.is_some_and(|class| {
 +                        let mut interfaces = class.all_interfaces().iter();
-+                        interfaces.any(|class| named(mc, *class, except))
++                        interfaces.any(|class| is_class_named(mc, *class, except))
 +                    }) {
 +                        continue;
 +                    }
@@ -985,7 +1007,7 @@ index 2ff44500..45fba2f5 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3254,11 @@ impl PlayerBuilder {
+@@ -3127,6 +3276,11 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -997,10 +1019,17 @@ index 2ff44500..45fba2f5 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3511,156 @@ mod frame_pacing_tests {
+@@ -3379,3 +3533,165 @@ mod frame_pacing_tests {
          );
      }
  }
++
++fn is_class_named<'gc>(mc: &gc_arena::Mutation<'gc>, class: Avm2Class<'gc>, name: &str) -> bool {
++    let class = class.name();
++    // Most classes differ in the last part, so avoid building the whole name for them.
++    name.ends_with(&*class.local_name().to_utf8_lossy())
++        && class.to_qualified_name(mc).to_utf8_lossy() == name
++}
 +
 +/// The bounds of an object as seen on screen: unlike `DisplayObject::world_bounds`, whatever is
 +/// invisible doesn't count, and masked objects take no more room than their mask.
@@ -1145,6 +1174,8 @@ index 2ff44500..45fba2f5 100644
 +            stage.insert_at_index(act.context, layer, 0);
 +        });
 +        assert_eq!(player.tallest_object(WINDOW, "none"), Some((-60.0, 687.0)));
++        assert!(player.is_on_stage(WINDOW));
++        assert!(!player.is_on_stage("flash.display::Loader"));
 +        assert_eq!(player.tallest_object(WINDOW, EXCEPT), None);
 +
 +        player.mutate_with_update_context(|context| {
