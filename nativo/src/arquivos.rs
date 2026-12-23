@@ -1,7 +1,6 @@
 //! Arquivos do jogo: lê a publicação do site e guarda cada objeto dentro do app, com o sha256 conferido.
 //! As regras de caminho são as mesmas de tradutor.js e manifesto.js, do site.
 
-use reqwest::header::{CONTENT_RANGE, RANGE};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -132,6 +131,8 @@ pub struct Armazem {
     vagas: tokio::sync::Semaphore,
     /// Downloads em andamento: quem pede o mesmo arquivo espera o primeiro terminar.
     andamento: Mutex<HashMap<Hash, Weak<tokio::sync::Mutex<()>>>>,
+    /// Arquivos que o jogo está esperando agora; o download de fundo cede a vez a eles.
+    esperando: AtomicU64,
     pub baixados: AtomicU64,
     pub do_aparelho: AtomicU64,
 }
@@ -143,6 +144,7 @@ impl Armazem {
             cliente,
             vagas: tokio::sync::Semaphore::new(8),
             andamento: Mutex::default(),
+            esperando: AtomicU64::new(0),
             baixados: AtomicU64::new(0),
             do_aparelho: AtomicU64::new(0),
         }
@@ -158,6 +160,13 @@ impl Armazem {
             self.do_aparelho.fetch_add(1, Relaxed);
             return Ok(dados);
         }
+        self.esperando.fetch_add(1, Relaxed);
+        let resultado = self.baixar_uma_vez(hash).await;
+        self.esperando.fetch_sub(1, Relaxed);
+        resultado
+    }
+
+    async fn baixar_uma_vez(&self, hash: &Hash) -> Result<Vec<u8>, String> {
         let vez = {
             let mut andamento = self.andamento.lock().unwrap();
             andamento.retain(|_, vez| vez.strong_count() > 0);
@@ -205,14 +214,18 @@ impl Armazem {
     }
 }
 
+/// Espera inicial entre tentativas, em milissegundos; dobra a cada falha seguida.
+const ESPERA: u64 = if cfg!(test) { 5 } else { 500 };
+
 /// Baixa um endereço do site e confere o sha256 quando ele é conhecido. O site é lento e às vezes corta no
-/// meio: enquanto chega alguma coisa, continua de onde parou; desiste após 8 tentativas seguidas sem avanço.
+/// meio: enquanto chega alguma coisa, continua de onde parou; desiste após 6 tentativas seguidas sem avanço,
+/// cada vez mais espaçadas para não parecer um ataque ao servidor.
 async fn baixar(cliente: &reqwest::Client, endereco: &str, hash: Option<&Hash>) -> Result<Vec<u8>, String> {
     let mut dados = Vec::new();
     let mut sem_avanco = 0;
     loop {
         let antes = dados.len();
-        let erro = match continuar(cliente, endereco, &mut dados).await {
+        let erro = match crate::rede::continuar(cliente, endereco, &mut dados).await {
             Ok(()) if hash.is_none_or(|h| Hash::from(Sha256::digest(&dados)) == *h) => return Ok(dados),
             Ok(()) => {
                 dados.clear();
@@ -222,35 +235,11 @@ async fn baixar(cliente: &reqwest::Client, endereco: &str, hash: Option<&Hash>) 
         };
         sem_avanco = if dados.len() > antes { 0 } else { sem_avanco + 1 };
         tracing::warn!("Parou em {} bytes: {erro}", dados.len());
-        if sem_avanco == 8 {
+        if sem_avanco == 6 {
             return Err(erro);
         }
-        tokio::time::sleep(Duration::from_millis(700 * sem_avanco)).await;
+        tokio::time::sleep(Duration::from_millis(ESPERA << sem_avanco)).await;
     }
-}
-
-/// Pede o que falta de `dados` e junta o que chegar, mesmo que a conexão caia no meio.
-async fn continuar(cliente: &reqwest::Client, endereco: &str, dados: &mut Vec<u8>) -> Result<(), String> {
-    let mut pedido = cliente.get(endereco);
-    if !dados.is_empty() {
-        pedido = pedido.header(RANGE, format!("bytes={}-", dados.len()));
-    }
-    let mut resposta = pedido.send().await.map_err(|e| e.to_string())?;
-    let inicio = format!("bytes {}-", dados.len());
-    let faixa = resposta.headers().get(CONTENT_RANGE).and_then(|f| f.to_str().ok());
-    match resposta.status().as_u16() {
-        206 if faixa.is_some_and(|f| f.starts_with(&inicio)) => {}
-        // Veio inteiro, ou a faixa não serve: recomeça.
-        200 => dados.clear(),
-        status => {
-            dados.clear();
-            return Err(format!("O site respondeu {status} para {endereco}"));
-        }
-    }
-    while let Some(pedaco) = resposta.chunk().await.map_err(|e| e.to_string())? {
-        dados.extend_from_slice(&pedaco);
-    }
-    Ok(())
 }
 
 /// Uma versão publicada do jogo, pronta para atender os pedidos do Ruffle.
@@ -361,18 +350,55 @@ impl Publicacao {
 #[derive(Default)]
 pub struct Antecipado {
     pub ativo: AtomicBool,
-    pub parar: AtomicBool,
     pub feitos: AtomicU64,
     pub total: AtomicU64,
     pub falhas: AtomicU64,
+    tarefa: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 /// O que não entra no download parcial: lutas e animações de história, que somam a maior parte dos 9 GB.
 const SO_NO_COMPLETO: [&str; 3] = ["assets/battle/", "assets/rumorplot/", "assets/plot/"];
 
 impl Antecipado {
-    pub async fn baixar(self: Arc<Self>, publicacao: Arc<Publicacao>, tudo: bool) {
-        let armazem = publicacao.armazem.clone();
+    /// Começa a baixar, no lugar do que estiver em andamento. `de_fundo`: um arquivo por vez, e só quando o
+    /// jogo não está esperando nenhum.
+    pub fn comecar(
+        self: Arc<Self>,
+        rede: &tokio::runtime::Handle,
+        publicacao: impl Future<Output = Result<Arc<Publicacao>, String>> + Send + 'static,
+        tudo: bool,
+        de_fundo: bool,
+    ) {
+        self.parar();
+        self.ativo.store(true, Relaxed);
+        for numero in [&self.feitos, &self.total, &self.falhas] {
+            numero.store(0, Relaxed);
+        }
+        let eu = self.clone();
+        let tarefa = rede.spawn(async move {
+            match publicacao.await {
+                Ok(publicacao) => eu.baixar(&publicacao, tudo, de_fundo).await,
+                Err(e) => {
+                    tracing::error!("Download antecipado: {e}");
+                    eu.falhas.store(1, Relaxed);
+                }
+            }
+            eu.ativo.store(false, Relaxed);
+        });
+        *self.tarefa.lock().unwrap() = Some(tarefa.abort_handle());
+    }
+
+    /// Para na hora, cancelando os pedidos em andamento.
+    pub fn parar(&self) {
+        if let Some(tarefa) = self.tarefa.lock().unwrap().take() {
+            tarefa.abort();
+        }
+        self.ativo.store(false, Relaxed);
+    }
+
+    async fn baixar(&self, publicacao: &Publicacao, tudo: bool, de_fundo: bool) {
+        use futures::StreamExt;
+        let armazem = &publicacao.armazem;
         let mut lista: Vec<(Hash, u64)> = publicacao
             .mapa
             .entradas
@@ -382,30 +408,26 @@ impl Antecipado {
             .collect();
         lista.sort_unstable();
         lista.dedup_by_key(|(hash, _)| *hash);
-        self.feitos.store(0, Relaxed);
-        self.falhas.store(0, Relaxed);
         self.total.store(lista.iter().map(|(_, t)| t).sum(), Relaxed);
-        let fila = Arc::new(Mutex::new(lista));
-        let mut tarefas = tokio::task::JoinSet::new();
-        for _ in 0..6 {
-            let (eu, armazem, fila) = (self.clone(), armazem.clone(), fila.clone());
-            tarefas.spawn(async move {
-                while !eu.parar.load(Relaxed) {
-                    let Some((hash, tamanho)) = fila.lock().unwrap().pop() else { break };
-                    let guardado = tokio::fs::try_exists(armazem.lugar(&hash)).await.unwrap_or(false);
-                    if !guardado && let Err(e) = armazem.baixar(&hash).await {
-                        tracing::error!("Download antecipado: {e}");
-                        // Site ou internet fora: não insiste em milhares de arquivos.
-                        if eu.falhas.fetch_add(1, Relaxed) >= 20 {
-                            break;
-                        }
-                    }
-                    eu.feitos.fetch_add(tamanho, Relaxed);
+        let baixar_um = async |(hash, tamanho): (Hash, u64)| {
+            // Site ou internet fora: não insiste em milhares de arquivos.
+            if self.falhas.load(Relaxed) >= 5 {
+                return;
+            }
+            if !tokio::fs::try_exists(armazem.lugar(&hash)).await.unwrap_or(false) {
+                while de_fundo && armazem.esperando.load(Relaxed) > 0 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-            });
-        }
-        while tarefas.join_next().await.is_some() {}
-        self.ativo.store(false, Relaxed);
+                if let Err(e) = armazem.baixar_uma_vez(&hash).await {
+                    tracing::error!("Download antecipado: {e}");
+                    self.falhas.fetch_add(1, Relaxed);
+                    return;
+                }
+            }
+            self.feitos.fetch_add(tamanho, Relaxed);
+        };
+        let simultaneos = if de_fundo { 1 } else { 6 };
+        futures::stream::iter(lista).map(baixar_um).buffer_unordered(simultaneos).collect::<()>().await;
     }
 }
 

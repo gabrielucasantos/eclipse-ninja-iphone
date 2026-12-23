@@ -1,4 +1,5 @@
 import AVFoundation
+import Network
 import os
 import QuartzCore
 import UIKit
@@ -11,6 +12,114 @@ private func texto(_ ponteiro: UnsafeMutablePointer<CChar>?) -> String? {
 }
 
 private func mb(_ bytes: UInt64) -> Int { Int(bytes / 1_048_576) }
+
+// MARK: - Rede
+
+/// Baixa os arquivos pela rede do iOS, que usa os mesmos protocolos do Safari (HTTP/2 e HTTP/3) e uma conexão só.
+final class Rede: NSObject, URLSessionDataDelegate {
+    static let unica = Rede()
+
+    private let trava = NSLock()
+    private var alcas: [Int: UnsafeMutableRawPointer] = [:]
+    private var protocolos: [String: Int] = [:]
+    private var bytes = 0.0
+    private var segundos = 0.0
+    private let monitor = NWPathMonitor()
+    private lazy var sessao: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil // o app já guarda os arquivos
+        config.httpCookieStorage = nil
+        config.timeoutIntervalForRequest = 30
+        config.httpAdditionalHeaders = ["User-Agent": "EclipseNinja/2.0", "Accept-Encoding": "identity"]
+        let fila = OperationQueue()
+        fila.maxConcurrentOperationCount = 1
+        return URLSession(configuration: config, delegate: self, delegateQueue: fila)
+    }()
+
+    func iniciar() {
+        monitor.start(queue: .global(qos: .utility))
+        en_usar_rede { endereco, inicio, alca in
+            guard let endereco, let alca else { return }
+            Rede.unica.pedir(String(cString: endereco), inicio, alca)
+        }
+    }
+
+    /// Wi-Fi sem limite: só nele o app baixa por conta própria.
+    var semLimite: Bool { monitor.currentPath.status == .satisfied && !monitor.currentPath.isExpensive && !monitor.currentPath.isConstrained }
+
+    var resumo: String {
+        trava.lock()
+        defer { trava.unlock() }
+        guard segundos > 0 else { return "sem downloads" }
+        let nomes = protocolos.sorted { $0.value > $1.value }.map { "\($0.key) (\($0.value))" }.joined(separator: ", ")
+        return "\(nomes), \(Int(bytes / 1000 / segundos)) KB/s por arquivo"
+    }
+
+    private func pedir(_ endereco: String, _ inicio: UInt64, _ alca: UnsafeMutableRawPointer) {
+        guard let url = URL(string: endereco) else {
+            en_rede_fim(alca, "Endereço inválido")
+            return
+        }
+        var pedido = URLRequest(url: url)
+        if inicio > 0 { pedido.setValue("bytes=\(inicio)-", forHTTPHeaderField: "Range") }
+        let tarefa = sessao.dataTask(with: pedido)
+        trava.lock()
+        alcas[tarefa.taskIdentifier] = alca
+        trava.unlock()
+        tarefa.resume()
+    }
+
+    private func alca(_ tarefa: URLSessionTask) -> UnsafeMutableRawPointer? {
+        trava.lock()
+        defer { trava.unlock() }
+        return alcas[tarefa.taskIdentifier]
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let alca = alca(dataTask), let resposta = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        // "bytes 100-999/1000" -> 100
+        let faixa = resposta.value(forHTTPHeaderField: "Content-Range")?.dropFirst(6).prefix { $0.isNumber } ?? ""
+        completionHandler(en_rede_resposta(alca, UInt16(resposta.statusCode), UInt64(faixa) ?? 0) ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let alca = alca(dataTask) else { return }
+        var querem = true
+        for regiao in data.regions where querem {
+            regiao.withUnsafeBytes { bloco in
+                if let inicio = bloco.bindMemory(to: UInt8.self).baseAddress { querem = en_rede_dados(alca, inicio, bloco.count) }
+            }
+        }
+        if !querem { dataTask.cancel() }
+    }
+
+    // O iOS não segue redirecionamento sozinho: o site não usa, e o arquivo é conferido pelo sha256 de todo jeito.
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let ultima = metrics.transactionMetrics.last else { return }
+        trava.lock()
+        protocolos[ultima.networkProtocolName ?? "?", default: 0] += 1
+        bytes += Double(ultima.countOfResponseBodyBytesReceived)
+        segundos += metrics.taskInterval.duration
+        trava.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        trava.lock()
+        let alca = alcas.removeValue(forKey: task.taskIdentifier)
+        trava.unlock()
+        guard let alca else { return }
+        if let error { en_rede_fim(alca, error.localizedDescription) } else { en_rede_fim(alca, nil) }
+    }
+}
 
 // MARK: - Medição
 
@@ -30,6 +139,8 @@ final class Medicao {
         var doAparelho: UInt64 = 0
         var avisosDoIOS = 0
         var terminouBem = false
+        var rede = ""
+        var som = ""
     }
 
     private(set) var resumo = Resumo()
@@ -93,6 +204,8 @@ final class Medicao {
         if ativo > 0, numeros.quadros > 0 { resumo.quadrosPorSegundo = Double(numeros.quadros) / ativo }
         resumo.baixados = numeros.baixados - inicioDosNumeros.baixados
         resumo.doAparelho = numeros.do_aparelho - inicioDosNumeros.do_aparelho
+        resumo.rede = Rede.unica.resumo
+        resumo.som = "\(Som.situacao), \(numeros.som_segundos) s tocados, volume máximo \(numeros.som_pico / 10)%"
         if let dados = try? JSONEncoder().encode(resumo) { try? dados.write(to: arquivo, options: .atomic) }
     }
 
@@ -103,6 +216,8 @@ final class Medicao {
         Motor: \(r.motor) MB · Imagens: \(r.imagens) MB · Avisos do iOS: \(r.avisosDoIOS)
         Quadros por segundo: \(String(format: "%.1f", r.quadrosPorSegundo)) · Maior pausa: \(r.piorPausa) ms
         Arquivos: \(r.doAparelho) do iPhone, \(r.baixados) da internet
+        Rede: \(r.rede)
+        Som: \(r.som)
         """
     }
 }
@@ -110,30 +225,59 @@ final class Medicao {
 // MARK: - Som
 
 final class Som {
+    private(set) static var situacao = "desligado"
+    private static let capacidade = 8192
     private let motor = AVAudioEngine()
+    private let mistura = UnsafeMutablePointer<Float>.allocate(capacity: Som.capacidade * 2)
 
     init() {
-        let formato = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100, channels: 2, interleaved: true)!
+        let formato = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
+        let mistura = mistura
         let fonte = AVAudioSourceNode(format: formato) { _, _, quadros, saida in
-            let canais = UnsafeMutableAudioBufferListPointer(saida)
-            if let dados = canais[0].mData?.assumingMemoryBound(to: Float.self) { en_som(dados, Int(quadros) * 2) }
+            // O motor mistura esquerda e direita alternadas; o iOS quer cada lado em um bloco.
+            let quantos = min(Int(quadros), Som.capacidade)
+            en_som(mistura, quantos * 2)
+            for (canal, bloco) in UnsafeMutableAudioBufferListPointer(saida).enumerated() {
+                guard let dados = bloco.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                for i in 0..<Int(quadros) { dados[i] = i < quantos ? mistura[i * 2 + min(canal, 1)] : 0 }
+            }
             return noErr
         }
         motor.attach(fonte)
-        motor.connect(fonte, to: motor.mainMixerNode, format: AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2))
-        // Fone ligado ou retirado: o motor de som para sozinho e precisa ser religado.
-        NotificationCenter.default.addObserver(self, selector: #selector(tocar), name: .AVAudioEngineConfigurationChange, object: motor)
+        motor.connect(fonte, to: motor.mainMixerNode, format: formato)
+        let avisos = NotificationCenter.default
+        // Fone ligado ou retirado, ou uma ligação que terminou: o som para sozinho e precisa ser religado.
+        avisos.addObserver(self, selector: #selector(tocar), name: .AVAudioEngineConfigurationChange, object: motor)
+        avisos.addObserver(self, selector: #selector(tocar), name: AVAudioSession.interruptionNotification, object: nil)
     }
 
-    @objc func tocar() {
+    deinit {
+        motor.stop()
+        mistura.deallocate()
+    }
+
+    private var ligado = false
+
+    @objc func tocar(_ aviso: Notification? = nil) {
         DispatchQueue.main.async { [self] in
-            try? AVAudioSession.sharedInstance().setCategory(.ambient)
-            try? AVAudioSession.sharedInstance().setActive(true)
-            if !motor.isRunning { try? motor.start() }
+            if aviso == nil { ligado = true }
+            guard ligado else { return }
+            do {
+                // playback: toca mesmo com a chave de silêncio do iPhone ligada.
+                try AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers)
+                try AVAudioSession.sharedInstance().setActive(true)
+                if !motor.isRunning { try motor.start() }
+                Som.situacao = "ligado"
+            } catch {
+                Som.situacao = "falhou (\((error as NSError).code))"
+            }
         }
     }
 
-    func parar() { motor.pause() }
+    func parar() {
+        ligado = false
+        motor.pause()
+    }
 }
 
 // MARK: - Tela do jogo
@@ -277,6 +421,7 @@ final class JogoViewController: UIViewController {
         }
         aberto = true
         som.tocar()
+        if Rede.unica.semLimite { en_baixar_jogando() }
         UIApplication.shared.isIdleTimerDisabled = true
         let relogio = CADisplayLink(target: self, selector: #selector(quadro))
         relogio.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
@@ -475,7 +620,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
         }
         let escolha = UIAlertController(
             title: "Baixar arquivos antes",
-            message: "Deixe o app aberto e o iPhone no Wi-Fi. Se parar, ele continua de onde estava.",
+            message: "Deixe o app aberto e o iPhone no Wi-Fi. Se parar, ele continua de onde estava. No Wi-Fi, o principal também é baixado aos poucos enquanto você joga.",
             preferredStyle: .alert)
         escolha.addAction(UIAlertAction(title: "Principal (sem lutas e histórias)", style: .default) { _ in en_baixar(false) })
         escolha.addAction(UIAlertAction(title: "Tudo (cerca de 9 GB)", style: .default) { _ in en_baixar(true) })
@@ -494,7 +639,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
             let falhas = n.antecipado_falhas > 0 ? " · \(n.antecipado_falhas) falharam" : ""
             progresso.text = "Guardado no iPhone: \(mb(n.antecipado)) de \(mb(n.antecipado_total)) MB\(falhas)"
         } else if n.antecipado_falhas > 0 {
-            progresso.text = "O download não começou. Confira a internet."
+            progresso.text = "O site do jogo não respondeu. Espere alguns minutos e tente de novo."
         }
 
         guard entrando, let dados = texto(en_estado())?.data(using: .utf8),
@@ -542,6 +687,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         let anterior = pasta.appendingPathComponent("registro-anterior.txt")
         try? FileManager.default.removeItem(at: anterior)
         try? FileManager.default.moveItem(at: registro, to: anterior)
+        Rede.unica.iniciar()
         guard en_preparar(pasta.path, registro.path) else { fatalError("O motor não iniciou") }
 
         let janela = UIWindow(frame: UIScreen.main.bounds)

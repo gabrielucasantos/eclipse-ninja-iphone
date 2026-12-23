@@ -5,6 +5,7 @@
 pub mod arquivos;
 pub mod conta;
 pub mod jogo;
+pub mod rede;
 
 use arquivos::{Antecipado, Armazem, Publicacao};
 use conta::{SERVIDORES, Sessao};
@@ -15,7 +16,7 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tracing_subscriber::prelude::*;
@@ -46,6 +47,9 @@ pub struct App {
 }
 
 static APP: OnceLock<App> = OnceLock::new();
+/// Para diagnosticar a falta de som: o maior volume já misturado (em milésimos) e quanto o iOS pediu.
+static PICO_DO_SOM: AtomicU32 = AtomicU32::new(0);
+static SOM_PEDIDO: AtomicU64 = AtomicU64::new(0);
 static SOM: Mutex<Option<AudioMixerProxy>> = Mutex::new(None);
 
 thread_local! {
@@ -268,6 +272,7 @@ pub extern "C" fn en_quadro() -> *mut c_char {
 /// Fecha o jogo e solta a memória dele; as conexões se encerram junto.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_fechar() {
+    app().antecipado.parar();
     *SOM.lock().unwrap() = None;
     JOGO.take();
 }
@@ -330,6 +335,9 @@ pub unsafe extern "C" fn en_som(saida: *mut f32, amostras: usize) {
     {
         som.mix::<f32>(saida);
     }
+    let pico = saida.iter().fold(0f32, |maior, amostra| maior.max(amostra.abs()));
+    PICO_DO_SOM.fetch_max((pico * 1000.0) as u32, Relaxed);
+    SOM_PEDIDO.fetch_add(amostras as u64 / 2, Relaxed);
 }
 
 #[repr(C)]
@@ -345,6 +353,8 @@ pub struct Numeros {
     pub antecipado: u64,
     pub antecipado_total: u64,
     pub antecipado_falhas: u64,
+    pub som_segundos: u64,
+    pub som_pico: u32,
     pub antecipando: bool,
 }
 
@@ -361,6 +371,8 @@ pub extern "C" fn en_numeros() -> Numeros {
         antecipado: antecipado.feitos.load(Relaxed),
         antecipado_total: antecipado.total.load(Relaxed),
         antecipado_falhas: antecipado.falhas.load(Relaxed),
+        som_segundos: SOM_PEDIDO.load(Relaxed) / u64::from(AMOSTRAS_POR_SEGUNDO),
+        som_pico: PICO_DO_SOM.load(Relaxed),
         antecipando: antecipado.ativo.load(Relaxed),
     }
 }
@@ -369,26 +381,20 @@ pub extern "C" fn en_numeros() -> Numeros {
 #[unsafe(no_mangle)]
 pub extern "C" fn en_baixar(tudo: bool) {
     let app = app();
-    let antecipado = app.antecipado.clone();
-    if antecipado.ativo.swap(true, Relaxed) {
-        return;
+    let publicacao = async { Publicacao::abrir(app.armazem.clone()).await.map(Arc::new) };
+    app.antecipado.clone().comecar(app.rede.handle(), publicacao, tudo, false);
+}
+
+/// Com o jogo aberto, baixa o resto aos poucos, sem atrapalhar o que o jogo pede.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_baixar_jogando() {
+    let app = app();
+    if let Some(publicacao) = com_jogo(|jogo| jogo.publicacao.clone()) {
+        app.antecipado.clone().comecar(app.rede.handle(), async { Ok(publicacao) }, false, true);
     }
-    antecipado.parar.store(false, Relaxed);
-    antecipado.feitos.store(0, Relaxed);
-    antecipado.total.store(0, Relaxed);
-    app.rede.spawn(async move {
-        match Publicacao::abrir(app.armazem.clone()).await {
-            Ok(publicacao) => antecipado.baixar(Arc::new(publicacao), tudo).await,
-            Err(e) => {
-                tracing::error!("Download antecipado: {e}");
-                antecipado.falhas.store(1, Relaxed);
-                antecipado.ativo.store(false, Relaxed);
-            }
-        }
-    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn en_parar_de_baixar() {
-    app().antecipado.parar.store(true, Relaxed);
+    app().antecipado.parar();
 }

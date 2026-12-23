@@ -6,6 +6,8 @@
 typedef struct {
     uint64_t motor, imagens, quadros, baixados, do_aparelho;
     uint64_t antecipado, antecipado_total, antecipado_falhas;
+    uint64_t som_segundos;
+    uint32_t som_pico;
     bool antecipando;
 } Numeros;
 
@@ -26,4 +28,12 @@ void en_apagar(void);
 void en_som(float *saida, size_t amostras);
 Numeros en_numeros(void);
 void en_baixar(bool tudo);
+void en_baixar_jogando(void);
 void en_parar_de_baixar(void);
+
+// Rede do iOS para os arquivos (nativo/src/rede.rs).
+typedef void (*Pedir)(const char *endereco, uint64_t inicio, void *alca);
+void en_usar_rede(Pedir pedir);
+bool en_rede_resposta(void *alca, uint16_t status, uint64_t inicio);
+bool en_rede_dados(void *alca, const uint8_t *dados, size_t tamanho);
+void en_rede_fim(void *alca, const char *erro);

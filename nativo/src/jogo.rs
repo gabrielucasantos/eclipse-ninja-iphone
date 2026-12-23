@@ -252,6 +252,7 @@ pub struct Jogo {
     antes: Instant,
     teclado: Rc<Cell<bool>>,
     pub conexao: Arc<Conexao>,
+    pub publicacao: Arc<Publicacao>,
     /// Quadros desenhados, para medir a fluidez.
     pub quadros: u64,
 }
@@ -280,7 +281,7 @@ impl Jogo {
         let inicio = base.join("entry.swf").map_err(|e| e.to_string())?;
         let navegador = Navegador {
             base,
-            publicacao,
+            publicacao: publicacao.clone(),
             sessao,
             conexao: conexao.clone(),
             rede,
@@ -321,7 +322,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, quadros: 0 }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0 }, som))
     }
 
     pub fn quadro(&mut self) {

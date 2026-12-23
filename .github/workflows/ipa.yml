@@ -70,7 +70,7 @@ jobs:
         -O -swift-version 5 -parse-as-library -module-name EclipseNinja
         -import-objc-header AppNativo/nativo.h AppNativo/App.swift -lnativo
         -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation
-        -framework Security -framework SystemConfiguration -lc++ -lobjc -Xlinker -dead_strip
+        -framework Security -framework SystemConfiguration -framework Network -framework AVFoundation -lc++ -lobjc -Xlinker -dead_strip
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

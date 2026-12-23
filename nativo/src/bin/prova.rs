@@ -44,11 +44,13 @@ fn main() -> Result<(), String> {
     )?;
     let fim: u64 = segundos.parse().map_err(|_| "segundos inválidos")?;
     let (inicio, mut foto, mut pior) = (Instant::now(), 0, Duration::ZERO);
+    let mut volume = 0f32;
     let mut audio = vec![0f32; 1470];
     while inicio.elapsed().as_secs() < fim {
         let quadro = Instant::now();
         jogo.quadro();
         som.mix::<f32>(&mut audio);
+        volume = audio.iter().fold(volume, |maior, a| maior.max(a.abs()));
         pior = pior.max(quadro.elapsed());
         if inicio.elapsed().as_secs() >= foto {
             let player = jogo.player.lock().unwrap();
@@ -58,7 +60,7 @@ fn main() -> Result<(), String> {
             }
             drop(player);
             println!(
-                "{foto:3}s quadros {} pior {pior:?} baixados {} do disco {} motor {} MB imagens {} MB caiu {} ({}) teclado {}",
+                "{foto:3}s quadros {} pior {pior:?} baixados {} do disco {} motor {} MB imagens {} MB caiu {} ({}) teclado {} som {volume:.3}",
                 jogo.quadros,
                 app.armazem.baixados.load(Relaxed),
                 app.armazem.do_aparelho.load(Relaxed),
