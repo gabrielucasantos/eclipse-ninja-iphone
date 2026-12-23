@@ -14,7 +14,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: saida
-          key: motor-${{ hashFiles('motor/memoria.patch') }}
+          key: motor-jpegxr-${{ hashFiles('motor/memoria.patch') }}
       - if: steps.pronto.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
@@ -48,6 +48,8 @@ jobs:
       - if: steps.pronto.outputs.cache-hit != 'true'
         name: Compilar o Ruffle
         working-directory: ruffle/web
+        env:
+          CARGO_FEATURES: jpegxr # como na versão oficial; inclui o LZMA, que os arquivos do jogo usam
         run: |
           set -euo pipefail
           npm ci --ignore-scripts --no-audit --no-fund
