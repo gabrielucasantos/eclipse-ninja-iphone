@@ -5,94 +5,123 @@ on:
 permissions:
   contents: read
 jobs:
+  # O motor é compilado no Linux, que não precisa do Xcode e gasta menos minutos do GitHub.
   motor:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      matrix:
+        include:
+          - alvo: aarch64-apple-ios
+            lto: fat
+            unidades: 1
+          - alvo: aarch64-apple-ios-sim # só para a prova automática
+            lto: "off"
+            unidades: 16
     steps:
       - uses: actions/checkout@v4
       - id: pronto
         uses: actions/cache@v4
         with:
           path: saida
-          key: motor-jpegxr-${{ hashFiles('motor/memoria.patch') }}
+          key: nativo-${{ matrix.alvo }}-${{ hashFiles('motor/memoria.patch', 'nativo/Cargo.*', 'nativo/src/**') }}
       - if: steps.pronto.outputs.cache-hit != 'true'
         uses: actions/checkout@v4
         with:
           repository: ruffle-rs/ruffle
           ref: nightly-2026-12-17
-          path: ruffle
+          path: nativo/ruffle
       - if: steps.pronto.outputs.cache-hit != 'true'
-        run: git -C ruffle apply --verbose ../motor/memoria.patch
+        run: git -C nativo/ruffle apply --verbose ../../motor/memoria.patch
       - if: steps.pronto.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: ${{ matrix.alvo }}
       - if: steps.pronto.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: ruffle
+          workspaces: nativo
+          key: ${{ matrix.alvo }}
           cache-on-failure: true
       - if: steps.pronto.outputs.cache-hit != 'true'
-        uses: actions/setup-node@v4
-        with:
-          node-version: 26
-      - if: steps.pronto.outputs.cache-hit != 'true'
-        name: Ferramentas
-        run: |
-          set -euo pipefail
-          mkdir -p ferramentas && cd ferramentas
-          curl -sSfL https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.127/wasm-bindgen-0.2.127-x86_64-unknown-linux-musl.tar.gz | tar xz --strip-components=1
-          curl -sSfL https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz | tar xz --strip-components=1
-          echo "$PWD" >> "$GITHUB_PATH"
-          echo "$PWD/bin" >> "$GITHUB_PATH"
-      - if: steps.pronto.outputs.cache-hit != 'true'
-        name: Compilar o Ruffle
-        working-directory: ruffle/web
+        name: Compilar o motor
+        working-directory: nativo
         env:
-          CARGO_FEATURES: jpegxr # como na versão oficial; inclui o LZMA, que os arquivos do jogo usam
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.unidades }}
         run: |
           set -euo pipefail
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run build --workspace=ruffle-core
-          npm run build --workspace=ruffle-selfhosted
-          ls -l packages/selfhosted/dist
-          mkdir -p "$GITHUB_WORKSPACE/saida"
-          cp packages/selfhosted/dist/ruffle.js "$GITHUB_WORKSPACE/saida/motor.js"
-          cp packages/selfhosted/dist/ruffle_web_bg.*.wasm "$GITHUB_WORKSPACE/saida/motor.wasm"
-          node -e '
-            const m = new WebAssembly.Module(require("fs").readFileSync(process.env.GITHUB_WORKSPACE + "/saida/motor.wasm"));
-            const nomes = WebAssembly.Module.exports(m).map((e) => e.name);
-            for (const n of ["memory", "ruffle_live_bytes", "ruffle_texture_bytes"])
-              if (!nomes.includes(n)) throw new Error("falta " + n + " no motor");'
+          cargo build --locked --release --lib --target ${{ matrix.alvo }}
+          mkdir -p ../saida
+          cp target/${{ matrix.alvo }}/release/libnativo.a ../saida/
+          ls -l ../saida
       - uses: actions/upload-artifact@v4
         with:
-          name: motor
+          name: motor-${{ matrix.alvo }}
           path: saida
           if-no-files-found: error
   ipa:
     needs: motor
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      LIGAR: >-
+        -O -swift-version 5 -parse-as-library -module-name EclipseNinja
+        -import-objc-header AppNativo/nativo.h AppNativo/App.swift -lnativo
+        -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation
+        -framework Security -framework SystemConfiguration -lc++ -lobjc -Xlinker -dead_strip
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: motor
-          path: saida
+          path: motores
       - name: Compilar
         run: |
           set -euo pipefail
           APP=Payload/EclipseNinja.app
           mkdir -p "$APP"
-          xcrun -sdk iphoneos swiftc -O -swift-version 5 -parse-as-library \
-            -target arm64-apple-ios16.0 -module-name EclipseNinja \
-            App/App.swift -o "$APP/EclipseNinja"
-          cp App/Info.plist App/leve.js App/celular.js saida/motor.js saida/motor.wasm "$APP/"
+          xcrun -sdk iphoneos swiftc $LIGAR -target arm64-apple-ios16.0 \
+            -Lmotores/motor-aarch64-apple-ios -o "$APP/EclipseNinja"
+          strip -x "$APP/EclipseNinja"
+          cp AppNativo/Info.plist "$APP/"
           plutil -lint "$APP/Info.plist"
           codesign --force --sign - "$APP"
           zip -qry EclipseNinja.ipa Payload
+          ls -l EclipseNinja.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: EclipseNinja
           path: EclipseNinja.ipa
           if-no-files-found: error
+      - name: Prova no simulador
+        id: prova
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          APP=simulador/EclipseNinja.app
+          mkdir -p "$APP" prova
+          xcrun -sdk iphonesimulator swiftc $LIGAR -target arm64-apple-ios16.0-simulator \
+            -Lmotores/motor-aarch64-apple-ios-sim -o "$APP/EclipseNinja"
+          sed 's/iPhoneOS/iPhoneSimulator/' AppNativo/Info.plist > "$APP/Info.plist"
+          codesign --force --sign - "$APP"
+          ID=$(xcrun simctl list devices available | grep -E 'iPhone' | grep -oE '[0-9A-F-]{36}' | head -1)
+          xcrun simctl boot "$ID"
+          xcrun simctl bootstatus "$ID"
+          xcrun simctl install "$ID" "$APP"
+          xcrun simctl launch "$ID" local.eclipseninja.nativo
+          sleep 8
+          xcrun simctl io "$ID" screenshot prova/entrada.png
+          xcrun simctl terminate "$ID" local.eclipseninja.nativo
+          SIMCTL_CHILD_EN_PROVA=1 xcrun simctl launch "$ID" local.eclipseninja.nativo
+          for i in 1 2 3; do sleep 30; xcrun simctl io "$ID" screenshot "prova/jogo-$i.png"; done
+          DADOS=$(xcrun simctl get_app_container "$ID" local.eclipseninja.nativo data)
+          cp "$DADOS/Library/Application Support/jogo/"{registro.txt,medicao.json} prova/ || true
+          cp ~/Library/Logs/DiagnosticReports/EclipseNinja* prova/ || true
+          xcrun simctl spawn "$ID" launchctl list | grep eclipseninja
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.prova.outcome != 'skipped'
+        with:
+          name: prova
+          path: prova

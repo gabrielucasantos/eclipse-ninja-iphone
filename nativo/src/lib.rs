@@ -1,0 +1,388 @@
+//! Eclipse Ninja 2.0: o Ruffle dentro do app, sem navegador. Aqui fica a parte que o Swift chama.
+//!
+//! Todas as funções `en_…` são chamadas da thread principal, menos `en_som`, que é da thread de áudio.
+
+pub mod arquivos;
+pub mod conta;
+pub mod jogo;
+
+use arquivos::{Antecipado, Armazem, Publicacao};
+use conta::{SERVIDORES, Sessao};
+use jogo::{Jogo, Toque};
+use ruffle_core::backend::audio::AudioMixerProxy;
+use ruffle_render::backend::RenderBackend;
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tracing_subscriber::prelude::*;
+
+pub const AMOSTRAS_POR_SEGUNDO: u32 = 44100;
+
+/// Tudo o que é preciso para abrir o jogo.
+pub struct Pronto {
+    pub publicacao: Arc<Publicacao>,
+    pub sessao: Arc<Sessao>,
+    pub fontes: Vec<Vec<u8>>,
+}
+
+enum Fase {
+    Parado,
+    Ocupado(&'static str),
+    Falhou(String),
+    Pronto(Box<Pronto>),
+}
+
+pub struct App {
+    pub rede: tokio::runtime::Runtime,
+    cliente: reqwest::Client,
+    pub armazem: Arc<Armazem>,
+    antecipado: Arc<Antecipado>,
+    fase: Mutex<Fase>,
+}
+
+static APP: OnceLock<App> = OnceLock::new();
+static SOM: Mutex<Option<AudioMixerProxy>> = Mutex::new(None);
+
+thread_local! {
+    static JOGO: RefCell<Option<(Jogo, Arc<Sessao>)>> = const { RefCell::new(None) };
+}
+
+impl App {
+    pub fn novo(pasta: PathBuf) -> Result<Self, String> {
+        let rede = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let cliente = reqwest::Client::builder()
+            .user_agent("EclipseNinja/2.0")
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let armazem = Arc::new(Armazem::novo(pasta, cliente.clone()));
+        Ok(Self { rede, cliente, armazem, antecipado: Arc::default(), fase: Mutex::new(Fase::Parado) })
+    }
+
+    pub async fn preparar(&self, sessao: Sessao) -> Result<Pronto, String> {
+        let publicacao = Arc::new(Publicacao::abrir(self.armazem.clone()).await?);
+        let fontes = publicacao.fontes().await?;
+        Ok(Pronto { publicacao, sessao: Arc::new(sessao), fontes })
+    }
+
+    pub fn sessao_de_teste(&self) -> Sessao {
+        Sessao::de_teste(self.cliente.clone())
+    }
+
+    fn dizer(&self, fase: Fase) {
+        *self.fase.lock().unwrap() = fase;
+    }
+}
+
+/// Registro de erros em arquivo, recomeçado a cada abertura e limitado a 1 MB.
+struct Registro(Mutex<(std::fs::File, usize)>);
+
+impl Write for &Registro {
+    fn write(&mut self, dados: &[u8]) -> std::io::Result<usize> {
+        let mut registro = self.0.lock().unwrap();
+        if registro.1 < 1024 * 1024 {
+            registro.1 += dados.len();
+            registro.0.write_all(dados)?;
+        }
+        Ok(dados.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn registrar_em(arquivo: &Path) {
+    if let Ok(arquivo) = std::fs::File::create(arquivo) {
+        let filtro = tracing_subscriber::filter::Targets::new()
+            .with_default(tracing::Level::ERROR)
+            .with_target("nativo", tracing::Level::WARN);
+        let camada = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(Arc::new(Registro(Mutex::new((arquivo, 0)))))
+            .with_filter(filtro);
+        let _ = tracing_subscriber::registry().with(camada).try_init();
+        std::panic::set_hook(Box::new(|falha| tracing::error!("O motor parou: {falha}")));
+    }
+}
+
+fn app() -> &'static App {
+    APP.get().expect("en_preparar vem primeiro")
+}
+
+/// # Safety
+/// `texto` deve ser um texto C válido.
+unsafe fn ler(texto: *const c_char) -> String {
+    unsafe { CStr::from_ptr(texto) }.to_string_lossy().into_owned()
+}
+
+fn com_jogo<R>(f: impl FnOnce(&mut Jogo) -> R) -> Option<R> {
+    JOGO.with_borrow_mut(|jogo| jogo.as_mut().map(|(jogo, _)| f(jogo)))
+}
+
+/// Primeira chamada. `pasta` guarda os arquivos do jogo; `registro` é o arquivo de erros.
+/// # Safety
+/// Os dois textos devem ser textos C válidos.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn en_preparar(pasta: *const c_char, registro: *const c_char) -> bool {
+    let (pasta, registro) = unsafe { (ler(pasta), ler(registro)) };
+    registrar_em(Path::new(&registro));
+    match App::novo(pasta.into()) {
+        Ok(app) => APP.set(app).is_ok(),
+        Err(e) => {
+            tracing::error!("{e}");
+            false
+        }
+    }
+}
+
+/// Entra na conta e prepara os arquivos; o andamento sai em `en_estado`. Servidor 0 ou 1; outro
+/// número abre a sessão de teste, sem conta.
+/// # Safety
+/// Os dois textos devem ser textos C válidos.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn en_entrar(servidor: u32, usuario: *const c_char, senha: *const c_char) {
+    let (usuario, senha) = unsafe { (ler(usuario), ler(senha)) };
+    let app = app();
+    app.dizer(Fase::Ocupado("Entrando na conta…"));
+    app.rede.spawn(async move {
+        let resultado = async {
+            let sessao = match SERVIDORES.get(servidor as usize) {
+                Some(servidor) => Sessao::entrar(app.cliente.clone(), *servidor, &usuario, &senha).await?,
+                None => app.sessao_de_teste(),
+            };
+            app.dizer(Fase::Ocupado("Conferindo a versão do jogo…"));
+            app.preparar(sessao).await
+        };
+        app.dizer(match resultado.await {
+            Ok(pronto) => Fase::Pronto(Box::new(pronto)),
+            Err(e) => Fase::Falhou(e),
+        });
+    });
+}
+
+/// Situação em JSON: `fase` (parado, ocupado, falhou, pronto) e `texto`. Devolver com `en_liberar`.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_estado() -> *mut c_char {
+    let app = app();
+    let (fase, texto) = match &*app.fase.lock().unwrap() {
+        Fase::Parado => ("parado", String::new()),
+        Fase::Ocupado(texto) => ("ocupado", (*texto).to_owned()),
+        Fase::Falhou(texto) => ("falhou", texto.clone()),
+        Fase::Pronto(_) => ("pronto", String::new()),
+    };
+    devolver(serde_json::json!({ "fase": fase, "texto": texto }).to_string())
+}
+
+fn devolver(texto: String) -> *mut c_char {
+    CString::new(texto).unwrap_or_default().into_raw()
+}
+
+/// # Safety
+/// `texto` deve ter vindo de uma função daqui, e só pode ser devolvido uma vez.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn en_liberar(texto: *mut c_char) {
+    if !texto.is_null() {
+        drop(unsafe { CString::from_raw(texto) });
+    }
+}
+
+/// Abre o jogo na camada Metal, depois que a fase chega a "pronto". Devolve nulo ou o texto do erro.
+/// # Safety
+/// `camada` deve ser um CAMetalLayer que continue vivo até `en_fechar`.
+#[cfg(target_vendor = "apple")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn en_abrir(camada: *mut std::ffi::c_void, largura: u32, altura: u32) -> *mut c_char {
+    use ruffle_render_wgpu::backend::WgpuRenderBackend;
+    use ruffle_render_wgpu::wgpu;
+    let desenho = unsafe {
+        WgpuRenderBackend::for_window_unsafe(
+            wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(camada),
+            (largura, altura),
+            wgpu::Backends::METAL,
+            wgpu::PowerPreference::HighPerformance,
+            None,
+        )
+    };
+    let resultado = desenho.map_err(|e| e.to_string()).and_then(|desenho| abrir(Box::new(desenho), (largura, altura)));
+    match resultado {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => {
+            tracing::error!("Não abriu: {e}");
+            devolver(e)
+        }
+    }
+}
+
+pub fn abrir(desenho: Box<dyn RenderBackend>, tamanho: (u32, u32)) -> Result<(), String> {
+    let app = app();
+    let fase = std::mem::replace(&mut *app.fase.lock().unwrap(), Fase::Parado);
+    let Fase::Pronto(pronto) = fase else {
+        return Err("O jogo ainda não está pronto.".into());
+    };
+    let Pronto { publicacao, sessao, fontes } = *pronto;
+    let (jogo, som) =
+        Jogo::abrir(app.rede.handle().clone(), publicacao, sessao.clone(), fontes, desenho, tamanho)?;
+    *SOM.lock().unwrap() = Some(som);
+    let fraca = Arc::downgrade(&sessao);
+    app.rede.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            let Some(sessao) = fraca.upgrade() else { break };
+            sessao.renovar().await;
+        }
+    });
+    JOGO.set(Some((jogo, sessao)));
+    Ok(())
+}
+
+/// Um quadro da tela. Devolve nulo ou, se a conexão caiu, o motivo.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_quadro() -> *mut c_char {
+    let motivo = com_jogo(|jogo| {
+        jogo.quadro();
+        jogo.conexao.caiu.load(Relaxed).then(|| jogo.conexao.motivo())
+    });
+    motivo.flatten().map_or(std::ptr::null_mut(), |motivo| devolver(motivo.to_owned()))
+}
+
+/// Fecha o jogo, solta a memória dele e encerra a sessão no servidor.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_fechar() {
+    *SOM.lock().unwrap() = None;
+    if let Some((jogo, sessao)) = JOGO.take() {
+        drop(jogo);
+        app().rede.spawn(async move { sessao.sair().await });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn en_pausar(sim: bool) {
+    com_jogo(|jogo| jogo.pausar(sim));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn en_redimensionar(largura: u32, altura: u32) {
+    com_jogo(|jogo| jogo.redimensionar(largura, altura));
+}
+
+/// `tipo`: 0 começou, 1 moveu, 2 terminou. Posição em pontos do palco do jogo.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_toque(tipo: u32, x: f64, y: f64) {
+    let toque = match tipo {
+        0 => Toque::Comecou,
+        1 => Toque::Moveu,
+        _ => Toque::Terminou,
+    };
+    com_jogo(|jogo| jogo.toque(toque, x, y));
+}
+
+/// O jogo está com um campo de texto aberto?
+#[unsafe(no_mangle)]
+pub extern "C" fn en_teclado() -> bool {
+    com_jogo(|jogo| jogo.quer_teclado()).unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn en_fechar_teclado() {
+    com_jogo(|jogo| jogo.fechar_teclado());
+}
+
+/// # Safety
+/// `texto` deve ser um texto C válido.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn en_escrever(texto: *const c_char) {
+    let texto = unsafe { ler(texto) };
+    com_jogo(|jogo| jogo.escrever(&texto));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn en_apagar() {
+    com_jogo(Jogo::apagar);
+}
+
+/// Preenche o som: `amostras` números, esquerda e direita alternadas.
+/// # Safety
+/// `saida` deve ter espaço para `amostras` números.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn en_som(saida: *mut f32, amostras: usize) {
+    let saida = unsafe { std::slice::from_raw_parts_mut(saida, amostras) };
+    saida.fill(0.0);
+    // A thread de áudio não espera: se a principal estiver trocando o jogo, sai silêncio.
+    if let Ok(som) = SOM.try_lock()
+        && let Some(som) = &*som
+    {
+        som.mix::<f32>(saida);
+    }
+}
+
+#[repr(C)]
+pub struct Numeros {
+    /// Bytes em uso pelo motor e pelas imagens.
+    pub motor: u64,
+    pub imagens: u64,
+    pub quadros: u64,
+    /// Arquivos que vieram da internet e do aparelho desde que o app abriu.
+    pub baixados: u64,
+    pub do_aparelho: u64,
+    /// Download antecipado, em bytes.
+    pub antecipado: u64,
+    pub antecipado_total: u64,
+    pub antecipado_falhas: u64,
+    pub antecipando: bool,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn en_numeros() -> Numeros {
+    let app = app();
+    let antecipado = &app.antecipado;
+    Numeros {
+        motor: ruffle_core::heap::live_bytes() as u64,
+        imagens: ruffle_core::heap::texture_bytes() as u64,
+        quadros: com_jogo(|jogo| jogo.quadros).unwrap_or(0),
+        baixados: app.armazem.baixados.load(Relaxed),
+        do_aparelho: app.armazem.do_aparelho.load(Relaxed),
+        antecipado: antecipado.feitos.load(Relaxed),
+        antecipado_total: antecipado.total.load(Relaxed),
+        antecipado_falhas: antecipado.falhas.load(Relaxed),
+        antecipando: antecipado.ativo.load(Relaxed),
+    }
+}
+
+/// Baixa os arquivos antes de jogar: todos, ou todos menos lutas e animações de história.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_baixar(tudo: bool) {
+    let app = app();
+    let antecipado = app.antecipado.clone();
+    if antecipado.ativo.swap(true, Relaxed) {
+        return;
+    }
+    antecipado.parar.store(false, Relaxed);
+    antecipado.feitos.store(0, Relaxed);
+    antecipado.total.store(0, Relaxed);
+    app.rede.spawn(async move {
+        match Publicacao::abrir(app.armazem.clone()).await {
+            Ok(publicacao) => antecipado.baixar(Arc::new(publicacao), tudo).await,
+            Err(e) => {
+                tracing::error!("Download antecipado: {e}");
+                antecipado.falhas.store(1, Relaxed);
+                antecipado.ativo.store(false, Relaxed);
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn en_parar_de_baixar() {
+    app().antecipado.parar.store(true, Relaxed);
+}

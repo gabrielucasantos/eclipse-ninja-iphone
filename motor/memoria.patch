@@ -373,18 +373,21 @@ index 8b02cb56..935256a1 100644
  
 diff --git a/core/src/heap.rs b/core/src/heap.rs
 new file mode 100644
-index 00000000..d8cf031d
+index 00000000..3556aa84
 --- /dev/null
 +++ b/core/src/heap.rs
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,90 @@
 +//! Counts the bytes currently allocated, so the player can tell when garbage piles up.
 +//!
 +//! The size of the WebAssembly memory is no substitute: it never shrinks, so garbage that refills
 +//! space freed by an earlier collection would go unnoticed.
++//!
++//! Elsewhere it's only enabled on iOS, where memory is just as scarce, or with
++//! `--cfg ruffle_count_heap`, as it installs a global allocator.
 +
 +use std::sync::atomic::{AtomicUsize, Ordering};
 +
-+#[cfg(target_family = "wasm")]
++#[cfg(any(target_family = "wasm", target_os = "ios", ruffle_count_heap))]
 +mod counting {
 +    use std::alloc::{GlobalAlloc, Layout, System};
 +    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -432,9 +435,9 @@ index 00000000..d8cf031d
 +
 +/// Bytes currently allocated, or 0 on platforms where they aren't counted.
 +pub fn live_bytes() -> usize {
-+    #[cfg(target_family = "wasm")]
++    #[cfg(any(target_family = "wasm", target_os = "ios", ruffle_count_heap))]
 +    return counting::LIVE.load(std::sync::atomic::Ordering::Relaxed);
-+    #[cfg(not(target_family = "wasm"))]
++    #[cfg(not(any(target_family = "wasm", target_os = "ios", ruffle_count_heap)))]
 +    return 0;
 +}
 +
