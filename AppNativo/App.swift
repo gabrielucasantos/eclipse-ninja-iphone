@@ -17,14 +17,110 @@ private func mb(_ bytes: UInt64) -> Int { Int(bytes / 1_048_576) }
 private let pastaDoJogo = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("jogo", isDirectory: true)
 
-/// Abre o compartilhar do iOS com os registros de erro desta vez e da anterior. Eles não têm a senha.
-private func enviarRegistro(de tela: UIViewController) {
-    let arquivos = ["registro.txt", "registro-anterior.txt", "medicao.json"]
-        .map { pastaDoJogo.appendingPathComponent($0) }
-        .filter { FileManager.default.fileExists(atPath: $0.path) }
-    let envio = UIActivityViewController(activityItems: arquivos, applicationActivities: nil)
+/// Abre o compartilhar do iOS com o relatório.
+private func enviarRelatorio(de tela: UIViewController) {
+    guard let arquivo = try? Relatorio.escrever(em: FileManager.default.temporaryDirectory) else { return }
+    let envio = UIActivityViewController(activityItems: [arquivo], applicationActivities: nil)
     envio.popoverPresentationController?.sourceView = tela.view
     tela.present(envio, animated: true)
+}
+
+// MARK: - Relatório
+
+/// Junta em um texto só a medição da última partida e os erros. Nada disso tem a senha.
+enum Relatorio {
+    static func escrever(em pasta: URL) throws -> URL {
+        let arquivo = pasta.appendingPathComponent("relatorio-eclipse.txt")
+        try montar().write(to: arquivo, atomically: true, encoding: .utf8)
+        return arquivo
+    }
+
+    private static func montar() -> String {
+        let app = Bundle.main.infoDictionary ?? [:]
+        let versao = "\(app["CFBundleShortVersionString"] ?? "?") (build \(app["CFBundleVersion"] ?? "?"))"
+        var partes = ["""
+        RELATÓRIO DO ECLIPSE NINJA
+        Gerado em \(data(Date()))
+        App \(versao) · \(aparelho()) · iOS \(UIDevice.current.systemVersion)
+        """]
+        if let r = Medicao.anterior(pastaDoJogo.appendingPathComponent("medicao.json")) {
+            partes += [resumo(r), porMinuto(r), pausas(r)]
+        } else {
+            partes.append(secao("ÚLTIMA PARTIDA", "Nenhuma partida medida nesta versão."))
+        }
+        partes.append(secao("ERROS DESDE QUE O APP ABRIU", erros("registro.txt")))
+        partes.append(secao("ERROS DA VEZ ANTERIOR EM QUE O APP FOI ABERTO", erros("registro-anterior.txt")))
+        return partes.joined(separator: "\n\n") + "\n"
+    }
+
+    private static func resumo(_ r: Medicao.Resumo) -> String {
+        let segundos = max(r.minutos * 60, 1)
+        let lentos = Int((r.segundosLentos / segundos * 100).rounded())
+        let fim = r.terminouBem ? "saiu normalmente" : "o app fechou ou foi fechado com o jogo aberto"
+        return secao("ÚLTIMA PARTIDA", """
+        Começo: \(data(r.inicio))
+        Duração: \(um(r.minutos)) min (mais \(um(r.minutosNoFundo)) min em segundo plano)
+        Fim: \(fim)
+        Fluidez: \(um(r.quadrosPorSegundo)) quadros por segundo, de 30; lento em \(lentos)% do tempo
+        Travadas de mais de meio segundo: \(r.pausas.count); a pior, \(r.piorPausa) ms
+        Memória: \(r.memoria) MB no fim, \(r.pico) MB no máximo, \(r.livre) MB livres; \(r.avisosDoIOS) avisos do iOS
+        Motor: \(r.motor) MB; imagens: \(r.imagens) MB
+        Tempo gasto: lógica \(r.logica) ms, desenho \(r.desenho) ms, limpeza \(r.limpeza) ms
+        Arquivos: \(r.baixados) da internet, \(r.doAparelho) do aparelho
+        Rede: \(r.rede)
+        Som: \(r.som)
+        Altura desenhada: \(r.pontos) pontos
+        """)
+    }
+
+    private static func porMinuto(_ r: Medicao.Resumo) -> String {
+        let nomes = r.colunas.components(separatedBy: ", ")
+        return secao("MINUTO A MINUTO (tempos em ms)", tabela(nomes, r.porMinuto) ?? "Menos de um minuto de jogo.")
+    }
+
+    private static func pausas(_ r: Medicao.Resumo) -> String {
+        let nomes = ["segundo", "duração", "limpeza", "lógica", "desenho"]
+        return secao("TRAVADAS DE MAIS DE MEIO SEGUNDO (em ms)", tabela(nomes, r.pausas) ?? "Nenhuma.")
+    }
+
+    private static func tabela(_ nomes: [String], _ linhas: [[Int]]) -> String? {
+        guard !linhas.isEmpty else { return nil }
+        let textos = [nomes] + linhas.map { $0.map(String.init) }
+        let larguras = nomes.indices.map { coluna in
+            textos.map { coluna < $0.count ? $0[coluna].count : 0 }.max() ?? 0
+        }
+        return textos.map { linha in
+            zip(linha, larguras).map { String(repeating: " ", count: $1 - $0.count) + $0 }.joined(separator: "  ")
+        }.joined(separator: "\n")
+    }
+
+    private static func erros(_ nome: String) -> String {
+        /// Com um erro que se repete muito, o começo e o fim bastam.
+        let limite = 100_000
+        let arquivo = pastaDoJogo.appendingPathComponent(nome)
+        guard let dados = try? Data(contentsOf: arquivo), !dados.isEmpty else { return "Nenhum." }
+        let texto = String(decoding: dados, as: UTF8.self)
+        guard texto.count > 2 * limite else { return texto.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return "\(texto.prefix(limite))\n[... parte do meio cortada ...]\n\(texto.suffix(limite))"
+    }
+
+    private static func secao(_ titulo: String, _ conteudo: String) -> String { "== \(titulo) ==\n\(conteudo)" }
+
+    private static func um(_ numero: Double) -> String { String(format: "%.1f", numero) }
+
+    private static func data(_ data: Date) -> String {
+        let formato = DateFormatter()
+        formato.locale = Locale(identifier: "pt_BR")
+        formato.dateFormat = "dd/MM/yyyy HH:mm:ss"
+        return formato.string(from: data)
+    }
+
+    /// O modelo, como "iPhone16,2"; não o nome que a pessoa deu ao aparelho.
+    private static func aparelho() -> String {
+        var sistema = utsname()
+        uname(&sistema)
+        return withUnsafeBytes(of: &sistema.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
 }
 
 // MARK: - Rede
@@ -285,6 +381,8 @@ final class Medicao {
         resumo.rede = Rede.unica.resumo
         resumo.som = "\(Som.situacao), \(numeros.som_segundos) s tocados, volume máximo \(numeros.som_pico / 10)%"
         if let dados = try? JSONEncoder().encode(resumo) { try? dados.write(to: arquivo, options: .atomic) }
+        // A prova automática guarda o relatório, para conferir como ele sai.
+        if ProcessInfo.processInfo.environment["EN_PROVA"] != nil { _ = try? Relatorio.escrever(em: pastaDoJogo) }
     }
 
     static func descrever(_ r: Resumo) -> String {
@@ -834,8 +932,8 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
         menu.addAction(UIAlertAction(title: imagemNitida ? "Desligar imagem nítida" : "Ligar imagem nítida", style: .default) { _ in
             imagemNitida.toggle()
         })
-        menu.addAction(UIAlertAction(title: "Enviar registro de erros", style: .default) { [weak self] _ in
-            if let self { enviarRegistro(de: self) }
+        menu.addAction(UIAlertAction(title: "Enviar relatório", style: .default) { [weak self] _ in
+            if let self { enviarRelatorio(de: self) }
         })
         menu.addAction(UIAlertAction(title: "Fechar", style: .cancel))
         present(menu, animated: true)
