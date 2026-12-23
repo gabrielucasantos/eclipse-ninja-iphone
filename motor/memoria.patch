@@ -949,7 +949,7 @@ index 432b31c3..1dbacc23 100644
      }
  }
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..db87da92 100644
+index 2ff44500..eb125a0a 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -7,7 +7,8 @@ use crate::avm1::Value;
@@ -1219,7 +1219,7 @@ index 2ff44500..db87da92 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3583,212 @@ mod frame_pacing_tests {
+@@ -3379,3 +3583,213 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -1345,6 +1345,7 @@ index 2ff44500..db87da92 100644
 +            let mut act = crate::avm2::Activation::from_domain(context, domain);
 +            let movie = act.caller_movie_or_root();
 +            let clip: DisplayObject = MovieClip::new(movie, act.gc()).into();
++            clip.set_placed_by_avm2_script(true);
 +            act.context.orphan_manager.add_orphan_obj(clip);
 +            act.context.orphan_manager.add_orphan_obj(clip);
 +        });
