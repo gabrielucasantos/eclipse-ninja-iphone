@@ -36,23 +36,22 @@ index 369c5cc3..b75eccd0 100644
  
  impl Deref for SwfMovie<'_> {
 diff --git a/core/src/avm2.rs b/core/src/avm2.rs
-index b500c9c0..9a7c4e89 100644
+index b500c9c0..8d0b9e7d 100644
 --- a/core/src/avm2.rs
 +++ b/core/src/avm2.rs
-@@ -417,6 +417,21 @@ impl<'gc> Avm2<'gc> {
+@@ -417,6 +417,20 @@ impl<'gc> Avm2<'gc> {
          }
      }
  
-+    /// Stops broadcasting frame events to the display objects of an unloaded movie.
-+    pub fn unregister_broadcast_listeners_of_movie(
++    /// Stops broadcasting frame events to unloaded content and its descendants.
++    pub fn unregister_broadcast_listeners_within(
 +        context: &mut UpdateContext<'gc>,
-+        movie: SwfMovie<'gc>,
++        content: DisplayObject<'gc>,
 +    ) {
 +        for bucket in context.avm2.broadcast_list.values_mut() {
 +            bucket.retain(|entry| match entry.upgrade(context.gc_context) {
-+                Some(object) => !object
-+                    .as_display_object()
-+                    .is_some_and(|dobj| SwfMovie::ptr_eq(&dobj.movie(), &movie)),
++                Some(object) => !std::iter::successors(object.as_display_object(), |o| o.parent())
++                    .any(|ancestor| DisplayObject::ptr_eq(ancestor, content)),
 +                None => false,
 +            });
 +        }
@@ -80,7 +79,7 @@ index 438da116..41007f4d 100644
  #[derive(Collect)]
  #[collect(no_drop)]
 diff --git a/core/src/avm2/globals/flash/display/loader.rs b/core/src/avm2/globals/flash/display/loader.rs
-index d9f22f16..66e2ee92 100644
+index d9f22f16..884c462c 100644
 --- a/core/src/avm2/globals/flash/display/loader.rs
 +++ b/core/src/avm2/globals/flash/display/loader.rs
 @@ -15,7 +15,7 @@ use crate::avm2::object::LoaderStream;
@@ -92,7 +91,7 @@ index d9f22f16..66e2ee92 100644
  use crate::avm2_stub_method;
  use crate::backend::navigator::{NavigationMethod, Request};
  use crate::config::NetworkingAccessMode;
-@@ -343,6 +343,31 @@ pub fn unload_and_stop<'gc>(
+@@ -343,6 +343,29 @@ pub fn unload_and_stop<'gc>(
      this: Value<'gc>,
      args: FunctionArgs<'_, 'gc>,
  ) -> Result<Value<'gc>, Error<'gc>> {
@@ -106,22 +105,20 @@ index d9f22f16..66e2ee92 100644
 +        .as_object()
 +        .unwrap();
 +    let loader_info = loader_info.as_loader_info_object().unwrap();
-+    let loaded_movie = match loader_info.loader_stream() {
-+        LoaderStream::Swf(movie, _) => Some(movie),
++    let content = match loader_info.loader_stream() {
++        LoaderStream::Swf(_, content) => Some(content),
 +        LoaderStream::NotYetLoaded(..) => None,
 +    };
 +
 +    loader_info.unload(activation.context);
 +
-+    if let Some(movie) = loaded_movie {
-+        let root = *activation.context.root_swf;
-+        if !SwfMovie::ptr_eq(&movie, &root) && activation.context.library.release_movie(movie, root)
-+        {
-+            Avm2::unregister_broadcast_listeners_of_movie(activation.context, movie);
-+        }
-+        if gc {
-+            *activation.context.needs_gc = true;
-+        }
++    if let Some(content) = content {
++        Avm2::unregister_broadcast_listeners_within(activation.context, content);
++    }
++    if gc {
++        // The classes and symbols of the movie stay usable for as long as the content keeps
++        // e.g. its application domain; the collection only frees them once out of reach.
++        *activation.context.needs_gc = true;
 +    }
 +
 +    Ok(Value::Undefined)
@@ -480,7 +477,7 @@ index 25758f83..289a2222 100644
  mod input;
  mod library;
 diff --git a/core/src/library.rs b/core/src/library.rs
-index 8954fb23..0aaf9510 100644
+index 8954fb23..545dae6e 100644
 --- a/core/src/library.rs
 +++ b/core/src/library.rs
 @@ -1,4 +1,5 @@
@@ -498,7 +495,7 @@ index 8954fb23..0aaf9510 100644
  use ruffle_render::backend::RenderBackend;
  use ruffle_render::bitmap::BitmapHandle;
  use ruffle_wstr::{WStr, WString};
-@@ -15,7 +16,89 @@ use swf::CharacterId;
+@@ -15,7 +16,81 @@ use swf::CharacterId;
  use crate::backend::ui::{FontDefinition, UiBackend};
  use crate::font::DefaultFont;
  use fnv::{FnvHashMap, FnvHashSet};
@@ -552,14 +549,6 @@ index 8954fb23..0aaf9510 100644
 +        self.0.iter().map(|(key, entry)| (key, &entry.value))
 +    }
 +
-+    fn remove(&mut self, key: &K) -> Option<V> {
-+        self.0.remove(key).map(|entry| entry.value)
-+    }
-+
-+    fn retain(&mut self, f: impl Fn(&V) -> bool) {
-+        self.0.retain(|_, entry| f(&entry.value));
-+    }
-+
 +    fn begin_collection(&mut self) {
 +        for entry in self.0.values_mut() {
 +            entry.reachable = false;
@@ -589,7 +578,7 @@ index 8954fb23..0aaf9510 100644
  
  #[derive(Clone, Collect)]
  #[collect(no_drop)]
-@@ -28,7 +111,7 @@ struct MovieSymbol<'gc>(SwfMovie<'gc>, CharacterId);
+@@ -28,7 +103,7 @@ struct MovieSymbol<'gc>(SwfMovie<'gc>, CharacterId);
  pub struct Avm2ClassRegistry<'gc> {
      /// A list of AVM2 class objects and the character IDs they are expected to
      /// instantiate.
@@ -598,7 +587,7 @@ index 8954fb23..0aaf9510 100644
  }
  
  impl Default for Avm2ClassRegistry<'_> {
-@@ -40,7 +123,7 @@ impl Default for Avm2ClassRegistry<'_> {
+@@ -40,7 +115,7 @@ impl Default for Avm2ClassRegistry<'_> {
  impl<'gc> Avm2ClassRegistry<'gc> {
      pub fn new() -> Self {
          Self {
@@ -607,23 +596,17 @@ index 8954fb23..0aaf9510 100644
          }
      }
  
-@@ -83,7 +166,14 @@ impl<'gc> Avm2ClassRegistry<'gc> {
+@@ -83,7 +158,8 @@ impl<'gc> Avm2ClassRegistry<'gc> {
              // instantiates the clip on the timeline.
              return;
          }
 -        self.class_map.insert(class_def, MovieSymbol(movie, symbol));
 +        self.class_map
 +            .get_or_insert_with(class_def, || MovieSymbol(movie, symbol));
-+    }
-+
-+    /// Forget every class associated with a symbol of the given movie.
-+    fn release_movie(&mut self, movie: SwfMovie<'gc>) {
-+        self.class_map
-+            .retain(|MovieSymbol(symbol_movie, _)| !SwfMovie::ptr_eq(symbol_movie, &movie));
      }
  }
  
-@@ -98,6 +188,9 @@ pub struct MovieLibrary<'gc> {
+@@ -98,6 +174,9 @@ pub struct MovieLibrary<'gc> {
      jpeg_tables: Option<SwfSlice>,
      fonts: FontMap<'gc>,
      avm2_domain: Option<Avm2Domain<'gc>>,
@@ -633,7 +616,7 @@ index 8954fb23..0aaf9510 100644
  }
  
  impl<'gc> MovieLibrary<'gc> {
-@@ -110,6 +203,7 @@ impl<'gc> MovieLibrary<'gc> {
+@@ -110,6 +189,7 @@ impl<'gc> MovieLibrary<'gc> {
              jpeg_tables: None,
              fonts: Default::default(),
              avm2_domain: None,
@@ -641,7 +624,7 @@ index 8954fb23..0aaf9510 100644
          }
      }
  
-@@ -122,6 +216,9 @@ impl<'gc> MovieLibrary<'gc> {
+@@ -122,6 +202,9 @@ impl<'gc> MovieLibrary<'gc> {
                  if let Character::Font(font) = character {
                      self.fonts.register(font);
                  }
@@ -651,78 +634,42 @@ index 8954fb23..0aaf9510 100644
                  e.insert(character);
                  true
              }
-@@ -377,25 +474,53 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
+@@ -377,11 +460,11 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
  
  #[derive(Collect)]
  #[collect(no_drop)]
 -struct MovieLibraries<'gc>(HashMap<SwfMovie<'gc>, MovieLibrary<'gc>>);
-+struct MovieLibraries<'gc>(
-+    EphemeronMap<SwfMovie<'gc>, MovieLibrary<'gc>>,
-+    /// Empty library handed out for movies that were released while some object still refers to
-+    /// them. Only present once a movie has been released.
-+    Option<MovieLibrary<'gc>>,
-+);
++struct MovieLibraries<'gc>(EphemeronMap<SwfMovie<'gc>, MovieLibrary<'gc>>);
  
  impl<'gc> MovieLibraries<'gc> {
      fn new() -> Self {
 -        Self(HashMap::new())
-+        Self(EphemeronMap::new(), None)
++        Self(EphemeronMap::new())
      }
  
      fn get(&self, key: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
--        self.0.get(&key)
-+        self.0.get(&key).or(self.1.as_ref())
-     }
+@@ -390,12 +473,11 @@ impl<'gc> MovieLibraries<'gc> {
  
      fn get_or_insert_mut(&mut self, movie: SwfMovie<'gc>) -> &mut MovieLibrary<'gc> {
--        self.0
+         self.0
 -            .entry(movie)
 -            .or_insert_with(|| MovieLibrary::new(movie))
-+        let fallback_domain = self.1.as_ref().and_then(|l| l.try_avm2_domain());
-+        self.0.get_or_insert_with(movie, || {
-+            let mut library = MovieLibrary::new(movie);
-+            library.avm2_domain = fallback_domain;
-+            library
-+        })
++            .get_or_insert_with(movie, || MovieLibrary::new(movie))
      }
  
      fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
 -        self.0.keys().copied()
 +        self.0.iter().map(|(movie, _)| *movie)
-+    }
-+
-+    /// Removes a movie, but only if no other movie shares its application domain: classes in a
-+    /// shared domain can still be instantiated after the movie that defined them is unloaded.
-+    fn release(&mut self, movie: SwfMovie<'gc>, root: SwfMovie<'gc>) -> Option<MovieLibrary<'gc>> {
-+        let Some(domain) = self.0.get(&movie).and_then(|l| l.try_avm2_domain()) else {
-+            return None;
-+        };
-+        let shared = self.0.iter().any(|(other, library)| {
-+            !SwfMovie::ptr_eq(other, &movie) && library.try_avm2_domain() == Some(domain)
-+        });
-+        if shared {
-+            return None;
-+        }
-+        if self.1.is_none() {
-+            let mut fallback = MovieLibrary::new(root);
-+            fallback.avm2_domain = self.0.get(&root).and_then(|l| l.try_avm2_domain());
-+            self.1 = Some(fallback);
-+        }
-+        self.0.remove(&movie)
      }
  }
  
-@@ -430,8 +555,19 @@ pub struct Library<'gc> {
+@@ -430,8 +512,15 @@ pub struct Library<'gc> {
      /// A list of the symbols associated with specific AVM2 constructor
      /// prototypes.
      avm2_class_registry: Avm2ClassRegistry<'gc>,
 +
 +    /// Every AVM2 `Sound` with data, to know when that data is no longer needed.
 +    sound_objects: Vec<(SoundObjectWeak<'gc>, TrackedSound)>,
-+
-+    /// Sounds of AVM2 movies that were released, but may still be used by a `Sound`.
-+    #[collect(require_static)]
-+    released_sounds: Vec<SoundHandle>,
  }
  
 +#[derive(Clone, Copy, Collect)]
@@ -732,32 +679,18 @@ index 8954fb23..0aaf9510 100644
  impl<'gc> Library<'gc> {
      pub fn empty() -> Self {
          Self {
-@@ -443,6 +579,8 @@ impl<'gc> Library<'gc> {
+@@ -443,6 +532,7 @@ impl<'gc> Library<'gc> {
              default_font_names: Default::default(),
              default_font_cache: Default::default(),
              avm2_class_registry: Default::default(),
 +            sound_objects: Vec::new(),
-+            released_sounds: Vec::new(),
          }
      }
  
-@@ -458,6 +596,71 @@ impl<'gc> Library<'gc> {
+@@ -458,6 +548,58 @@ impl<'gc> Library<'gc> {
          self.movie_libraries.known_movies()
      }
  
-+    /// Drops the symbols of a movie unloaded with `Loader.unloadAndStop`, so that its data can be
-+    /// garbage collected. Returns `false` if the movie had to be kept.
-+    pub fn release_movie(&mut self, movie: SwfMovie<'gc>, root: SwfMovie<'gc>) -> bool {
-+        let Some(library) = self.movie_libraries.release(movie, root) else {
-+            return false;
-+        };
-+        self.avm2_class_registry.release_movie(movie);
-+        if movie.is_action_script_3() {
-+            self.released_sounds.extend(library.sounds);
-+        }
-+        true
-+    }
-+
 +    pub fn track_sound(&mut self, object: SoundObjectWeak<'gc>, sound: SoundHandle) {
 +        self.sound_objects.push((object, TrackedSound(sound)));
 +    }
@@ -785,7 +718,7 @@ index 8954fb23..0aaf9510 100644
 +        }
 +
 +        classes.remove_unreachable();
-+        let mut unused = std::mem::take(&mut self.released_sounds);
++        let mut unused = Vec::new();
 +        for library in movies.remove_unreachable() {
 +            // AVM1 sound objects aren't tracked, so keep whatever they could be using.
 +            if library.swf.is_action_script_3() {
@@ -863,10 +796,33 @@ index bb2c6afa..4c48bda0 100644
      ///
      /// This is an associated function because we cannot borrow both the update
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..c3c5d900 100644
+index 2ff44500..22d29465 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
-@@ -339,6 +339,10 @@ pub struct Player {
+@@ -7,7 +7,8 @@ use crate::avm1::Value;
+ use crate::avm1::{Activation, ActivationIdentifier};
+ use crate::avm2::object::EventObject as Avm2EventObject;
+ use crate::avm2::{
+-    Activation as Avm2Activation, Avm2, CallStack, OptimizerSettings, SharedObjectObject,
++    Activation as Avm2Activation, Avm2, CallStack, Class as Avm2Class, Object as Avm2Object,
++    OptimizerSettings, SharedObjectObject,
+ };
+ use crate::backend::navigator::ErrorResponse;
+ use crate::backend::navigator::FetchReason;
+@@ -31,9 +32,9 @@ use crate::context_menu::{
+ };
+ use crate::display_object::Avm2MousePick;
+ use crate::display_object::{
+-    DisplayObject, EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState,
+-    StageScaleMode, StopOrPlay, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
+-    WindowMode,
++    BoundsMode, DisplayObject, EditText, GotoInfo, InteractiveObject, Stage, StageAlign,
++    StageDisplayState, StageScaleMode, StopOrPlay, TDisplayObject, TDisplayObjectContainer,
++    TInteractiveObject, WindowMode,
+ };
+ use crate::events::GamepadButton;
+ use crate::events::PlayerNotification;
+@@ -339,6 +340,10 @@ pub struct Player {
  
      run_state: RunState,
      needs_render: bool,
@@ -877,7 +833,7 @@ index 2ff44500..c3c5d900 100644
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2332,6 +2336,7 @@ impl Player {
+@@ -2332,6 +2337,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -885,7 +841,7 @@ index 2ff44500..c3c5d900 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2423,10 +2428,66 @@ impl Player {
+@@ -2423,10 +2429,122 @@ impl Player {
  
          // GC
          self.gc_arena.borrow_mut().collect_debt();
@@ -949,10 +905,66 @@ index 2ff44500..c3c5d900 100644
 +        }
 +    }
 +
++    /// The top and bottom, in stage pixels, of what shows of the tallest visible object whose class
++    /// derives from `base_class`. Classes implementing the interface `except` are skipped.
++    pub fn tallest_object(&mut self, base_class: &str, except: &str) -> Option<(f64, f64)> {
++        use crate::avm2::object::TObject as _;
++
++        /// Windows sit in layers close to the stage; don't walk through everything inside them.
++        const MAX_DEPTH: usize = 6;
++
++        fn named<'gc>(mc: &gc_arena::Mutation<'gc>, class: Avm2Class<'gc>, name: &str) -> bool {
++            let class = class.name();
++            // Most classes differ in the last part, so avoid building the whole name for them.
++            name.ends_with(&*class.local_name().to_utf8_lossy())
++                && class.to_qualified_name(mc).to_utf8_lossy() == name
++        }
++
++        self.mutate_with_update_context(|context| {
++            let mc = context.gc_context;
++            let mut tallest: Option<(f64, f64)> = None;
++            let mut pending = vec![(DisplayObject::from(context.stage), 0)];
++            while let Some((parent, depth)) = pending.pop() {
++                let Some(container) = parent.as_container() else {
++                    continue;
++                };
++                for child in container.iter_render_list().filter(|child| child.visible()) {
++                    let class = child
++                        .object2()
++                        .map(|object| Avm2Object::from(object).instance_class());
++                    let is_window = class.is_some_and(|class| {
++                        std::iter::successors(Some(class), |class| class.super_class())
++                            .any(|class| named(mc, class, base_class))
++                    });
++                    if !is_window {
++                        if depth < MAX_DEPTH {
++                            pending.push((child, depth + 1));
++                        }
++                        continue;
++                    }
++                    if class.is_some_and(|class| {
++                        let mut interfaces = class.all_interfaces().iter();
++                        interfaces.any(|class| named(mc, *class, except))
++                    }) {
++                        continue;
++                    }
++                    let bounds = visible_bounds(child, &child.local_to_global_matrix());
++                    if bounds.is_valid() {
++                        let (top, bottom) = (bounds.y_min.to_pixels(), bounds.y_max.to_pixels());
++                        if tallest.is_none_or(|(y_min, y_max)| bottom - top > y_max - y_min) {
++                            tallest = Some((top, bottom));
++                        }
++                    }
++                }
++            }
++            tallest
++        })
++    }
++
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3188,10 @@ impl PlayerBuilder {
+@@ -3127,6 +3245,10 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -963,10 +975,41 @@ index 2ff44500..c3c5d900 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3444,70 @@ mod frame_pacing_tests {
+@@ -3379,3 +3501,156 @@ mod frame_pacing_tests {
          );
      }
  }
++
++/// The bounds of an object as seen on screen: unlike `DisplayObject::world_bounds`, whatever is
++/// invisible doesn't count, and masked objects take no more room than their mask.
++fn visible_bounds<'gc>(object: DisplayObject<'gc>, matrix: &Matrix) -> Rectangle<Twips> {
++    let Some(container) = object
++        .as_container()
++        .filter(|_| object.scroll_rect().is_none())
++    else {
++        return object.bounds_with_transform(matrix, BoundsMode::Engine);
++    };
++    let mut bounds = *matrix * object.self_bounds(BoundsMode::Engine);
++    // The mask on the timeline currently in effect, up to this depth.
++    let mut masked_up_to = 0;
++    for child in container.iter_render_list() {
++        let is_mask = child.clip_depth() > 0;
++        if is_mask {
++            masked_up_to = child.clip_depth();
++        } else if (masked_up_to > 0 && child.depth() <= masked_up_to)
++            || child.maskee().is_some()
++            || !child.visible()
++        {
++            continue;
++        }
++        let shown = match child.masker() {
++            Some(masker) => visible_bounds(masker, &masker.local_to_global_matrix()),
++            None => visible_bounds(child, &(*matrix * child.base().matrix())),
++        };
++        bounds = bounds.union(&shown);
++    }
++    bounds
++}
 +
 +#[cfg(test)]
 +mod tests {
@@ -1032,6 +1075,61 @@ index 2ff44500..c3c5d900 100644
 +        assert_eq!(movies(&mut player), before - 3);
 +        assert!(player.audio.get_sound_duration(kept).is_none());
 +        assert!(player.audio.get_sound_duration(nested).is_none());
++    }
++
++    #[test]
++    fn measures_visible_part_of_window() {
++        use crate::avm2::{Activation as Act, Value as Avm2Value};
++
++        const WINDOW: &str = "flash.display::MovieClip";
++        const EXCEPT: &str = "flash.events::IEventDispatcher";
++
++        fn image<'gc>(act: &mut Act<'_, 'gc>, height: i32) -> DisplayObject<'gc> {
++            let classes = act.avm2().classes();
++            let (bitmapdata, bitmap) = (classes.bitmapdata, classes.bitmap);
++            let data = bitmapdata.construct(act, &[10.into(), height.into()]);
++            display_object(bitmap.construct(act, &[data.unwrap()]).unwrap())
++        }
++        fn display_object<'gc>(value: Avm2Value<'gc>) -> DisplayObject<'gc> {
++            value.as_object().unwrap().as_display_object().unwrap()
++        }
++
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++        assert_eq!(player.tallest_object(WINDOW, EXCEPT), None);
++
++        player.mutate_with_update_context(|context| {
++            let domain = context.avm2.stage_domain();
++            let mut act = Act::from_domain(context, domain);
++            let window = act.avm2().classes().movieclip.construct(&mut act, &[]);
++            let window = display_object(window.unwrap());
++            let layer = act.avm2().classes().sprite.construct(&mut act, &[]);
++            let layer = display_object(layer.unwrap());
++
++            let background = image(&mut act, 747);
++            let list = image(&mut act, 4000);
++            let mask = image(&mut act, 300);
++            let hidden = image(&mut act, 5000);
++            list.set_masker(act.gc(), Some(mask), true);
++            hidden.set_visible(act.context, false);
++            for (index, child) in [background, list, mask, hidden].into_iter().enumerate() {
++                let mut window = window.as_container().unwrap();
++                window.insert_at_index(act.context, child, index);
++            }
++            window.set_y(Twips::from_pixels_i32(-60));
++            let mut container = layer.as_container().unwrap();
++            container.insert_at_index(act.context, window, 0);
++            let mut stage = act.context.stage;
++            stage.insert_at_index(act.context, layer, 0);
++        });
++        assert_eq!(player.tallest_object(WINDOW, "none"), Some((-60.0, 687.0)));
++        assert_eq!(player.tallest_object(WINDOW, EXCEPT), None);
++
++        player.mutate_with_update_context(|context| {
++            let layer = context.stage.child_by_index(0).unwrap();
++            layer.set_visible(context, false);
++        });
++        assert_eq!(player.tallest_object(WINDOW, "none"), None);
 +    }
 +}
 diff --git a/web/src/lib.rs b/web/src/lib.rs

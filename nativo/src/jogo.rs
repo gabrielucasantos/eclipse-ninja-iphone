@@ -255,6 +255,30 @@ pub struct Jogo {
     pub publicacao: Arc<Publicacao>,
     /// Quadros desenhados, para medir a fluidez.
     pub quadros: u64,
+    /// Tamanho pedido pelo app, no qual chegam os toques.
+    tamanho: (u32, u32),
+    /// Quanto o palco está maior que `tamanho`, para caber uma janela alta.
+    afastado: f64,
+    /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
+    proposta: f64,
+    voltas: u32,
+}
+
+/// Classe das janelas do jogo, e a das que já se ajustam sozinhas ao tamanho da tela.
+const JANELA: &str = "com.tencent.morefun.naruto.plugin.ui.box::BaseBox";
+const TELA_CHEIA: &str = "com.tencent.morefun.naruto.plugin.ui.box::IFullScreenBox";
+/// Além desta altura, os textos ficariam pequenos demais no iPhone.
+const ALTURA_MAXIMA: f64 = 800.0;
+/// O jogo centraliza pelo fundo da janela, e os enfeites podem sobrar mais de um lado que do outro.
+const FOLGA_MAXIMA: f64 = 80.0;
+/// De quantos em quantos quadros da tela procurar janelas altas.
+const INTERVALO_DAS_JANELAS: u32 = 15;
+
+/// Altura do palco para caber uma janela que, no palco de altura `atual`, vai de `topo` a `fundo`.
+fn altura_para(atual: f64, (topo, fundo): (f64, f64)) -> f64 {
+    let janela = fundo - topo;
+    let centralizada = (atual - 2.0 * topo).max(2.0 * fundo - atual);
+    centralizada.clamp(janela, janela + FOLGA_MAXIMA).min(ALTURA_MAXIMA)
 }
 
 pub enum Toque {
@@ -322,7 +346,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0 }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, tamanho: (width, height), afastado: 1.0, proposta: 0.0, voltas: 0 }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -331,6 +355,10 @@ impl Jogo {
         let agora = Instant::now();
         let passou = agora - self.antes;
         self.antes = agora;
+        self.voltas = self.voltas.wrapping_add(1);
+        if self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
+            self.enquadrar();
+        }
         let mut player = self.player.lock().unwrap();
         player.tick(FloatDuration::from_secs(passou.as_secs_f64()));
         if player.needs_render() {
@@ -345,11 +373,40 @@ impl Jogo {
     }
 
     pub fn redimensionar(&mut self, width: u32, height: u32) {
+        self.tamanho = (width, height);
+        self.aplicar_tamanho();
+    }
+
+    /// Algumas janelas do jogo são mais altas que o palco do iPhone e ficariam cortadas: enquanto
+    /// uma delas está aberta, o palco aumenta.
+    fn enquadrar(&mut self) {
+        let base = f64::from(self.tamanho.1);
+        let atual = base * self.afastado;
+        let janela = self.player.lock().unwrap().tallest_object(JANELA, TELA_CHEIA);
+        let altura = match janela {
+            Some((topo, fundo)) if fundo - topo > base && fundo > 0.0 && topo < atual => {
+                // Com a janela aberta, o palco só cresce, para a tela não ficar oscilando.
+                altura_para(atual, (topo, fundo)).max(atual)
+            }
+            _ => base,
+        };
+        let repetida = (altura - self.proposta).abs() < 1.0;
+        self.proposta = altura;
+        if repetida && (altura - atual).abs() >= 1.0 {
+            self.afastado = altura / base;
+            self.aplicar_tamanho();
+        }
+    }
+
+    fn aplicar_tamanho(&mut self) {
+        let aumentar = |lado: u32| (f64::from(lado) * self.afastado).round() as u32;
+        let (width, height) = (aumentar(self.tamanho.0), aumentar(self.tamanho.1));
         let dimensoes = ViewportDimensions { width, height, scale_factor: 1.0 };
         self.player.lock().unwrap().set_viewport_dimensions(dimensoes);
     }
 
     pub fn toque(&mut self, toque: Toque, x: f64, y: f64) {
+        let (x, y) = (x * self.afastado, y * self.afastado);
         let mut player = self.player.lock().unwrap();
         player.set_mouse_in_stage(true);
         player.handle_event(PlayerEvent::MouseMove { x, y });
@@ -398,4 +455,22 @@ fn tecla(player: &mut Player, physical_key: PhysicalKey, nome: NamedKey, code: T
     player.handle_event(PlayerEvent::KeyDown { key });
     player.handle_event(PlayerEvent::TextControl { code });
     player.handle_event(PlayerEvent::KeyUp { key });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn altura_cabe_a_janela_toda() {
+        // Janela de 747 centralizada em 600, e a mesma depois de o palco crescer.
+        assert_eq!(altura_para(600.0, (-73.5, 673.5)), 747.0);
+        assert_eq!(altura_para(747.0, (0.0, 747.0)), 747.0);
+        // Sobrando mais para cima: cresce até os dois lados caberem, também sem oscilar.
+        assert_eq!(altura_para(600.0, (-88.5, 658.5)), 777.0);
+        assert_eq!(altura_para(777.0, (0.0, 747.0)), 777.0);
+        // Limites.
+        assert_eq!(altura_para(600.0, (-300.0, 447.0)), 800.0);
+        assert_eq!(altura_para(600.0, (-2000.0, 2000.0)), 800.0);
+    }
 }

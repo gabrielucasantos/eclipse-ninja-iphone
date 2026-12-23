@@ -2,13 +2,15 @@
 
 Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 
-- `Loader.unloadAndStop` libera a biblioteca do SWF, se nenhum outro SWF usar o mesmo ApplicationDomain;
+- `Loader.unloadAndStop` para os eventos do conteúdo e pede uma coleta; as classes e imagens do SWF continuam
+  valendo enquanto o jogo guardar o ApplicationDomain (apagá-las na hora quebrava a troca de cena na guilda);
 - `System.gc` funciona (antes era vazio);
 - coleta completa quando a memória em uso cresce 48 MB ou as texturas crescem 96 MB;
 - essa coleta também libera os SWF, as imagens e os sons que nada no jogo alcança mais, mesmo sem
   `unloadAndStop` (antes a biblioteca do Ruffle os prendia para sempre);
 - o carregamento de uma imagem é encerrado ao terminar (antes o Ruffle guardava cada imagem carregada por AS3
   para sempre);
+- `Player::tallest_object` mede a maior janela visível, para o app da 2.0 afastar a tela quando ela não cabe;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.
 
