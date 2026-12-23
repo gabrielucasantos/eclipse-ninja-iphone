@@ -368,11 +368,178 @@ index 8b02cb56..935256a1 100644
      /// The root SWF file.
      pub root_swf: &'gc mut SwfMovie<'gc>,
  
+diff --git a/core/src/display_object.rs b/core/src/display_object.rs
+index 61b8ae19..5e694926 100644
+--- a/core/src/display_object.rs
++++ b/core/src/display_object.rs
+@@ -1,3 +1,4 @@
++use crate::orphan_manager::SleepState;
+ use crate::avm1::{
+     ActivationIdentifier as Avm1ActivationIdentifier, Object as Avm1Object, Value as Avm1Value,
+ };
+@@ -318,6 +319,9 @@ pub struct DisplayObjectBase<'gc> {
+ 
+     /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
+     scaling_grid: Cell<Rectangle<Twips>>,
++
++    #[collect(require_static)]
++    sleep_state: SleepState,
+ }
+ 
+ #[derive(Clone)]
+@@ -362,6 +366,7 @@ impl Default for DisplayObjectBase<'_> {
+             flags: Cell::new(DisplayObjectFlags::VISIBLE),
+             scroll_rect: Cell::new(None),
+             next_scroll_rect: Default::default(),
++            sleep_state: Default::default(),
+             scaling_grid: Default::default(),
+         }
+     }
+@@ -690,6 +695,10 @@ impl<'gc> DisplayObjectBase<'gc> {
+         self.contains_flag(DisplayObjectFlags::AVM1_PENDING_REMOVAL)
+     }
+ 
++    pub fn sleep_state(&self) -> &SleepState {
++        &self.sleep_state
++    }
++
+     pub fn should_skip_next_enter_frame(&self) -> bool {
+         self.contains_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME)
+     }
+@@ -1955,8 +1964,10 @@ pub trait TDisplayObject<'gc>:
+     #[no_dynamic]
+     fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
+         let had_parent = self.parent().is_some();
++        self.wake_orphan();
+         let write = Gc::write(context.gc(), self.base());
+         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
++        self.wake_orphan();
+         let parent_removed = had_parent && parent.is_none();
+ 
+         if parent_removed {
+@@ -1968,6 +1979,18 @@ pub trait TDisplayObject<'gc>:
+         }
+     }
+ 
++    /// If this is part of an object without a parent that was set aside for having nothing to run,
++    /// makes it run its frames again. To be called before anything that gives it something to run.
++    #[no_dynamic]
++    fn wake_orphan(self) {
++        let mut root: DisplayObject<'gc> = self.into();
++        while let Some(parent) = root.parent() {
++            root = parent;
++        }
++        let address = root.as_ptr() as *const () as usize;
++        root.base().sleep_state().wake(address);
++    }
++
+     /// This method is called when the parent is removed.
+     /// It may be overwritten to inject some implementation-specific behavior.
+     fn on_parent_removed(self, _context: &mut UpdateContext<'gc>) {}
+diff --git a/core/src/display_object/avm2_button.rs b/core/src/display_object/avm2_button.rs
+index 02f3cce0..382bf697 100644
+--- a/core/src/display_object/avm2_button.rs
++++ b/core/src/display_object/avm2_button.rs
+@@ -297,6 +297,14 @@ impl<'gc> Avm2Button<'gc> {
+     }
+ 
+     /// Get all the display objects representing button states.
++    /// Whether running a frame would do nothing, given which children have nothing to run.
++    pub fn is_idle(self, is_idle_child: impl FnMut(DisplayObject<'gc>) -> bool) -> bool {
++        self.0.object.get().is_some()
++            && !self.0.needs_frame_construction.get()
++            && !self.0.weird_framescript_order.get()
++            && self.all_state_children(false).all(is_idle_child)
++    }
++
+     fn all_state_children(
+         &self,
+         weird_order: bool,
+diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
+index 87da280c..7a88826b 100644
+--- a/core/src/display_object/movie_clip.rs
++++ b/core/src/display_object/movie_clip.rs
+@@ -378,6 +378,7 @@ impl<'gc> MovieClip<'gc> {
+         is_root: bool,
+         loader_info: Option<LoaderInfoObject<'gc>>,
+     ) {
++        self.wake_orphan();
+         let write = Gc::write(context.gc(), self.0);
+ 
+         let movie = movie.unwrap_or_else(|| {
+@@ -876,6 +877,7 @@ impl<'gc> MovieClip<'gc> {
+     }
+ 
+     pub fn play(self) {
++        self.wake_orphan();
+         self.0.play()
+     }
+ 
+@@ -924,6 +926,7 @@ impl<'gc> MovieClip<'gc> {
+     /// This is treated as an 'explicit' goto: frame scripts and other frame
+     /// lifecycle events will be retriggered.
+     pub fn goto_frame(self, context: &mut UpdateContext<'gc>, goto_info: GotoInfo) {
++        self.wake_orphan();
+         // Clamp frame number in bounds.
+         let goto_info = GotoInfo {
+             frame: goto_info.frame.max(1),
+@@ -1179,6 +1182,7 @@ impl<'gc> MovieClip<'gc> {
+ 
+     /// This sets the current frame of this MovieClip to a given number.
+     pub fn set_current_frame(self, current_frame: FrameNumber) {
++        self.wake_orphan();
+         self.0.current_frame.set(current_frame);
+     }
+ 
+@@ -2171,6 +2175,7 @@ impl<'gc> MovieClip<'gc> {
+         callable: Option<Avm2Object<'gc>>,
+         context: &mut UpdateContext<'gc>,
+     ) {
++        self.wake_orphan();
+         let current_frame = self.current_frame();
+ 
+         let write = unlock!(Gc::write(context.gc(), self.0), MovieClipData, cell);
+@@ -2537,6 +2542,27 @@ impl<'gc> MovieClip<'gc> {
+         }
+     }
+ 
++    /// Whether running a frame of this clip, apart from its children, would do nothing.
++    pub fn is_idle(self) -> bool {
++        // A script only runs again after the clip leaves its frame.
++        let script_frame = self.0.queued_script_frame.get();
++        let has_script_to_run = self.last_queued_script_frame() != Some(script_frame)
++            && self.has_frame_script(script_frame);
++
++        self.0.object2.get().is_some()
++            && self.initialized()
++            && !self.playing()
++            && !has_script_to_run
++            && !self.0.loop_queued()
++            && !self
++                .0
++                .contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME)
++            && !self.is_executing_avm2_frame_script()
++            && !self.base().should_skip_next_enter_frame()
++            && self.0.queued_goto.get().is_none()
++            && self.0.queued_tags.borrow().is_empty()
++    }
++
+     fn check_has_pending_script(self) {
+         let has_pending_script = self.has_frame_script(self.0.current_frame.get());
+         self.set_has_pending_script(has_pending_script);
 diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
-index 560f0c77..3a583633 100644
+index 560f0c77..386e53e8 100644
 --- a/core/src/frame_lifecycle.rs
 +++ b/core/src/frame_lifecycle.rs
-@@ -134,6 +134,13 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -109,6 +109,7 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
+     // This performs special handling of clips which became orphaned as
+     // a result of a RemoveObject tag - see `cleanup_dead_orphans` for details.
+     context.orphan_manager.cleanup_dead_orphans(context.gc());
++    context.orphan_manager.put_idle_to_sleep(context.gc());
+ 
+     *context.frame_phase = FramePhase::Idle;
+ }
+@@ -134,6 +135,13 @@ pub fn run_inner_goto_frame<'gc>(
          return;
      }
  
@@ -386,7 +553,7 @@ index 560f0c77..3a583633 100644
      let stage = context.stage;
      let old_phase = *context.frame_phase;
  
-@@ -181,7 +188,8 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -181,7 +189,8 @@ pub fn run_inner_goto_frame<'gc>(
  pub fn broadcast_frame_entered(context: &mut UpdateContext) {
      let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
      let dobject_constr = context.avm2.classes().display_object;
@@ -844,60 +1011,204 @@ index bb2c6afa..4c48bda0 100644
      ///
      /// This is an associated function because we cannot borrow both the update
 diff --git a/core/src/orphan_manager.rs b/core/src/orphan_manager.rs
-index 432b31c3..1dbacc23 100644
+index 432b31c3..158e12cf 100644
 --- a/core/src/orphan_manager.rs
 +++ b/core/src/orphan_manager.rs
-@@ -2,8 +2,10 @@
+@@ -1,9 +1,15 @@
+ //! Special handling for AVM2 orphan objects
  
  use crate::context::UpdateContext;
- use crate::display_object::{DisplayObject, DisplayObjectWeak, TDisplayObject};
-+use fnv::FnvHashSet;
+-use crate::display_object::{DisplayObject, DisplayObjectWeak, TDisplayObject};
++use crate::display_object::{
++    DisplayObject, DisplayObjectWeak, TDisplayObject, TDisplayObjectContainer,
++};
++use fnv::{FnvHashMap, FnvHashSet};
  use gc_arena::{Collect, Mutation};
++use std::cell::{Cell, RefCell};
++use std::collections::BTreeMap;
  use std::rc::Rc;
 +use std::sync::atomic::Ordering;
  
  /// The list of 'orphan' objects - these objects have no parent,
  /// so we need to manually run their frames in `run_all_phases_avm2` to match
-@@ -18,6 +20,10 @@ use std::rc::Rc;
+@@ -14,14 +20,68 @@ use std::rc::Rc;
+ /// alive if they would otherwise be garbage-collected. The movie will
+ /// stop ticking whenever garbage collection runs if there are no more
+ /// strong references around (this matches Flash's behavior).
++///
++/// Content that keeps thousands of clips around for later use would spend most of its time on them,
++/// even though nearly all are stopped. So those with nothing to run are set aside at the end of the
++/// frame, until something happens to them: see `DisplayObject::wake_orphan`.
+ #[derive(Collect)]
  #[collect(no_drop)]
  pub struct OrphanManager<'gc> {
-     orphans: Rc<Vec<DisplayObjectWeak<'gc>>>,
+-    orphans: Rc<Vec<DisplayObjectWeak<'gc>>>,
++    /// In the order they were added, which is the order in which they run.
++    orphans: Rc<Vec<Orphan<'gc>>>,
 +
-+    /// The addresses of everything in `orphans`, as looking through a long list for every object
-+    /// that is created or removed gets slow.
++    /// Those with nothing to run, by address.
++    asleep: FnvHashMap<usize, Orphan<'gc>>,
++
++    /// The addresses of everything in `orphans` and `asleep`, as looking through a long list for
++    /// every object that is created or removed gets slow.
 +    addresses: FnvHashSet<usize>,
++
++    #[collect(require_static)]
++    waker: Rc<Waker>,
++
++    next_order: u64,
++    frames: u32,
++}
++
++#[derive(Clone, Copy, Collect)]
++#[collect(no_drop)]
++struct Orphan<'gc> {
++    object: DisplayObjectWeak<'gc>,
++    order: u64,
++}
++
++impl Orphan<'_> {
++    fn address(&self) -> usize {
++        self.object.as_ptr() as *const () as usize
++    }
++}
++
++/// Collects the addresses of the orphans that have something to run again.
++#[derive(Default)]
++struct Waker(RefCell<Vec<usize>>);
++
++/// Part of every display object. Only set while it's an orphan that was set aside.
++#[derive(Default)]
++pub struct SleepState(Cell<Option<Rc<Waker>>>);
++
++impl Clone for SleepState {
++    fn clone(&self) -> Self {
++        // The orphan is the original object, not the copy.
++        Self::default()
++    }
++}
++
++impl SleepState {
++    pub fn wake(&self, address: usize) {
++        if let Some(waker) = self.0.take() {
++            waker.0.borrow_mut().push(address);
++        }
++    }
  }
  
  impl<'gc> OrphanManager<'gc> {
-@@ -33,15 +39,22 @@ impl<'gc> OrphanManager<'gc> {
+-    fn orphans_mut(&mut self) -> &mut Vec<DisplayObjectWeak<'gc>> {
++    fn orphans_mut(&mut self) -> &mut Vec<Orphan<'gc>> {
+         Rc::make_mut(&mut self.orphans)
+     }
+ 
+@@ -33,38 +93,142 @@ impl<'gc> OrphanManager<'gc> {
      pub fn add_orphan_obj(&mut self, dobj: DisplayObject<'gc>) {
          // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
          // so the pointers can't overlap by accident.
 -        if self
 -            .orphans
--            .iter()
++        if self.addresses.insert(dobj.as_ptr() as *const () as usize) {
++            let order = self.next_order;
++            self.next_order += 1;
++            self.orphans_mut().push(Orphan {
++                object: dobj.downgrade(),
++                order,
++            });
++        }
++    }
++
++    /// Puts back the orphans that something happened to, and returns them.
++    fn wake_pending(&mut self) -> Vec<Orphan<'gc>> {
++        if self.waker.0.borrow().is_empty() {
++            return Vec::new();
++        }
++        let addresses = self.waker.0.take();
++        let woken: Vec<_> = addresses
+             .iter()
 -            .all(|d| !std::ptr::eq(d.as_ptr(), dobj.as_ptr()))
 -        {
-+        if self.addresses.insert(dobj.as_ptr() as *const () as usize) {
-             self.orphans_mut().push(dobj.downgrade());
+-            self.orphans_mut().push(dobj.downgrade());
++            .filter_map(|address| self.asleep.remove(address))
++            .collect();
++        let orphans = self.orphans_mut();
++        for orphan in &woken {
++            let index = orphans.partition_point(|other| other.order < orphan.order);
++            orphans.insert(index, *orphan);
          }
-     }
- 
-+    /// How many of them haven't been garbage collected.
-+    pub fn live_count(&self, mc: &Mutation<'gc>) -> u64 {
-+        let live = self.orphans.iter().filter(|d| d.upgrade(mc).is_some());
-+        live.count() as u64
++        woken
++    }
++
++    /// Sets aside the orphans that have nothing to run. To be called at the end of a frame.
++    pub fn put_idle_to_sleep(&mut self, mc: &Mutation<'gc>) {
++        /// How often to look for orphans that were garbage collected while asleep.
++        const CLEANUP_INTERVAL: u32 = 300;
++
++        self.wake_pending();
++        let mut idle = Vec::new();
++        let waker = self.waker.clone();
++        self.orphans_mut().retain(|orphan| {
++            let is_idle = valid_orphan(orphan.object, mc).is_some_and(|dobj| {
++                let is_idle = is_idle(dobj);
++                if is_idle {
++                    dobj.base().sleep_state().0.set(Some(waker.clone()));
++                }
++                is_idle
++            });
++            if is_idle {
++                idle.push(*orphan);
++            }
++            !is_idle
++        });
++        self.asleep
++            .extend(idle.into_iter().map(|orphan| (orphan.address(), orphan)));
++
++        self.frames += 1;
++        if self.frames >= CLEANUP_INTERVAL {
++            self.frames = 0;
++            self.forget_collected(mc);
++        }
++        self.update_stats();
++    }
++
++    fn forget_collected(&mut self, mc: &Mutation<'gc>) {
++        let addresses = &mut self.addresses;
++        self.asleep.retain(|address, orphan| {
++            let alive = orphan.object.upgrade(mc).is_some();
++            if !alive {
++                addresses.remove(address);
++            }
++            alive
++        });
++    }
++
++    fn update_stats(&self) {
++        let awake = self.orphans.len() as u64;
++        crate::stats::ORPHANS_AWAKE.store(awake, Ordering::Relaxed);
++        crate::stats::ORPHAN_COUNT.store(awake + self.asleep.len() as u64, Ordering::Relaxed);
++    }
++
++    /// The orphans that haven't been garbage collected.
++    pub fn alive(&self, mc: &Mutation<'gc>) -> impl Iterator<Item = DisplayObject<'gc>> {
++        let all = self.orphans.iter().chain(self.asleep.values());
++        all.filter_map(|orphan| orphan.object.upgrade(mc))
 +    }
 +
 +    #[cfg(test)]
-+    pub fn is_consistent(&self) -> bool {
-+        self.orphans.len() == self.addresses.len()
-+    }
-+
++    pub fn count_asleep(&self) -> usize {
++        assert_eq!(self.orphans.len() + self.asleep.len(), self.addresses.len());
++        self.asleep.len()
+     }
+ 
      pub fn each_orphan_obj(
          context: &mut UpdateContext<'gc>,
          mut f: impl FnMut(DisplayObject<'gc>, &mut UpdateContext<'gc>),
-@@ -52,19 +65,22 @@ impl<'gc> OrphanManager<'gc> {
+     ) {
++        context.orphan_manager.wake_pending();
++
+         // Clone the Rc before iterating over it. Any modifications must go through
+         // `Rc::make_mut` in `orphan_objects_mut`, which will leave this `Rc` unmodified.
+         // This ensures that any orphan additions/removals done by `f` will not affect
          // the iteration in this method.
          let orphan_objs: Rc<_> = context.orphan_manager.orphans.clone();
  
@@ -905,9 +1216,27 @@ index 432b31c3..1dbacc23 100644
 -            if let Some(dobj) = valid_orphan(*orphan, context.gc()) {
 -                f(dobj, context);
 +        crate::stats::ORPHANS.measure(|| {
-+            for orphan in orphan_objs.iter() {
-+                if let Some(dobj) = valid_orphan(*orphan, context.gc()) {
++            let mut listed = orphan_objs.iter().copied().peekable();
++            // Orphans that `f` woke up. They were there all along, so they still get their turn.
++            let mut woken = BTreeMap::new();
++
++            loop {
++                let next_woken = woken.first_key_value().map(|(order, _)| *order);
++                let orphan = match (listed.peek(), next_woken) {
++                    (Some(orphan), Some(order)) if order < orphan.order => woken.pop_first(),
++                    (None, Some(_)) => woken.pop_first(),
++                    _ => listed.next().map(|orphan| (orphan.order, orphan)),
++                };
++                let Some((order, orphan)) = orphan else {
++                    break;
++                };
++                if let Some(dobj) = valid_orphan(orphan.object, context.gc()) {
 +                    f(dobj, context);
++                    for orphan in context.orphan_manager.wake_pending() {
++                        if orphan.order > order {
++                            woken.insert(orphan.order, orphan);
++                        }
++                    }
 +                }
              }
 -        }
@@ -918,38 +1247,79 @@ index 432b31c3..1dbacc23 100644
      /// that have been garbage collected, or are no longer orphans
      /// (they've since acquired a parent).
      pub fn cleanup_dead_orphans(&mut self, mc: &Mutation<'gc>) {
++        self.wake_pending();
 +        let mut addresses = std::mem::take(&mut self.addresses);
          self.orphans_mut().retain(|d| {
 -            if let Some(dobj) = valid_orphan(*d, mc) {
-+            let keep = if let Some(dobj) = valid_orphan(*d, mc) {
++            let keep = if let Some(dobj) = valid_orphan(d.object, mc) {
                  // All clips that become orphaned (have their parent removed, or start out with no parent)
                  // get added to the orphan list. However, there's a distinction between clips
                  // that are removed from a RemoveObject tag, and clips that are removed from ActionScript.
-@@ -88,8 +104,14 @@ impl<'gc> OrphanManager<'gc> {
+@@ -88,8 +252,13 @@ impl<'gc> OrphanManager<'gc> {
                  dobj.placed_by_avm2_script()
              } else {
                  false
 +            };
 +            if !keep {
-+                addresses.remove(&(d.as_ptr() as *const () as usize));
++                addresses.remove(&d.address());
              }
 +            keep
          });
 +        self.addresses = addresses;
-+        crate::stats::ORPHAN_COUNT.store(self.orphans.len() as u64, Ordering::Relaxed);
      }
  }
  
-@@ -97,6 +119,7 @@ impl Default for OrphanManager<'_> {
+@@ -97,6 +266,11 @@ impl Default for OrphanManager<'_> {
      fn default() -> Self {
          Self {
              orphans: Rc::new(Vec::new()),
++            asleep: Default::default(),
 +            addresses: Default::default(),
++            waker: Default::default(),
++            next_order: 0,
++            frames: 0,
          }
      }
  }
+@@ -110,3 +284,36 @@ fn valid_orphan<'gc>(
+ ) -> Option<DisplayObject<'gc>> {
+     dobj.upgrade(mc).filter(|dobj| dobj.parent().is_none())
+ }
++
++/// Whether running the frames of this object, with everything inside, would do nothing at all.
++/// This has to cover whatever `enter_frame`, `construct_frame` and `run_frame_scripts` do, and
++/// anything that changes the answer has to call `DisplayObject::wake_orphan`.
++fn is_idle<'gc>(dobj: DisplayObject<'gc>) -> bool {
++    if !dobj.movie().is_action_script_3() {
++        return false;
++    }
++    // Waking up goes through the parents.
++    let is_idle_child = |child: DisplayObject<'gc>| {
++        child
++            .parent()
++            .is_some_and(|parent| DisplayObject::ptr_eq(parent, dobj))
++            && is_idle(child)
++    };
++    match dobj {
++        DisplayObject::MovieClip(clip) => {
++            clip.is_idle() && clip.iter_render_list().all(is_idle_child)
++        }
++        DisplayObject::LoaderDisplay(loader) => {
++            !loader.base().should_skip_next_enter_frame()
++                && loader.iter_render_list().all(is_idle_child)
++        }
++        DisplayObject::Avm2Button(button) => button.is_idle(is_idle_child),
++        DisplayObject::Bitmap(_) | DisplayObject::TextLine(_) => true,
++        DisplayObject::EditText(_)
++        | DisplayObject::Graphic(_)
++        | DisplayObject::MorphShape(_)
++        | DisplayObject::Text(_)
++        | DisplayObject::Video(_) => dobj.object2().is_some(),
++        DisplayObject::Stage(_) | DisplayObject::Avm1Button(_) => false,
++    }
++}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..eb125a0a 100644
+index 2ff44500..7932b4a0 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -7,7 +7,8 @@ use crate::avm1::Value;
@@ -1005,7 +1375,7 @@ index 2ff44500..eb125a0a 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2432,198 @@ impl Player {
+@@ -2422,11 +2432,227 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -1091,7 +1461,9 @@ index 2ff44500..eb125a0a 100644
 +        self.live_after_full_gc = crate::heap::live_bytes();
 +        self.textures_after_full_gc = crate::heap::texture_bytes();
 +        self.orphans_after_full_gc = self
-+            .mutate_with_update_context(|context| context.orphan_manager.live_count(context.gc()));
++            .mutate_with_update_context(|context| {
++            context.orphan_manager.alive(context.gc()).count() as u64
++        });
 +        self.last_full_gc = Some(Instant::now());
 +    }
 +
@@ -1122,6 +1494,33 @@ index 2ff44500..eb125a0a 100644
 +        for sound in unused_sounds {
 +            self.audio.unregister_sound(sound);
 +        }
++    }
++
++    /// The most common classes among the display objects without a parent, and how many of each.
++    /// Those that say little by themselves come with the file they are from.
++    pub fn orphan_classes(&mut self, limit: usize) -> Vec<(String, usize)> {
++        use crate::avm2::object::TObject as _;
++
++        let mut counts = HashMap::new();
++        self.mutate_with_update_context(|context| {
++            for orphan in context.orphan_manager.alive(context.gc()) {
++                let Some(object) = orphan.object2() else {
++                    continue;
++                };
++                let class = Avm2Object::from(object).instance_class();
++                let mut name = class.name().to_qualified_name(context.gc()).to_string();
++                if name.starts_with("flash.") {
++                    let url = orphan.movie().url().to_string();
++                    let file = url.rsplit('/').next().unwrap_or_default();
++                    name = format!("{name} ({file})");
++                }
++                *counts.entry(name).or_insert(0) += 1;
++            }
++        });
++        let mut counts: Vec<_> = counts.into_iter().collect();
++        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
++        counts.truncate(limit);
++        counts
 +    }
 +
 +    /// Whether an object of exactly this class is on the stage, in one of the layers close to it.
@@ -1205,7 +1604,7 @@ index 2ff44500..eb125a0a 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3324,13 @@ impl PlayerBuilder {
+@@ -3127,6 +3353,13 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -1219,7 +1618,7 @@ index 2ff44500..eb125a0a 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3583,213 @@ mod frame_pacing_tests {
+@@ -3379,3 +3612,314 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -1335,8 +1734,8 @@ index 2ff44500..eb125a0a 100644
 +        let count = |player: &mut Player| {
 +            player.mutate_with_update_context(|context| {
 +                context.orphan_manager.cleanup_dead_orphans(context.gc());
-+                assert!(context.orphan_manager.is_consistent());
-+                context.orphan_manager.live_count(context.gc())
++                context.orphan_manager.count_asleep();
++                context.orphan_manager.alive(context.gc()).count() as u64
 +            })
 +        };
 +        let before = count(&mut player);
@@ -1353,6 +1752,107 @@ index 2ff44500..eb125a0a 100644
 +        player.run_full_collection();
 +        assert_eq!(player.orphans_after_full_gc, before);
 +        assert_eq!(count(&mut player), before);
++    }
++
++    /// A clip created by ActionScript, with another one inside.
++    fn add_orphan<'gc>(context: &mut UpdateContext<'gc>, movie: SwfMovie<'gc>) -> [MovieClip<'gc>; 2] {
++        let class = context.avm2.classes().movieclip;
++        let [outer, inner] = [(); 2].map(|_| {
++            let clip = MovieClip::new(movie, context.gc());
++            let object = crate::avm2::StageObject::for_display_object(context.gc(), clip.into(), class);
++            clip.set_placed_by_avm2_script(true);
++            clip.set_object2(context, object);
++            clip.on_construction_complete(context);
++            clip
++        });
++        let mut container = outer;
++        container.insert_at_index(context, inner.into(), 0);
++        [outer, inner]
++    }
++
++    fn run_orphans<'gc>(context: &mut UpdateContext<'gc>) -> Vec<DisplayObject<'gc>> {
++        use crate::orphan_manager::OrphanManager;
++
++        let mut ran = Vec::new();
++        OrphanManager::each_orphan_obj(context, |orphan, context| {
++            orphan.enter_frame(context);
++            ran.push(orphan);
++        });
++        OrphanManager::each_orphan_obj(context, |orphan, context| orphan.construct_frame(context));
++        OrphanManager::each_orphan_obj(context, |orphan, context| orphan.run_frame_scripts(context));
++        context.orphan_manager.cleanup_dead_orphans(context.gc());
++        context.orphan_manager.put_idle_to_sleep(context.gc());
++        ran
++    }
++
++    #[test]
++    fn idle_orphans_sleep_until_something_happens() {
++        use crate::orphan_manager::OrphanManager;
++
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++        player.mutate_with_update_context(|context| {
++            let (movie, _) = add_movie(context);
++            let clips = [(); 3].map(|_| add_orphan(context, movie));
++            let [a, b, c] = clips.map(|[outer, _]| DisplayObject::from(outer));
++            let is = |ran: &[DisplayObject<'_>], expected: &[DisplayObject<'_>]| {
++                ran.len() == expected.len()
++                    && ran.iter().zip(expected).all(|(a, b)| std::ptr::eq(a.as_ptr(), b.as_ptr()))
++            };
++
++            assert!(is(&run_orphans(context), &[a, b, c]));
++            run_orphans(context);
++            assert_eq!(context.orphan_manager.count_asleep(), 3);
++            assert!(is(&run_orphans(context), &[]));
++            assert_eq!(context.orphan_manager.alive(context.gc()).count(), 3);
++
++            // Whatever happens inside of an orphan wakes it up, and they keep their order.
++            clips[2][1].play();
++            clips[0][1].play();
++            assert_eq!(context.orphan_manager.count_asleep(), 3);
++            assert!(is(&run_orphans(context), &[a, c]));
++            // Clips that are playing never sleep.
++            assert!(is(&run_orphans(context), &[a, c]));
++            clips[2][1].stop(context);
++            clips[0][1].stop(context);
++            assert!(is(&run_orphans(context), &[a, c]));
++            assert!(is(&run_orphans(context), &[]));
++
++            // One that is woken up by another runs in the same pass, if it comes later.
++            clips[1][0].play();
++            let mut ran = Vec::new();
++            OrphanManager::each_orphan_obj(context, |orphan, _| {
++                ran.push(orphan);
++                clips[0][0].play();
++                clips[2][0].play();
++            });
++            assert!(is(&ran, &[b, c]));
++            for [outer, _] in clips {
++                outer.stop(context);
++            }
++            assert!(is(&run_orphans(context), &[a, b, c]));
++
++            // Changes to the display list.
++            assert!(is(&run_orphans(context), &[]));
++            let [new, _] = add_orphan(context, movie);
++            run_orphans(context);
++            run_orphans(context);
++            let mut inner = clips[1][1];
++            inner.insert_at_index(context, new.into(), 0);
++            assert!(is(&run_orphans(context), &[b]));
++            assert_eq!(context.orphan_manager.count_asleep(), 3);
++            inner.remove_child(context, new.into());
++            assert!(is(&run_orphans(context), &[b, new.into()]));
++            assert_eq!(context.orphan_manager.count_asleep(), 4);
++        });
++        player.run_full_collection();
++        assert_eq!(player.orphans_after_full_gc, 0);
++        player.mutate_with_update_context(|context| {
++            for _ in 0..300 {
++                run_orphans(context);
++            }
++            assert_eq!(context.orphan_manager.count_asleep(), 0);
++        });
 +    }
 +
 +    #[test]
@@ -1435,10 +1935,10 @@ index 2ff44500..eb125a0a 100644
 +}
 diff --git a/core/src/stats.rs b/core/src/stats.rs
 new file mode 100644
-index 00000000..6a87ec56
+index 00000000..92580a1d
 --- /dev/null
 +++ b/core/src/stats.rs
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,51 @@
 +//! Adds up where the time of the content's logic goes, so that an app can tell what slows it down.
 +
 +use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -1488,6 +1988,8 @@ index 00000000..6a87ec56
 +
 +/// How many display objects without a parent there were at the end of the last frame.
 +pub static ORPHAN_COUNT: AtomicU64 = AtomicU64::new(0);
++/// Those among them with something to run.
++pub static ORPHANS_AWAKE: AtomicU64 = AtomicU64::new(0);
 diff --git a/core/src/streams.rs b/core/src/streams.rs
 index 633fc1f0..9c6eb6f2 100644
 --- a/core/src/streams.rs

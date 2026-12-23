@@ -289,6 +289,7 @@ pub struct Jogo {
     afastado: f64,
     pub em_luta: bool,
     carregando: bool,
+    acumulo: Instant,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
     proposta: f64,
     voltas: u32,
@@ -305,7 +306,9 @@ const ALTURA_MINIMA: f64 = 600.0;
 /// A tela de carregamento, que cobre tudo ao trocar de mapa.
 const CARREGANDO: &str = "ui.loading::FullScreenProgressLoadingUI";
 /// Com menos memória livre que isto, a limpeza não espera a troca de tela.
-const RESERVA: usize = 1500 << 20;
+const RESERVA: usize = 2200 << 20;
+/// De quanto em quanto tempo anotar no registro o que se acumula fora da tela.
+const INTERVALO_DO_ACUMULO: Duration = Duration::from_secs(300);
 /// De quantos em quantos quadros da tela ver se uma luta começou ou terminou.
 const INTERVALO_DA_LUTA: u32 = 4;
 /// Além desta altura, os textos ficariam pequenos demais no iPhone.
@@ -418,7 +421,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, afastado: 1.0, em_luta: false, carregando: false, proposta: 0.0, voltas: 0 }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, afastado: 1.0, em_luta: false, carregando: false, acumulo: Instant::now(), proposta: 0.0, voltas: 0 }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -436,6 +439,9 @@ impl Jogo {
             self.enquadrar();
         }
         if self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
+            if self.acumulo.elapsed() >= INTERVALO_DO_ACUMULO {
+                self.anotar_acumulo();
+            }
             let sobra = memoria_livre().is_none_or(|livre| livre > RESERVA);
             self.player.lock().unwrap().defer_full_collections(sobra);
         }
@@ -526,6 +532,19 @@ impl Jogo {
             self.carregando = carregando;
             player.collect_at_good_moment();
         }
+    }
+
+    /// O iOS avisou que falta memória: limpa já, sem esperar a troca de tela.
+    pub fn limpar(&mut self) {
+        self.player.lock().unwrap().collect_at_good_moment();
+    }
+
+    /// As animações que o jogo guarda fora da tela só aumentam durante a partida: anota de que tipo são.
+    fn anotar_acumulo(&mut self) {
+        self.acumulo = Instant::now();
+        let classes = self.player.lock().unwrap().orphan_classes(12);
+        let lista: Vec<_> = classes.iter().map(|(classe, quantas)| format!("{quantas} {classe}")).collect();
+        tracing::warn!("Fora da tela: {}", lista.join("; "));
     }
 
     /// Algumas janelas do jogo são mais altas que o palco do iPhone e ficariam cortadas: enquanto

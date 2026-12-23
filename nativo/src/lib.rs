@@ -356,6 +356,12 @@ pub unsafe extern "C" fn en_som(saida: *mut f32, amostras: usize) {
     SOM_PEDIDO.fetch_add(amostras as u64 / 2, Relaxed);
 }
 
+/// O iOS avisou que falta memória.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_limpar() {
+    com_jogo(Jogo::limpar);
+}
+
 #[repr(C)]
 pub struct Numeros {
     /// Bytes em uso pelo motor e pelas imagens.
@@ -383,6 +389,8 @@ pub struct Numeros {
     pub trocas: u64,
     /// Animações fora da tela que o motor ainda processa.
     pub fora_da_tela: u64,
+    /// Quantas delas têm algo a fazer; as outras o motor deixa de lado.
+    pub acordadas: u64,
     pub som_pico: u32,
     /// Altura desenhada, em pontos reais; 0 sem a imagem nítida.
     pub pontos: u32,
@@ -410,6 +418,7 @@ pub extern "C" fn en_numeros() -> Numeros {
         coleta_ms: stats::INCREMENTAL_GC.millis(),
         trocas: stats::GOTOS.count(),
         fora_da_tela: stats::ORPHAN_COUNT.load(Relaxed),
+        acordadas: stats::ORPHANS_AWAKE.load(Relaxed),
         pontos,
         baixados: app.armazem.baixados.load(Relaxed),
         do_aparelho: app.armazem.do_aparelho.load(Relaxed),

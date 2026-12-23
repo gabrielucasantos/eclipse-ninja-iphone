@@ -164,7 +164,7 @@ final class Medicao {
         var minutosNoFundo = 0.0
         /// Uma linha por minuto, para ver o que muda ao longo da partida. As partes estão em milissegundos.
         var colunas = "minuto, segundos, quadros, lógica, desenho, limpeza, trocas ms, eventos ms, fora da tela ms, "
-            + "coleta ms, trocas, fora da tela, memória MB, motor MB, imagens MB, pior pausa ms, em luta"
+            + "coleta ms, trocas, fora da tela, memória MB, motor MB, imagens MB, pior pausa ms, em luta, acordadas"
         var porMinuto: [[Int]] = []
         /// Pausas de mais de meio segundo: segundo da partida, duração, e quanto dela foi limpeza, lógica e desenho.
         var pausas: [[Int]] = []
@@ -240,7 +240,7 @@ final class Medicao {
         var linha = [Int(ativo / 60), Int(ativo - minuto.comeco)]
         linha += partes.map { desde($0, minuto.numeros) }
         linha += [Int(agora.fora_da_tela), mb(Self.emUso()), mb(agora.motor), mb(agora.imagens)]
-        linha += [minuto.piorPausa, agora.em_luta ? 1 : 0]
+        linha += [minuto.piorPausa, agora.em_luta ? 1 : 0, Int(agora.acordadas)]
         resumo.porMinuto.append(linha)
         minuto = (ativo, 0, agora)
     }
@@ -258,6 +258,7 @@ final class Medicao {
 
     func aviso() {
         resumo.avisosDoIOS += 1
+        en_limpar()
         salvar()
     }
 

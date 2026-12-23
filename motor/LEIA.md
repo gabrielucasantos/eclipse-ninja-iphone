@@ -20,7 +20,9 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - `Player::defer_full_collections` segura essa coleta completa enquanto há memória de sobra, e
   `collect_at_good_moment` a faz nas trocas de tela, quando a parada não se nota;
 - `stats.rs` soma o tempo gasto em cada parte da lógica, para o registro do app;
-- o cadastro das animações fora da tela não percorre mais a lista toda a cada uma criada ou retirada;
+- as animações fora da tela que não têm nada a fazer ficam de lado até o jogo mexer nelas
+  (`orphan_manager.rs`): o jogo guarda milhares, e o Ruffle percorria todas a cada quadro e a cada `goto`;
+- `Player::orphan_classes` diz de que tipo elas são, para o registro do app;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.
 
