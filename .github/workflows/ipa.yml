@@ -69,8 +69,13 @@ jobs:
       LIGAR: >-
         -O -swift-version 5 -parse-as-library -module-name EclipseNinja
         -import-objc-header AppNativo/nativo.h AppNativo/App.swift -lnativo
+        -Xlinker -rpath -Xlinker @executable_path/Frameworks
         -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation
-        -framework Security -framework SystemConfiguration -framework Network -framework AVFoundation -lc++ -lobjc -Xlinker -dead_strip
+        -framework Security -framework SystemConfiguration -framework Network -framework AVFoundation -lc++ -lobjc
+      # O motor fica em uma biblioteca separada, que ferramentas/trocar_motor.py substitui sem precisar do Mac.
+      BIBLIOTECA: >-
+        -dynamiclib -undefined dynamic_lookup -Wl,-all_load -Wl,-dead_strip -Wl,-S -Wl,-x
+        -install_name @rpath/libnativo.dylib -Wl,-exported_symbol,_en_*
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -80,12 +85,15 @@ jobs:
         run: |
           set -euo pipefail
           APP=Payload/EclipseNinja.app
-          mkdir -p "$APP"
+          mkdir -p "$APP/Frameworks"
+          xcrun -sdk iphoneos clang $BIBLIOTECA -target arm64-apple-ios16.0 \
+            motores/motor-aarch64-apple-ios/libnativo.a -o "$APP/Frameworks/libnativo.dylib"
           xcrun -sdk iphoneos swiftc $LIGAR -target arm64-apple-ios16.0 \
-            -Lmotores/motor-aarch64-apple-ios -o "$APP/EclipseNinja"
+            -L"$APP/Frameworks" -o "$APP/EclipseNinja"
           strip -x "$APP/EclipseNinja"
           cp AppNativo/Info.plist "$APP/"
           plutil -lint "$APP/Info.plist"
+          codesign --force --sign - "$APP/Frameworks/libnativo.dylib"
           codesign --force --sign - "$APP"
           zip -qry EclipseNinja.ipa Payload
           ls -l EclipseNinja.ipa
@@ -101,10 +109,13 @@ jobs:
         run: |
           set -euo pipefail
           APP=simulador/EclipseNinja.app
-          mkdir -p "$APP" prova
+          mkdir -p "$APP/Frameworks" prova
+          xcrun -sdk iphonesimulator clang $BIBLIOTECA -target arm64-apple-ios16.0-simulator \
+            motores/motor-aarch64-apple-ios-sim/libnativo.a -o "$APP/Frameworks/libnativo.dylib"
           xcrun -sdk iphonesimulator swiftc $LIGAR -target arm64-apple-ios16.0-simulator \
-            -Lmotores/motor-aarch64-apple-ios-sim -o "$APP/EclipseNinja"
+            -L"$APP/Frameworks" -o "$APP/EclipseNinja"
           sed 's/iPhoneOS/iPhoneSimulator/' AppNativo/Info.plist > "$APP/Info.plist"
+          codesign --force --sign - "$APP/Frameworks/libnativo.dylib"
           codesign --force --sign - "$APP"
           ID=$(xcrun simctl list devices available | grep -E 'iPhone' | grep -oE '[0-9A-F-]{36}' | head -1)
           xcrun simctl boot "$ID"

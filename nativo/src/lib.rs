@@ -336,6 +336,8 @@ pub unsafe extern "C" fn en_som(saida: *mut f32, amostras: usize) {
         som.mix::<f32>(saida);
     }
     let pico = saida.iter().fold(0f32, |maior, amostra| maior.max(amostra.abs()));
+    // Vários sons juntos passam do máximo; sem o corte, o alto-falante chia.
+    saida.iter_mut().for_each(|amostra| *amostra = amostra.clamp(-1.0, 1.0));
     PICO_DO_SOM.fetch_max((pico * 1000.0) as u32, Relaxed);
     SOM_PEDIDO.fetch_add(amostras as u64 / 2, Relaxed);
 }

@@ -13,6 +13,19 @@ private func texto(_ ponteiro: UnsafeMutablePointer<CChar>?) -> String? {
 
 private func mb(_ bytes: UInt64) -> Int { Int(bytes / 1_048_576) }
 
+private let pastaDoJogo = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("jogo", isDirectory: true)
+
+/// Abre o compartilhar do iOS com os registros de erro desta vez e da anterior. Eles não têm a senha.
+private func enviarRegistro(de tela: UIViewController) {
+    let arquivos = ["registro.txt", "registro-anterior.txt", "medicao.json"]
+        .map { pastaDoJogo.appendingPathComponent($0) }
+        .filter { FileManager.default.fileExists(atPath: $0.path) }
+    let envio = UIActivityViewController(activityItems: arquivos, applicationActivities: nil)
+    envio.popoverPresentationController?.sourceView = tela.view
+    tela.present(envio, animated: true)
+}
+
 // MARK: - Rede
 
 /// Baixa os arquivos pela rede do iOS, que usa os mesmos protocolos do Safari (HTTP/2 e HTTP/3) e uma conexão só.
@@ -209,9 +222,9 @@ final class Medicao {
         if let dados = try? JSONEncoder().encode(resumo) { try? dados.write(to: arquivo, options: .atomic) }
     }
 
-    static func descrever(_ r: Resumo) -> String {
+    static func descrever(_ r: Resumo, jogando: Bool = false) -> String {
         """
-        Tempo jogado: \(Int(r.minutos)) min \(r.terminouBem ? "" : "(fechou sozinho)")
+        Tempo jogado: \(Int(r.minutos)) min \(jogando || r.terminouBem ? "" : "(fechou sozinho)")
         Memória: \(r.memoria) MB (pico \(r.pico) MB, faltavam \(r.livre) MB para o limite)
         Motor: \(r.motor) MB · Imagens: \(r.imagens) MB · Avisos do iOS: \(r.avisosDoIOS)
         Quadros por segundo: \(String(format: "%.1f", r.quadrosPorSegundo)) · Maior pausa: \(r.piorPausa) ms
@@ -471,8 +484,11 @@ final class JogoViewController: UIViewController {
 
     @objc private func abrirMenu() {
         medicao.salvar()
-        let menu = UIAlertController(title: "Eclipse Ninja 2.0", message: Medicao.descrever(medicao.resumo), preferredStyle: .alert)
+        let menu = UIAlertController(title: "Eclipse Ninja 2.0", message: Medicao.descrever(medicao.resumo, jogando: true), preferredStyle: .alert)
         menu.addAction(UIAlertAction(title: "Continuar", style: .cancel))
+        menu.addAction(UIAlertAction(title: "Enviar registro de erros", style: .default) { [weak self] _ in
+            if let self { enviarRegistro(de: self) }
+        })
         menu.addAction(UIAlertAction(title: "Sair do jogo", style: .destructive) { [weak self] _ in self?.sair(nil) })
         present(menu, animated: true)
     }
@@ -502,6 +518,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
     private let senha = UITextField()
     private let entrar = UIButton(configuration: .filled())
     private let baixar = UIButton(configuration: .gray())
+    private let registro = UIButton(configuration: .plain())
     private let aviso = UILabel()
     private let progresso = UILabel()
     private let ultima = UILabel()
@@ -536,6 +553,8 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
         entrar.addTarget(self, action: #selector(tocouEntrar), for: .touchUpInside)
         baixar.setTitle("Baixar arquivos antes", for: .normal)
         baixar.addTarget(self, action: #selector(tocouBaixar), for: .touchUpInside)
+        registro.setTitle("Enviar registro de erros", for: .normal)
+        registro.addAction(UIAction { [weak self] _ in if let self { enviarRegistro(de: self) } }, for: .touchUpInside)
         aviso.textColor = .systemOrange
         for rotulo in [aviso, progresso, ultima] {
             rotulo.numberOfLines = 0
@@ -547,7 +566,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
         let titulo = UILabel()
         titulo.text = "Eclipse Ninja 2.0 (protótipo)"
         titulo.font = .preferredFont(forTextStyle: .title2)
-        let pilha = UIStackView(arrangedSubviews: [titulo, servidor, usuario, senha, aviso, entrar, baixar, progresso, ultima])
+        let pilha = UIStackView(arrangedSubviews: [titulo, servidor, usuario, senha, aviso, entrar, baixar, progresso, ultima, registro])
         pilha.axis = .vertical
         pilha.spacing = 10
         pilha.translatesAutoresizingMaskIntoConstraints = false
@@ -676,8 +695,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         // Application Support: o iOS não apaga estes arquivos para liberar espaço, ao contrário do cache do navegador.
-        var pasta = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("jogo", isDirectory: true)
+        var pasta = pastaDoJogo
         try? FileManager.default.createDirectory(at: pasta, withIntermediateDirectories: true)
         var fora = URLResourceValues()
         fora.isExcludedFromBackup = true // são gigabytes que podem ser baixados de novo
