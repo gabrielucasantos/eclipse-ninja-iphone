@@ -15,11 +15,11 @@ bool en_preparar(const char *pasta, const char *registro);
 void en_entrar(uint32_t servidor, const char *usuario, const char *senha);
 char *en_estado(void);
 void en_liberar(char *texto);
-char *en_abrir(void *camada, uint32_t largura, uint32_t altura);
+char *en_abrir(void *camada, uint32_t largura, uint32_t altura, uint32_t pontos);
 char *en_quadro(void);
 void en_fechar(void);
 void en_pausar(bool sim);
-void en_redimensionar(uint32_t largura, uint32_t altura);
+void en_redimensionar(uint32_t largura, uint32_t altura, uint32_t pontos);
 void en_toque(uint32_t tipo, double x, double y);
 bool en_teclado(void);
 void en_fechar_teclado(void);
@@ -30,6 +30,7 @@ Numeros en_numeros(void);
 void en_baixar(bool tudo);
 void en_baixar_jogando(void);
 void en_parar_de_baixar(void);
+void en_provar_video(const char *pasta); // só no simulador
 
 // Rede do iOS para os arquivos (nativo/src/rede.rs).
 typedef void (*Pedir)(const char *endereco, uint64_t inicio, void *alca);

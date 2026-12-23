@@ -6,10 +6,11 @@ pub mod arquivos;
 pub mod conta;
 pub mod jogo;
 pub mod rede;
+pub mod video;
 
 use arquivos::{Antecipado, Armazem, Publicacao};
 use conta::{SERVIDORES, Sessao};
-use jogo::{Jogo, Toque};
+use jogo::{Jogo, Tamanho, Toque};
 use ruffle_core::backend::audio::AudioMixerProxy;
 use ruffle_render::backend::RenderBackend;
 use std::cell::RefCell;
@@ -219,23 +220,26 @@ pub unsafe extern "C" fn en_liberar(texto: *mut c_char) {
 }
 
 /// Abre o jogo na camada Metal, depois que a fase chega a "pronto". Devolve nulo ou o texto do erro.
+/// `pontos` é a altura real da tela, para a imagem nítida, ou 0.
 /// # Safety
 /// `camada` deve ser um CAMetalLayer que continue vivo até `en_fechar`.
 #[cfg(target_vendor = "apple")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn en_abrir(camada: *mut std::ffi::c_void, largura: u32, altura: u32) -> *mut c_char {
+pub unsafe extern "C" fn en_abrir(camada: *mut std::ffi::c_void, largura: u32, altura: u32, pontos: u32) -> *mut c_char {
     use ruffle_render_wgpu::backend::WgpuRenderBackend;
     use ruffle_render_wgpu::wgpu;
+    let tamanho = Tamanho { largura, altura, pontos };
+    let dimensoes = tamanho.dimensoes(1.0);
     let desenho = unsafe {
         WgpuRenderBackend::for_window_unsafe(
             wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(camada),
-            (largura, altura),
+            (dimensoes.width, dimensoes.height),
             wgpu::Backends::METAL,
             wgpu::PowerPreference::HighPerformance,
             None,
         )
     };
-    let resultado = desenho.map_err(|e| e.to_string()).and_then(|desenho| abrir(Box::new(desenho), (largura, altura)));
+    let resultado = desenho.map_err(|e| e.to_string()).and_then(|desenho| abrir(Box::new(desenho), tamanho));
     match resultado {
         Ok(()) => std::ptr::null_mut(),
         Err(e) => {
@@ -245,7 +249,7 @@ pub unsafe extern "C" fn en_abrir(camada: *mut std::ffi::c_void, largura: u32, a
     }
 }
 
-pub fn abrir(desenho: Box<dyn RenderBackend>, tamanho: (u32, u32)) -> Result<(), String> {
+pub fn abrir(desenho: Box<dyn RenderBackend>, tamanho: Tamanho) -> Result<(), String> {
     let app = app();
     let fase = std::mem::replace(&mut *app.fase.lock().unwrap(), Fase::Parado);
     let Fase::Pronto(pronto) = fase else {
@@ -283,8 +287,8 @@ pub extern "C" fn en_pausar(sim: bool) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn en_redimensionar(largura: u32, altura: u32) {
-    com_jogo(|jogo| jogo.redimensionar(largura, altura));
+pub extern "C" fn en_redimensionar(largura: u32, altura: u32, pontos: u32) {
+    com_jogo(|jogo| jogo.redimensionar(Tamanho { largura, altura, pontos }));
 }
 
 /// `tipo`: 0 começou, 1 moveu, 2 terminou. Posição em pontos do palco do jogo.
@@ -399,4 +403,23 @@ pub extern "C" fn en_baixar_jogando() {
 #[unsafe(no_mangle)]
 pub extern "C" fn en_parar_de_baixar() {
     app().antecipado.parar();
+}
+
+/// Só na prova automática: decodifica um vídeo de luta com o iOS e anota o resultado em `pasta`.
+/// # Safety
+/// `pasta` deve ser um texto C válido.
+#[cfg(target_abi = "sim")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn en_provar_video(pasta: *const c_char) {
+    let pasta = PathBuf::from(unsafe { ler(pasta) });
+    let app = app();
+    app.rede.spawn(async move {
+        let resultado = async {
+            let publicacao = Publicacao::abrir(app.armazem.clone()).await?;
+            let flv = publicacao.atender("assets/battle/video/YOUyd_over.flv", 0).await?.ok_or("vídeo não publicado")?;
+            video::provar(&flv, &pasta)
+        };
+        let texto = resultado.await.unwrap_or_else(|e| format!("FALHOU: {e}"));
+        let _ = std::fs::write(pasta.join("video.txt"), texto);
+    });
 }

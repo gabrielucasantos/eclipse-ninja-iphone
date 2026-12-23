@@ -2,6 +2,7 @@ import AVFoundation
 import Network
 import os
 import QuartzCore
+import Security
 import UIKit
 
 /// Texto vindo do motor; nil quando ele devolve nulo.
@@ -295,13 +296,21 @@ final class Som {
 
 // MARK: - Tela do jogo
 
+/// Desenhar com todos os pontos da tela do iPhone; ligado até a pessoa desligar no menu.
+private var imagemNitida: Bool {
+    get { UserDefaults.standard.object(forKey: "imagemNitida") as? Bool ?? true }
+    set { UserDefaults.standard.set(newValue, forKey: "imagemNitida") }
+}
+
 /// Desenha o jogo e recebe o toque e o teclado.
 final class Palco: UIView, UIKeyInput {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     override var canBecomeFirstResponder: Bool { true }
 
-    /// Tamanho em que o jogo é desenhado: 600 de altura, o mínimo do cliente, como nas versões anteriores.
-    private(set) var tamanho = (largura: UInt32(1020), altura: UInt32(600))
+    /// Altura do palco do jogo: cabe a janela mais alta dele (747).
+    private static let alturaDoPalco = 750.0
+    /// Tamanho do palco que o jogo enxerga, e a altura em pontos reais da tela (0 sem a imagem nítida).
+    private(set) var tamanho = (largura: UInt32(1420), altura: UInt32(750), pontos: UInt32(0))
     private(set) var ultimoToque = CGPoint.zero
     private var dedo: UITouch?
     var aoFecharTeclado: () -> Void = {}
@@ -315,9 +324,10 @@ final class Palco: UIView, UIKeyInput {
 
     func medir() -> Bool {
         guard bounds.width > 0, bounds.height > 0 else { return false }
-        let largura = max(1020, (600 * bounds.width / bounds.height).rounded())
+        let largura = max(1020, (Self.alturaDoPalco * bounds.width / bounds.height).rounded())
         let altura = (largura * bounds.height / bounds.width).rounded()
-        let novo = (largura: UInt32(largura), altura: UInt32(max(600, altura)))
+        let pontos = imagemNitida ? (bounds.height * (window?.screen.nativeScale ?? 1)).rounded() : 0
+        let novo = (largura: UInt32(largura), altura: UInt32(altura), pontos: UInt32(pontos))
         defer { tamanho = novo }
         return novo != tamanho
     }
@@ -420,15 +430,20 @@ final class JogoViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        medirPalco()
+    }
+
+    private func medirPalco() {
         let mudou = palco.medir()
-        if aberto, mudou { en_redimensionar(palco.tamanho.largura, palco.tamanho.altura) }
+        if aberto, mudou { en_redimensionar(palco.tamanho.largura, palco.tamanho.altura, palco.tamanho.pontos) }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         guard !aberto, !fechado else { return }
+        medirPalco()
         let camada = Unmanaged.passUnretained(palco.layer).toOpaque()
-        if let erro = texto(en_abrir(camada, palco.tamanho.largura, palco.tamanho.altura)) {
+        if let erro = texto(en_abrir(camada, palco.tamanho.largura, palco.tamanho.altura, palco.tamanho.pontos)) {
             sair("O jogo não abriu: \(erro)")
             return
         }
@@ -486,6 +501,10 @@ final class JogoViewController: UIViewController {
         medicao.salvar()
         let menu = UIAlertController(title: "Eclipse Ninja 2.0", message: Medicao.descrever(medicao.resumo, jogando: true), preferredStyle: .alert)
         menu.addAction(UIAlertAction(title: "Continuar", style: .cancel))
+        menu.addAction(UIAlertAction(title: imagemNitida ? "Desligar imagem nítida" : "Ligar imagem nítida", style: .default) { [weak self] _ in
+            imagemNitida.toggle()
+            self?.medirPalco()
+        })
         menu.addAction(UIAlertAction(title: "Enviar registro de erros", style: .default) { [weak self] _ in
             if let self { enviarRegistro(de: self) }
         })
@@ -512,16 +531,48 @@ final class JogoViewController: UIViewController {
 
 // MARK: - Entrada
 
+/// Senha guardada nas Chaves do iOS, cifrada e só neste iPhone.
+private enum SenhaGuardada {
+    private static let chave: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: "eclipse-ninja"]
+
+    static func ler() -> String? {
+        var dados: CFTypeRef?
+        let pedido = chave.merging([kSecReturnData: true]) { $1 }
+        guard SecItemCopyMatching(pedido as CFDictionary, &dados) == errSecSuccess, let dados = dados as? Data else { return nil }
+        return String(data: dados, encoding: .utf8)
+    }
+
+    static func guardar(_ senha: String) {
+        apagar()
+        let novo = chave.merging([
+            kSecValueData: Data(senha.utf8),
+            kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]) { $1 }
+        SecItemAdd(novo as CFDictionary, nil)
+    }
+
+    static func apagar() { SecItemDelete(chave as CFDictionary) }
+}
+
+/// Cores do launcher do jogo.
+private enum Cor {
+    static let vinho = UIColor(red: 0.52, green: 0.13, blue: 0.21, alpha: 1)
+    static let vermelho = UIColor(red: 0.90, green: 0.22, blue: 0.34, alpha: 1)
+    static let borda = UIColor(red: 0.60, green: 0.32, blue: 0.38, alpha: 0.6)
+    static let campo = UIColor(red: 0.20, green: 0.12, blue: 0.16, alpha: 0.85)
+    static let cartao = UIColor(red: 0.05, green: 0.02, blue: 0.04, alpha: 0.78)
+    static let apagada = UIColor(white: 0.78, alpha: 1)
+}
+
 final class EntradaViewController: UIViewController, UITextFieldDelegate {
     private let servidor = UISegmentedControl(items: ["S1 — Origem", "S2 — Penumbra"])
     private let usuario = UITextField()
     private let senha = UITextField()
+    private let salvar = UIButton(configuration: .plain())
     private let entrar = UIButton(configuration: .filled())
-    private let baixar = UIButton(configuration: .gray())
-    private let registro = UIButton(configuration: .plain())
+    private let baixar = UIButton(configuration: .plain())
     private let aviso = UILabel()
     private let progresso = UILabel()
-    private let ultima = UILabel()
     private var relogio: Timer?
     private var entrando = false
     private var baixando = false
@@ -540,74 +591,185 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 0.07, green: 0.04, blue: 0.06, alpha: 1)
+        view.backgroundColor = .black
         overrideUserInterfaceStyle = .dark
 
-        servidor.selectedSegmentIndex = UserDefaults.standard.integer(forKey: "servidor")
-        usuario.text = UserDefaults.standard.string(forKey: "usuario")
-        campo(usuario, "Usuário", .username)
-        campo(senha, "Senha", .password)
-        senha.isSecureTextEntry = true
-        senha.returnKeyType = .go
-        entrar.setTitle("Entrar", for: .normal)
-        entrar.addTarget(self, action: #selector(tocouEntrar), for: .touchUpInside)
-        baixar.setTitle("Baixar arquivos antes", for: .normal)
-        baixar.addTarget(self, action: #selector(tocouBaixar), for: .touchUpInside)
-        registro.setTitle("Enviar registro de erros", for: .normal)
-        registro.addAction(UIAction { [weak self] _ in if let self { enviarRegistro(de: self) } }, for: .touchUpInside)
-        aviso.textColor = .systemOrange
-        for rotulo in [aviso, progresso, ultima] {
-            rotulo.numberOfLines = 0
-            rotulo.font = .preferredFont(forTextStyle: .footnote)
-        }
-        progresso.textColor = .secondaryLabel
-        ultima.textColor = .secondaryLabel
+        let fundo = UIImageView(image: Bundle.main.path(forResource: "fundo", ofType: "jpg").flatMap(UIImage.init(contentsOfFile:)))
+        fundo.contentMode = .scaleAspectFill
+        fundo.frame = view.bounds
+        fundo.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(fundo)
 
         let titulo = UILabel()
-        titulo.text = "Eclipse Ninja 2.0 (protótipo)"
-        titulo.font = .preferredFont(forTextStyle: .title2)
-        let pilha = UIStackView(arrangedSubviews: [titulo, servidor, usuario, senha, aviso, entrar, baixar, progresso, ultima, registro])
+        titulo.text = "Eclipse Ninja"
+        titulo.font = UIFont(name: "Georgia", size: 28) ?? .systemFont(ofSize: 28)
+        titulo.textColor = .white
+        titulo.textAlignment = .center
+
+        servidor.selectedSegmentIndex = UserDefaults.standard.integer(forKey: "servidor")
+        servidor.selectedSegmentTintColor = Cor.vinho
+        servidor.setTitleTextAttributes([.foregroundColor: UIColor.white], for: .normal)
+        usuario.text = UserDefaults.standard.string(forKey: "usuario")
+        senha.text = SenhaGuardada.ler()
+        senha.isSecureTextEntry = true
+        senha.returnKeyType = .go
+
+        salvar.configurationUpdateHandler = { botao in
+            var aparencia = UIButton.Configuration.plain()
+            aparencia.image = UIImage(systemName: botao.isSelected ? "checkmark.square.fill" : "square")
+            aparencia.imagePadding = 6
+            aparencia.contentInsets = .init(top: 6, leading: 0, bottom: 6, trailing: 6)
+            aparencia.attributedTitle = Self.letras("Salvar login e senha", 13)
+            aparencia.baseForegroundColor = .white
+            aparencia.background.backgroundColor = .clear
+            botao.configuration = aparencia
+        }
+        salvar.isSelected = UserDefaults.standard.object(forKey: "salvarSenha") as? Bool ?? true
+        salvar.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            salvar.isSelected.toggle()
+            UserDefaults.standard.set(salvar.isSelected, forKey: "salvarSenha")
+            if !salvar.isSelected { SenhaGuardada.apagar() }
+        }, for: .touchUpInside)
+        let esquecer = atalho("Esquecer", Cor.vermelho) { tela in
+            SenhaGuardada.apagar()
+            UserDefaults.standard.removeObject(forKey: "usuario")
+            tela.usuario.text = ""
+            tela.senha.text = ""
+        }
+        let guardar = UIStackView(arrangedSubviews: [salvar, UIView(), esquecer])
+
+        entrar.configuration?.attributedTitle = Self.letras("Entrar", 16, .semibold)
+        entrar.configuration?.baseBackgroundColor = Cor.vinho
+        entrar.configuration?.baseForegroundColor = .white
+        entrar.configuration?.background.cornerRadius = 4
+        entrar.addTarget(self, action: #selector(tocouEntrar), for: .touchUpInside)
+        entrar.heightAnchor.constraint(equalToConstant: 40).isActive = true
+
+        darTitulo(baixar, "Baixar arquivos")
+        baixar.addTarget(self, action: #selector(tocouBaixar), for: .touchUpInside)
+        let configurar = atalho("Configurar", .white) { $0.abrirConfiguracoes() }
+        let atalhos = UIStackView(arrangedSubviews: [baixar, configurar])
+        atalhos.distribution = .equalSpacing
+
+        aviso.textColor = .systemOrange
+        progresso.textColor = Cor.apagada
+        for rotulo in [aviso, progresso] {
+            rotulo.numberOfLines = 0
+            rotulo.font = .systemFont(ofSize: 12)
+        }
+
+        let pilha = UIStackView(arrangedSubviews: [
+            titulo, servidor, campo(usuario, "Usuário", .username), campo(senha, "Senha", .password),
+            guardar, aviso, entrar, atalhos, progresso,
+        ])
         pilha.axis = .vertical
-        pilha.spacing = 10
+        pilha.spacing = 8
+        pilha.isLayoutMarginsRelativeArrangement = true
+        pilha.directionalLayoutMargins = .init(top: 12, leading: 28, bottom: 8, trailing: 28)
+        pilha.backgroundColor = Cor.cartao
+        pilha.layer.cornerRadius = 18
+        pilha.layer.borderWidth = 1
+        pilha.layer.borderColor = Cor.borda.cgColor
         pilha.translatesAutoresizingMaskIntoConstraints = false
         let rolagem = UIScrollView()
+        rolagem.contentInsetAdjustmentBehavior = .never
         rolagem.keyboardDismissMode = .interactive
         rolagem.translatesAutoresizingMaskIntoConstraints = false
-        rolagem.addSubview(pilha)
+        // O cartão fica no meio enquanto couber; com o teclado aberto, a tela rola.
+        let area = UIView()
+        area.translatesAutoresizingMaskIntoConstraints = false
+        area.addSubview(pilha)
+        rolagem.addSubview(area)
         view.addSubview(rolagem)
+        let naTela = area.heightAnchor.constraint(equalTo: rolagem.frameLayoutGuide.heightAnchor)
+        naTela.priority = .defaultLow
         NSLayoutConstraint.activate([
             rolagem.topAnchor.constraint(equalTo: view.topAnchor),
             rolagem.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
             rolagem.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             rolagem.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            pilha.topAnchor.constraint(equalTo: rolagem.contentLayoutGuide.topAnchor, constant: 16),
-            pilha.bottomAnchor.constraint(equalTo: rolagem.contentLayoutGuide.bottomAnchor, constant: -16),
-            pilha.centerXAnchor.constraint(equalTo: rolagem.frameLayoutGuide.centerXAnchor),
-            pilha.widthAnchor.constraint(equalToConstant: 440),
+            area.topAnchor.constraint(equalTo: rolagem.contentLayoutGuide.topAnchor),
+            area.bottomAnchor.constraint(equalTo: rolagem.contentLayoutGuide.bottomAnchor),
+            area.leadingAnchor.constraint(equalTo: rolagem.contentLayoutGuide.leadingAnchor),
+            area.trailingAnchor.constraint(equalTo: rolagem.contentLayoutGuide.trailingAnchor),
+            area.widthAnchor.constraint(equalTo: rolagem.frameLayoutGuide.widthAnchor),
+            area.heightAnchor.constraint(greaterThanOrEqualTo: rolagem.frameLayoutGuide.heightAnchor),
+            naTela,
+            pilha.topAnchor.constraint(greaterThanOrEqualTo: area.topAnchor, constant: 8),
+            pilha.centerXAnchor.constraint(equalTo: area.centerXAnchor),
+            pilha.centerYAnchor.constraint(equalTo: area.centerYAnchor),
+            pilha.widthAnchor.constraint(equalToConstant: 360),
         ])
-        mostrarUltima()
         relogio = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.atualizar() }
 
         // Só para a prova automática no simulador: abre o jogo sem conta.
-        if ProcessInfo.processInfo.environment["EN_PROVA"] != nil { comecar(servidor: 99, usuario: "", senha: "") }
+        if ProcessInfo.processInfo.environment["EN_PROVA"] != nil {
+            comecar(servidor: 99, usuario: "", senha: "")
+            #if targetEnvironment(simulator)
+            en_provar_video(pasta.path)
+            #endif
+        }
     }
 
-    private func campo(_ campo: UITextField, _ nome: String, _ tipo: UITextContentType) {
-        campo.placeholder = nome
+    private static func letras(_ texto: String, _ tamanho: CGFloat, _ peso: UIFont.Weight = .regular) -> AttributedString {
+        AttributedString(texto, attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: tamanho, weight: peso)]))
+    }
+
+    private func darTitulo(_ botao: UIButton, _ nome: String, _ cor: UIColor = .white) {
+        botao.configuration?.attributedTitle = Self.letras(nome, 13, .medium)
+        botao.configuration?.baseForegroundColor = cor
+        botao.configuration?.contentInsets = .init(top: 6, leading: 0, bottom: 6, trailing: 0)
+    }
+
+    private func atalho(_ nome: String, _ cor: UIColor, _ fazer: @escaping (EntradaViewController) -> Void) -> UIButton {
+        let botao = UIButton(configuration: .plain())
+        darTitulo(botao, nome, cor)
+        botao.addAction(UIAction { [weak self] _ in if let self { fazer(self) } }, for: .touchUpInside)
+        return botao
+    }
+
+    private func campo(_ campo: UITextField, _ nome: String, _ tipo: UITextContentType) -> UIView {
+        campo.accessibilityLabel = nome
         campo.textContentType = tipo
-        campo.borderStyle = .roundedRect
         campo.autocorrectionType = .no
         campo.autocapitalizationType = .none
+        campo.textColor = .white
+        campo.tintColor = Cor.vermelho
+        campo.backgroundColor = Cor.campo
+        campo.layer.borderWidth = 1
+        campo.layer.borderColor = Cor.borda.cgColor
+        campo.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 8, height: 1))
+        campo.leftViewMode = .always
+        campo.clearButtonMode = .whileEditing
         campo.delegate = self
+        campo.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        let rotulo = UILabel()
+        rotulo.text = nome
+        rotulo.font = .systemFont(ofSize: 13)
+        rotulo.textColor = Cor.apagada
+        let grupo = UIStackView(arrangedSubviews: [rotulo, campo])
+        grupo.axis = .vertical
+        grupo.spacing = 3
+        return grupo
+    }
+
+    private func abrirConfiguracoes() {
+        let ultima = Medicao.anterior(arquivoDaMedicao).map { "Última partida\n" + Medicao.descrever($0) }
+        let menu = UIAlertController(title: "Configurar", message: ultima, preferredStyle: .alert)
+        menu.addAction(UIAlertAction(title: imagemNitida ? "Desligar imagem nítida" : "Ligar imagem nítida", style: .default) { _ in
+            imagemNitida.toggle()
+        })
+        menu.addAction(UIAlertAction(title: "Enviar registro de erros", style: .default) { [weak self] _ in
+            if let self { enviarRegistro(de: self) }
+        })
+        menu.addAction(UIAlertAction(title: "Fechar", style: .cancel))
+        present(menu, animated: true)
     }
 
     func textFieldShouldReturn(_ campo: UITextField) -> Bool {
         if campo === usuario { senha.becomeFirstResponder() } else { tocouEntrar() }
         return true
-    }
-
-    private func mostrarUltima() {
-        ultima.text = Medicao.anterior(arquivoDaMedicao).map { "Última partida\n" + Medicao.descrever($0) }
     }
 
     @objc private func tocouEntrar() {
@@ -618,7 +780,12 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
         }
         UserDefaults.standard.set(nome, forKey: "usuario")
         UserDefaults.standard.set(servidor.selectedSegmentIndex, forKey: "servidor")
-        senha.text = ""
+        if salvar.isSelected {
+            SenhaGuardada.guardar(segredo)
+        } else {
+            SenhaGuardada.apagar()
+            senha.text = ""
+        }
         comecar(servidor: UInt32(servidor.selectedSegmentIndex), usuario: nome, senha: segredo)
     }
 
@@ -652,7 +819,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
         if n.antecipando != baixando {
             baixando = n.antecipando
             if presentedViewController as? JogoViewController == nil { UIApplication.shared.isIdleTimerDisabled = baixando }
-            baixar.setTitle(baixando ? "Parar de baixar" : "Baixar arquivos antes", for: .normal)
+            darTitulo(baixar, baixando ? "Parar de baixar" : "Baixar arquivos")
         }
         if n.antecipando || n.antecipado_total > 0 {
             let falhas = n.antecipado_falhas > 0 ? " · \(n.antecipado_falhas) falharam" : ""
@@ -677,7 +844,6 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
             let jogo = JogoViewController(medicao: arquivoDaMedicao) { [weak self] motivo in
                 self?.aviso.text = motivo
                 self?.entrar.isEnabled = true
-                self?.mostrarUltima()
             }
             jogo.modalPresentationStyle = .fullScreen
             present(jogo, animated: false)

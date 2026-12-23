@@ -11,6 +11,9 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - o carregamento de uma imagem é encerrado ao terminar (antes o Ruffle guardava cada imagem carregada por AS3
   para sempre);
 - `Player::tallest_object` mede a maior janela visível, para o app da 2.0 afastar a tela quando ela não cabe;
+- os vídeos FLV em H.264 informam o instante de cada quadro ao decodificador, que é o do iPhone
+  (`nativo/src/video.rs`), e funcionam mesmo sem os metadados no começo do arquivo;
+- `set_smooth_all_bitmaps` suaviza todas as imagens quando a tela é desenhada ampliada (imagem nítida);
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.
 

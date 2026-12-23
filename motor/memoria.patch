@@ -1132,6 +1132,136 @@ index 2ff44500..22d29465 100644
 +        assert_eq!(player.tallest_object(WINDOW, "none"), None);
 +    }
 +}
+diff --git a/core/src/streams.rs b/core/src/streams.rs
+index 633fc1f0..9c6eb6f2 100644
+--- a/core/src/streams.rs
++++ b/core/src/streams.rs
+@@ -923,6 +923,7 @@ impl<'gc> NetStream<'gc> {
+         context: &mut UpdateContext<'gc>,
+         slice: &Slice,
+         video_data: FlvVideoData<'_>,
++        timestamp: i64,
+         tag_needs_preloading: bool,
+     ) {
+         let source = self.source();
+@@ -935,6 +936,27 @@ impl<'gc> NetStream<'gc> {
+             unreachable!();
+         };
+         let codec = VideoCodec::from_u8(video_data.codec_id as u8);
++
++        // The decoder configuration comes before the first frame, so without metadata the stream
++        // has to be registered here. As below, the registration data doesn't matter.
++        let video_handle = match (video_handle, codec, &video_data.data) {
++            (None, Some(codec), FlvVideoPacket::AvcSequenceHeader(_)) => {
++                let new_handle = context
++                    .video
++                    .register_video_stream(1, (8, 8), codec, VideoDeblocking::UseVideoPacketValue)
++                    .inspect_err(|e| {
++                        tracing::error!("Got error when registering FLV video stream: {}", e)
++                    })
++                    .ok();
++                if let Some(NetStreamType::Flv { video_stream, .. }) =
++                    &mut *source.stream_type.borrow_mut()
++                {
++                    *video_stream = new_handle;
++                }
++                new_handle
++            }
++            _ => video_handle,
++        };
+         let buffer = slice.data();
+ 
+         match (video_handle, codec, video_data.data) {
+@@ -1049,10 +1071,13 @@ impl<'gc> NetStream<'gc> {
+                 Some(video_handle),
+                 Some(codec),
+                 FlvVideoPacket::AvcNalu {
+-                    composition_time_offset: _,
++                    composition_time_offset,
+                     data,
+                 },
+             ) => {
++                context
++                    .video
++                    .set_video_stream_time(video_handle, timestamp, composition_time_offset);
+                 let encoded_frame = EncodedFrame {
+                     codec,
+                     data,
+@@ -1260,7 +1285,13 @@ impl<'gc> NetStream<'gc> {
+                         }
+                     }
+                     FlvTagData::Video(video_data) if !is_lookahead_tag => {
+-                        self.flv_video_tag(context, &slice, video_data, tag_needs_preloading)
++                        self.flv_video_tag(
++                            context,
++                            &slice,
++                            video_data,
++                            i64::from(tag.timestamp),
++                            tag_needs_preloading,
++                        )
+                     }
+                     FlvTagData::Script(script_data) if !is_lookahead_tag => {
+                         self.flv_script_tag(context, script_data, tag_needs_preloading);
+diff --git a/render/wgpu/src/lib.rs b/render/wgpu/src/lib.rs
+index b6fc744b..108e734e 100644
+--- a/render/wgpu/src/lib.rs
++++ b/render/wgpu/src/lib.rs
+@@ -17,6 +17,7 @@ use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex}
+ use std::any::Any;
+ use std::cell::{Cell, OnceCell};
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use swf::GradientSpread;
+ pub use wgpu;
+ pub use wgpu_profiler;
+@@ -266,6 +267,16 @@ pub struct Texture {
+     copy_count: Cell<u8>,
+ }
+ 
++/// Whether every bitmap is smoothed, even those that didn't ask for it.
++///
++/// Meant for viewports with a fractional scale factor, where the pixels of an unsmoothed bitmap
++/// would end up with uneven sizes.
++static SMOOTH_ALL_BITMAPS: AtomicBool = AtomicBool::new(false);
++
++pub fn set_smooth_all_bitmaps(smooth: bool) {
++    SMOOTH_ALL_BITMAPS.store(smooth, Ordering::Relaxed);
++}
++
+ impl Texture {
+     pub fn bind_group(
+         &self,
+@@ -276,6 +287,7 @@ impl Texture {
+         handle: BitmapHandle,
+         samplers: &BitmapSamplers,
+     ) -> &BitmapBinds {
++        let smoothed = smoothed || SMOOTH_ALL_BITMAPS.load(Ordering::Relaxed);
+         let bind = match (repeating, smoothed) {
+             (true, true) => &self.repeating_linear,
+             (true, false) => &self.repeating_nearest,
+diff --git a/video/src/backend.rs b/video/src/backend.rs
+index b89bf36c..9bbc1949 100644
+--- a/video/src/backend.rs
++++ b/video/src/backend.rs
+@@ -35,6 +35,18 @@ pub trait VideoBackend {
+         configuration_data: &[u8],
+     ) -> Result<(), Error>;
+ 
++    /// Announce the timing of the next frame to be decoded, in milliseconds.
++    ///
++    /// `composition_offset` is how long after `decode_time` the frame should be shown. Codecs that
++    /// store frames out of order need both to show them in the right one.
++    fn set_video_stream_time(
++        &mut self,
++        _stream: VideoStreamHandle,
++        _decode_time: i64,
++        _composition_offset: i32,
++    ) {
++    }
++
+     /// Preload a frame of a given video stream.
+     ///
+     /// No decoding is intended to happen at this point in time. Instead, the
 diff --git a/web/src/lib.rs b/web/src/lib.rs
 index 10e85cb3..3cda7c5d 100644
 --- a/web/src/lib.rs

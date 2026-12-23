@@ -1,8 +1,9 @@
 //! Prova no computador: abre o jogo sem janela e grava a tela em PNG. Com EN_USUARIO, EN_SENHA e EN_SERVIDOR
 //! (0 ou 1) no ambiente, entra na conta e só observa; sem eles, abre sem conta.
+//! EN_TAMANHO muda a tela: largura, altura e pontos reais da altura (padrão 1420,750,1290).
 //! Uso: prova <pasta dos arquivos> <pasta das imagens> <segundos>
 
-use nativo::jogo::Jogo;
+use nativo::jogo::{Jogo, Tamanho};
 use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::target::TextureTarget;
 use ruffle_render_wgpu::wgpu;
@@ -30,9 +31,13 @@ fn main() -> Result<(), String> {
     };
     let pronto = app.rede.block_on(app.preparar(sessao, |feito, total| println!("entrada: {feito} de {total}")))?;
     println!("preparado em {:?}", antes.elapsed());
-    let tamanho = (1298, 600);
+    let medidas = variavel("EN_TAMANHO").unwrap_or("1420,750,1290".into());
+    let medidas: Vec<u32> = medidas.split(',').filter_map(|m| m.parse().ok()).collect();
+    let [largura, altura, pontos] = medidas[..] else { return Err("EN_TAMANHO inválido".into()) };
+    let tamanho = Tamanho { largura, altura, pontos };
+    let dimensoes = tamanho.dimensoes(1.0);
     let desenho =
-        WgpuRenderBackend::for_offscreen(tamanho, wgpu::Backends::PRIMARY, wgpu::PowerPreference::HighPerformance)
+        WgpuRenderBackend::for_offscreen((dimensoes.width, dimensoes.height), wgpu::Backends::PRIMARY, wgpu::PowerPreference::HighPerformance)
             .map_err(|e| e.to_string())?;
     let (mut jogo, som) = Jogo::abrir(
         app.rede.handle().clone(),

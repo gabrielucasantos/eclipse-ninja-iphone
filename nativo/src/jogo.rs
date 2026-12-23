@@ -246,6 +246,28 @@ impl UiBackend for Tela {
     fn close_file_dialog(&mut self) {}
 }
 
+/// Tamanho pedido pelo app.
+#[derive(Clone, Copy)]
+pub struct Tamanho {
+    /// O palco que o jogo enxerga, no qual chegam os toques.
+    pub largura: u32,
+    pub altura: u32,
+    /// Altura em pontos reais da tela, para desenhar com nitidez; 0 desenha no tamanho do palco.
+    pub pontos: u32,
+}
+
+impl Tamanho {
+    /// O que o motor desenha quando o palco está `afastado` vezes maior.
+    pub fn dimensoes(self, afastado: f64) -> ViewportDimensions {
+        let altura = f64::from(self.altura) * afastado;
+        let scale_factor = (f64::from(self.pontos) / altura).max(1.0);
+        let aumentar = |lado: u32| (f64::from(lado) * afastado * scale_factor).round() as u32;
+        // Com o palco ampliado, um ponto da imagem não cai mais exatamente em um ponto da tela.
+        ruffle_render_wgpu::set_smooth_all_bitmaps(scale_factor > 1.0);
+        ViewportDimensions { width: aumentar(self.largura), height: aumentar(self.altura), scale_factor }
+    }
+}
+
 pub struct Jogo {
     pub player: Arc<Mutex<Player>>,
     tarefas: LocalPool,
@@ -255,8 +277,7 @@ pub struct Jogo {
     pub publicacao: Arc<Publicacao>,
     /// Quadros desenhados, para medir a fluidez.
     pub quadros: u64,
-    /// Tamanho pedido pelo app, no qual chegam os toques.
-    tamanho: (u32, u32),
+    tamanho: Tamanho,
     /// Quanto o palco está maior que `tamanho`, para caber uma janela alta.
     afastado: f64,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
@@ -294,8 +315,9 @@ impl Jogo {
         sessao: Arc<Sessao>,
         fontes: Vec<Vec<u8>>,
         desenho: Box<dyn RenderBackend>,
-        (width, height): (u32, u32),
+        tamanho: Tamanho,
     ) -> Result<(Self, AudioMixerProxy), String> {
+        let dimensoes = tamanho.dimensoes(1.0);
         let tarefas = LocalPool::new();
         let teclado = Rc::new(Cell::new(false));
         let conexao = Arc::new(Conexao::default());
@@ -318,8 +340,8 @@ impl Jogo {
             .with_navigator(navegador)
             .with_storage(Box::new(MemoryStorageBackend::default()))
             .with_ui(Tela { teclado: teclado.clone(), copiado: String::new() })
-            .with_video(ruffle_video_software::backend::SoftwareVideoBackend::new())
-            .with_viewport_dimensions(width, height, 1.0)
+            .with_video(crate::video::Videos::default())
+            .with_viewport_dimensions(dimensoes.width, dimensoes.height, dimensoes.scale_factor)
             .with_letterbox(Letterbox::On)
             .with_max_execution_duration(Duration::from_secs(60))
             .with_allow_networking(NetworkingAccessMode::Internal)
@@ -346,7 +368,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, tamanho: (width, height), afastado: 1.0, proposta: 0.0, voltas: 0 }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, tamanho, afastado: 1.0, proposta: 0.0, voltas: 0 }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -372,15 +394,15 @@ impl Jogo {
         self.player.lock().unwrap().set_is_playing(!sim);
     }
 
-    pub fn redimensionar(&mut self, width: u32, height: u32) {
-        self.tamanho = (width, height);
+    pub fn redimensionar(&mut self, tamanho: Tamanho) {
+        self.tamanho = tamanho;
         self.aplicar_tamanho();
     }
 
     /// Algumas janelas do jogo são mais altas que o palco do iPhone e ficariam cortadas: enquanto
     /// uma delas está aberta, o palco aumenta.
     fn enquadrar(&mut self) {
-        let base = f64::from(self.tamanho.1);
+        let base = f64::from(self.tamanho.altura);
         let atual = base * self.afastado;
         let janela = self.player.lock().unwrap().tallest_object(JANELA, TELA_CHEIA);
         let altura = match janela {
@@ -399,14 +421,13 @@ impl Jogo {
     }
 
     fn aplicar_tamanho(&mut self) {
-        let aumentar = |lado: u32| (f64::from(lado) * self.afastado).round() as u32;
-        let (width, height) = (aumentar(self.tamanho.0), aumentar(self.tamanho.1));
-        let dimensoes = ViewportDimensions { width, height, scale_factor: 1.0 };
+        let dimensoes = self.tamanho.dimensoes(self.afastado);
         self.player.lock().unwrap().set_viewport_dimensions(dimensoes);
     }
 
     pub fn toque(&mut self, toque: Toque, x: f64, y: f64) {
-        let (x, y) = (x * self.afastado, y * self.afastado);
+        let escala = self.afastado * self.tamanho.dimensoes(self.afastado).scale_factor;
+        let (x, y) = (x * escala, y * escala);
         let mut player = self.player.lock().unwrap();
         player.set_mouse_in_stage(true);
         player.handle_event(PlayerEvent::MouseMove { x, y });
@@ -460,6 +481,19 @@ fn tecla(player: &mut Player, physical_key: PhysicalKey, nome: NamedKey, code: T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tela_nitida_usa_os_pontos_reais() {
+        let medidas = |pontos, afastado| {
+            let d = Tamanho { largura: 1420, altura: 750, pontos }.dimensoes(afastado);
+            (d.width, d.height, (d.scale_factor * 100.0).round())
+        };
+        assert_eq!(medidas(1290, 1.0), (2442, 1290, 172.0));
+        // Uma janela mais alta muda só a escala, não o tamanho da imagem.
+        assert_eq!(medidas(1290, 800.0 / 750.0), (2442, 1290, 161.0));
+        assert_eq!(medidas(0, 1.0), (1420, 750, 100.0));
+        assert_eq!(medidas(0, 800.0 / 750.0), (1515, 800, 100.0));
+    }
 
     #[test]
     fn altura_cabe_a_janela_toda() {
