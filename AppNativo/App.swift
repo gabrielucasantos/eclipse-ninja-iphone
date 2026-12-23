@@ -51,6 +51,9 @@ final class Rede: NSObject, URLSessionDataDelegate {
     }()
 
     func iniciar() {
+        // Criada já aqui: dois primeiros pedidos ao mesmo tempo criariam duas sessões, com tarefas de número
+        // repetido, e um dos arquivos nunca chegaria.
+        _ = sessao
         monitor.start(queue: .global(qos: .utility))
         en_usar_rede { endereco, inicio, alca in
             guard let endereco, let alca else { return }
@@ -620,6 +623,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
             aparencia.imagePadding = 6
             aparencia.contentInsets = .init(top: 6, leading: 0, bottom: 6, trailing: 6)
             aparencia.attributedTitle = Self.letras("Salvar login e senha", 13)
+            aparencia.titleLineBreakMode = .byTruncatingTail
             aparencia.baseForegroundColor = .white
             aparencia.background.backgroundColor = .clear
             botao.configuration = aparencia
@@ -637,6 +641,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
             tela.usuario.text = ""
             tela.senha.text = ""
         }
+        salvar.setContentCompressionResistancePriority(.required, for: .horizontal)
         let guardar = UIStackView(arrangedSubviews: [salvar, UIView(), esquecer])
 
         entrar.configuration?.attributedTitle = Self.letras("Entrar", 16, .semibold)
@@ -664,9 +669,9 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
             guardar, aviso, entrar, atalhos, progresso,
         ])
         pilha.axis = .vertical
-        pilha.spacing = 8
+        pilha.spacing = 6
         pilha.isLayoutMarginsRelativeArrangement = true
-        pilha.directionalLayoutMargins = .init(top: 12, leading: 28, bottom: 8, trailing: 28)
+        pilha.directionalLayoutMargins = .init(top: 8, leading: 28, bottom: 4, trailing: 28)
         pilha.backgroundColor = Cor.cartao
         pilha.layer.cornerRadius = 18
         pilha.layer.borderWidth = 1
@@ -697,7 +702,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
             area.heightAnchor.constraint(greaterThanOrEqualTo: rolagem.frameLayoutGuide.heightAnchor),
             naTela,
             pilha.topAnchor.constraint(greaterThanOrEqualTo: area.topAnchor, constant: 8),
-            pilha.centerXAnchor.constraint(equalTo: area.centerXAnchor),
+            pilha.centerXAnchor.constraint(equalTo: area.centerXAnchor, constant: 50),
             pilha.centerYAnchor.constraint(equalTo: area.centerYAnchor),
             pilha.widthAnchor.constraint(equalToConstant: 360),
         ])
