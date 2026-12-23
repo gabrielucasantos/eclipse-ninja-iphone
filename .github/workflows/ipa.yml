@@ -1,0 +1,29 @@
+name: Gerar IPA
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar
+        run: |
+          set -euo pipefail
+          APP=Payload/EclipseNinja.app
+          mkdir -p "$APP"
+          xcrun -sdk iphoneos swiftc -O -swift-version 5 -parse-as-library \
+            -target arm64-apple-ios16.0 -module-name EclipseNinja \
+            App/App.swift -o "$APP/EclipseNinja"
+          cp App/Info.plist App/leve.js App/celular.js "$APP/"
+          plutil -lint "$APP/Info.plist"
+          codesign --force --sign - "$APP"
+          zip -qry EclipseNinja.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EclipseNinja
+          path: EclipseNinja.ipa
+          if-no-files-found: error
