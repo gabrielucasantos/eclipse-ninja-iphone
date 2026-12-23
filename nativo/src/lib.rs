@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tracing_subscriber::prelude::*;
@@ -48,6 +48,7 @@ pub struct App {
 }
 
 static APP: OnceLock<App> = OnceLock::new();
+static MUDO: AtomicBool = AtomicBool::new(false);
 /// Para diagnosticar a falta de som: o maior volume já misturado (em milésimos) e quanto o iOS pediu.
 static PICO_DO_SOM: AtomicU32 = AtomicU32::new(0);
 static SOM_PEDIDO: AtomicU64 = AtomicU64::new(0);
@@ -278,12 +279,16 @@ pub extern "C" fn en_quadro() -> *mut c_char {
 pub extern "C" fn en_fechar() {
     app().antecipado.parar();
     *SOM.lock().unwrap() = None;
+    // A conexão pode ter caído em segundo plano: a próxima partida não herda essa situação.
+    com_jogo(|jogo| jogo.segundo_plano(false));
+    MUDO.store(false, Relaxed);
     JOGO.take();
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn en_pausar(sim: bool) {
-    com_jogo(|jogo| jogo.pausar(sim));
+pub extern "C" fn en_segundo_plano(sim: bool) {
+    MUDO.store(sim, Relaxed);
+    com_jogo(|jogo| jogo.segundo_plano(sim));
 }
 
 #[unsafe(no_mangle)]
@@ -340,6 +345,10 @@ pub unsafe extern "C" fn en_som(saida: *mut f32, amostras: usize) {
         som.mix::<f32>(saida);
     }
     let pico = saida.iter().fold(0f32, |maior, amostra| maior.max(amostra.abs()));
+    if MUDO.load(Relaxed) {
+        // O som continua andando, calado: é ele que mantém o app vivo em segundo plano.
+        saida.fill(0.0);
+    }
     // Vários sons juntos passam do máximo; sem o corte, o alto-falante chia.
     saida.iter_mut().for_each(|amostra| *amostra = amostra.clamp(-1.0, 1.0));
     PICO_DO_SOM.fetch_max((pico * 1000.0) as u32, Relaxed);
@@ -360,18 +369,31 @@ pub struct Numeros {
     pub antecipado_total: u64,
     pub antecipado_falhas: u64,
     pub som_segundos: u64,
+    /// Milissegundos gastos com a lógica, o desenho e a limpeza de memória.
+    pub logica: u64,
+    pub desenho: u64,
+    pub limpeza: u64,
     pub som_pico: u32,
+    /// Altura desenhada, em pontos reais; 0 sem a imagem nítida.
+    pub pontos: u32,
     pub antecipando: bool,
+    pub antecipando_tudo: bool,
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn en_numeros() -> Numeros {
     let app = app();
     let antecipado = &app.antecipado;
+    let (quadros, logica, desenho, pontos) =
+        com_jogo(|jogo| (jogo.quadros, jogo.logica, jogo.desenho, jogo.pontos())).unwrap_or_default();
     Numeros {
         motor: ruffle_core::heap::live_bytes() as u64,
         imagens: ruffle_core::heap::texture_bytes() as u64,
-        quadros: com_jogo(|jogo| jogo.quadros).unwrap_or(0),
+        quadros,
+        logica: logica.as_millis() as u64,
+        desenho: desenho.as_millis() as u64,
+        limpeza: ruffle_core::heap::collection_millis() as u64,
+        pontos,
         baixados: app.armazem.baixados.load(Relaxed),
         do_aparelho: app.armazem.do_aparelho.load(Relaxed),
         antecipado: antecipado.feitos.load(Relaxed),
@@ -380,6 +402,7 @@ pub extern "C" fn en_numeros() -> Numeros {
         som_segundos: SOM_PEDIDO.load(Relaxed) / u64::from(AMOSTRAS_POR_SEGUNDO),
         som_pico: PICO_DO_SOM.load(Relaxed),
         antecipando: antecipado.ativo.load(Relaxed),
+        antecipando_tudo: antecipado.tudo.load(Relaxed),
     }
 }
 

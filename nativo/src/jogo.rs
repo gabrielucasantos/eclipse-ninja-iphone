@@ -277,6 +277,13 @@ pub struct Jogo {
     pub publicacao: Arc<Publicacao>,
     /// Quadros desenhados, para medir a fluidez.
     pub quadros: u64,
+    /// Tempo gasto com a lógica do jogo e com o desenho, para saber o que atrasa os quadros.
+    pub logica: Duration,
+    pub desenho: Duration,
+    /// Começo da medição de ritmo em andamento, com os quadros e os tempos daquele instante.
+    ritmo: (Instant, u64, Duration, Duration),
+    /// O app está em segundo plano, onde o iOS não deixa desenhar.
+    de_fundo: bool,
     tamanho: Tamanho,
     /// Quanto o palco está maior que `tamanho`, para caber uma janela alta.
     afastado: f64,
@@ -293,13 +300,23 @@ const ALTURA_MAXIMA: f64 = 800.0;
 /// O jogo centraliza pelo fundo da janela, e os enfeites podem sobrar mais de um lado que do outro.
 const FOLGA_MAXIMA: f64 = 80.0;
 /// De quantos em quantos quadros da tela procurar janelas altas.
-const INTERVALO_DAS_JANELAS: u32 = 15;
+const INTERVALO_DAS_JANELAS: u32 = 30;
+/// De quanto em quanto tempo conferir se a imagem nítida deixa o jogo lento.
+const INTERVALO_DO_RITMO: Duration = Duration::from_secs(5);
 
 /// Altura do palco para caber uma janela que, no palco de altura `atual`, vai de `topo` a `fundo`.
 fn altura_para(atual: f64, (topo, fundo): (f64, f64)) -> f64 {
     let janela = fundo - topo;
     let centralizada = (atual - 2.0 * topo).max(2.0 * fundo - atual);
     centralizada.clamp(janela, janela + FOLGA_MAXIMA).min(ALTURA_MAXIMA)
+}
+
+/// O jogo tem 30 quadros por segundo. Só conta como lento quando o culpado é o desenho, e não a lógica.
+fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Duration) -> bool {
+    quadros > 0
+        && f64::from(quadros) < 27.0 * passou.as_secs_f64()
+        && desenho > logica
+        && desenho / quadros > Duration::from_millis(15)
 }
 
 pub enum Toque {
@@ -368,7 +385,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, tamanho, afastado: 1.0, proposta: 0.0, voltas: 0 }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, afastado: 1.0, proposta: 0.0, voltas: 0 }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -378,20 +395,56 @@ impl Jogo {
         let passou = agora - self.antes;
         self.antes = agora;
         self.voltas = self.voltas.wrapping_add(1);
-        if self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
+        if !self.de_fundo && self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
             self.enquadrar();
         }
         let mut player = self.player.lock().unwrap();
         player.tick(FloatDuration::from_secs(passou.as_secs_f64()));
+        if self.de_fundo {
+            return;
+        }
+        let pronto = Instant::now();
+        self.logica += pronto - agora;
         if player.needs_render() {
             player.render();
             self.quadros += 1;
+            self.desenho += pronto.elapsed();
+        }
+        drop(player);
+        if self.ritmo.0.elapsed() >= INTERVALO_DO_RITMO {
+            self.conferir_ritmo();
         }
     }
 
-    pub fn pausar(&mut self, sim: bool) {
+    /// Em segundo plano o jogo só mantém a conversa com o servidor: roda devagar e não desenha, porque o
+    /// iOS recusa trabalho da placa de vídeo.
+    pub fn segundo_plano(&mut self, sim: bool) {
+        self.de_fundo = sim;
+        ruffle_render_wgpu::set_submissions_paused(sim);
         self.antes = Instant::now();
-        self.player.lock().unwrap().set_is_playing(!sim);
+        self.recomecar_ritmo();
+    }
+
+    fn recomecar_ritmo(&mut self) {
+        self.ritmo = (Instant::now(), self.quadros, self.logica, self.desenho);
+    }
+
+    /// A fluidez vale mais que a nitidez: se o desenho não acompanha o jogo, usa menos pontos.
+    fn conferir_ritmo(&mut self) {
+        let (inicio, quadros, logica, desenho) = self.ritmo;
+        let feitos = (self.quadros - quadros) as u32;
+        let (logica, desenho) = (self.logica - logica, self.desenho - desenho);
+        if ficou_lento(inicio.elapsed(), feitos, logica, desenho) && self.tamanho.pontos > self.tamanho.altura {
+            let menos = self.tamanho.pontos * 3 / 4;
+            self.tamanho.pontos = if menos > self.tamanho.altura { menos } else { 0 };
+            self.aplicar_tamanho();
+        }
+        self.recomecar_ritmo();
+    }
+
+    /// Altura desenhada agora, em pontos reais; 0 sem a imagem nítida.
+    pub fn pontos(&self) -> u32 {
+        self.tamanho.pontos
     }
 
     pub fn redimensionar(&mut self, tamanho: Tamanho) {
@@ -493,6 +546,15 @@ mod tests {
         assert_eq!(medidas(1290, 800.0 / 750.0), (2442, 1290, 161.0));
         assert_eq!(medidas(0, 1.0), (1420, 750, 100.0));
         assert_eq!(medidas(0, 800.0 / 750.0), (1515, 800, 100.0));
+    }
+
+    #[test]
+    fn lento_so_quando_o_desenho_atrasa() {
+        let ms = Duration::from_millis;
+        assert!(ficou_lento(ms(5000), 100, ms(1000), ms(3500)));
+        assert!(!ficou_lento(ms(5000), 150, ms(1000), ms(3500)));
+        assert!(!ficou_lento(ms(5000), 100, ms(3500), ms(1000)));
+        assert!(!ficou_lento(ms(5000), 0, ms(0), ms(0)));
     }
 
     #[test]

@@ -370,10 +370,10 @@ index 8b02cb56..935256a1 100644
  
 diff --git a/core/src/heap.rs b/core/src/heap.rs
 new file mode 100644
-index 00000000..3556aa84
+index 00000000..f72b34d5
 --- /dev/null
 +++ b/core/src/heap.rs
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,102 @@
 +//! Counts the bytes currently allocated, so the player can tell when garbage piles up.
 +//!
 +//! The size of the WebAssembly memory is no substitute: it never shrinks, so garbage that refills
@@ -436,6 +436,18 @@ index 00000000..3556aa84
 +    return counting::LIVE.load(std::sync::atomic::Ordering::Relaxed);
 +    #[cfg(not(any(target_family = "wasm", target_os = "ios", ruffle_count_heap)))]
 +    return 0;
++}
++
++static COLLECTING: AtomicUsize = AtomicUsize::new(0);
++
++/// Accounts for the time of a full garbage collection, during which the content stands still.
++pub fn add_collection_time(time: std::time::Duration) {
++    COLLECTING.fetch_add(time.as_millis() as usize, Ordering::Relaxed);
++}
++
++/// Total milliseconds spent on full garbage collections.
++pub fn collection_millis() -> usize {
++    COLLECTING.load(Ordering::Relaxed)
 +}
 +
 +static TEXTURES: AtomicUsize = AtomicUsize::new(0);
@@ -796,7 +808,7 @@ index bb2c6afa..4c48bda0 100644
      ///
      /// This is an associated function because we cannot borrow both the update
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..22d29465 100644
+index 2ff44500..45fba2f5 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -7,7 +7,8 @@ use crate::avm1::Value;
@@ -822,18 +834,19 @@ index 2ff44500..22d29465 100644
  };
  use crate::events::GamepadButton;
  use crate::events::PlayerNotification;
-@@ -339,6 +340,10 @@ pub struct Player {
+@@ -339,6 +340,11 @@ pub struct Player {
  
      run_state: RunState,
      needs_render: bool,
 +    needs_gc: bool,
 +    last_full_gc: Option<Instant>,
++    full_gc_duration: Duration,
 +    live_after_full_gc: usize,
 +    textures_after_full_gc: usize,
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2332,6 +2337,7 @@ impl Player {
+@@ -2332,6 +2338,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -841,7 +854,7 @@ index 2ff44500..22d29465 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2423,10 +2429,122 @@ impl Player {
+@@ -2423,10 +2430,130 @@ impl Player {
  
          // GC
          self.gc_arena.borrow_mut().collect_debt();
@@ -853,24 +866,32 @@ index 2ff44500..22d29465 100644
 +    /// The collector paces itself by object count, so megabytes of bitmaps and movie data owned by
 +    /// a few dead objects can wait indefinitely. Run a full collection when the content asks for
 +    /// one, or when the memory in use has grown noticeably since the last one.
++    ///
++    /// The content stands still meanwhile, for longer the more memory is in use. So with more in
++    /// use, collections get rarer.
 +    fn collect_large_memory(&mut self) {
 +        const GROWTH: usize = 48 * 1024 * 1024;
-+        const TEXTURE_GROWTH: usize = 96 * 1024 * 1024;
++        const TEXTURE_GROWTH: usize = 192 * 1024 * 1024;
 +        const INTERVAL: Duration = Duration::from_secs(3);
 +
-+        let grew = crate::heap::live_bytes().saturating_sub(self.live_after_full_gc) >= GROWTH
++        let growth = GROWTH.max(self.live_after_full_gc / 8);
++        let interval = INTERVAL.max(self.full_gc_duration * 30);
++        let grew = crate::heap::live_bytes().saturating_sub(self.live_after_full_gc) >= growth
 +            || crate::heap::texture_bytes().saturating_sub(self.textures_after_full_gc)
 +                >= TEXTURE_GROWTH;
 +        let requested = self.needs_gc
 +            && self
 +                .last_full_gc
-+                .is_none_or(|instant| instant.elapsed() >= INTERVAL);
++                .is_none_or(|instant| instant.elapsed() >= interval);
 +        if !grew && !requested {
 +            return;
 +        }
 +
 +        self.needs_gc = false;
++        let start = Instant::now();
 +        self.collect_unreachable_movies();
++        self.full_gc_duration = start.elapsed();
++        crate::heap::add_collection_time(self.full_gc_duration);
 +        self.live_after_full_gc = crate::heap::live_bytes();
 +        self.textures_after_full_gc = crate::heap::texture_bytes();
 +        self.last_full_gc = Some(Instant::now());
@@ -964,18 +985,19 @@ index 2ff44500..22d29465 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3245,10 @@ impl PlayerBuilder {
+@@ -3127,6 +3254,11 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
 +                needs_gc: false,
 +                last_full_gc: None,
++                full_gc_duration: Duration::ZERO,
 +                live_after_full_gc: 0,
 +                textures_after_full_gc: 0,
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3501,156 @@ mod frame_pacing_tests {
+@@ -3379,3 +3511,156 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -1202,8 +1224,70 @@ index 633fc1f0..9c6eb6f2 100644
                      }
                      FlvTagData::Script(script_data) if !is_lookahead_tag => {
                          self.flv_script_tag(context, script_data, tag_needs_preloading);
+diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
+index 3846b637..96f28435 100644
+--- a/render/wgpu/src/backend.rs
++++ b/render/wgpu/src/backend.rs
+@@ -1270,6 +1270,7 @@ pub struct ActiveFrame {
+     pub staging_belt: wgpu::util::StagingBelt,
+     pub command_encoder: wgpu::CommandEncoder,
+     draws_since_flush: u32,
++    last_submission: Option<SubmissionIndex>,
+ }
+ 
+ impl ActiveFrame {
+@@ -1282,15 +1283,26 @@ impl ActiveFrame {
+                 .create_command_encoder(&Default::default()),
+             staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 65536),
+             draws_since_flush: 0,
++            last_submission: None,
+         }
+     }
+ 
++    /// While submissions are paused, the index to give instead of submitting.
++    fn paused_submission(&self) -> Option<SubmissionIndex> {
++        self.last_submission
++            .clone()
++            .filter(|_| crate::submissions_paused())
++    }
++
+     pub fn submit_for_target<T: RenderTarget>(
+         &mut self,
+         descriptors: &Descriptors,
+         target: &T,
+         frame: T::Frame,
+     ) -> SubmissionIndex {
++        if let Some(index) = self.paused_submission() {
++            return index;
++        }
+         self.draws_since_flush = 0;
+         self.staging_belt.finish();
+         let draw_encoder = std::mem::replace(
+@@ -1306,10 +1318,14 @@ impl ActiveFrame {
+             frame,
+         );
+         self.staging_belt.recall();
++        self.last_submission = Some(index.clone());
+         index
+     }
+ 
+     pub fn submit_direct(&mut self, descriptors: &Descriptors) -> SubmissionIndex {
++        if let Some(index) = self.paused_submission() {
++            return index;
++        }
+         self.draws_since_flush = 0;
+         self.staging_belt.finish();
+         let draw_encoder = std::mem::replace(
+@@ -1320,6 +1336,7 @@ impl ActiveFrame {
+         );
+         let index = descriptors.queue.submit(Some(draw_encoder.finish()));
+         self.staging_belt.recall();
++        self.last_submission = Some(index.clone());
+         index
+     }
+ 
 diff --git a/render/wgpu/src/lib.rs b/render/wgpu/src/lib.rs
-index b6fc744b..108e734e 100644
+index b6fc744b..cf624579 100644
 --- a/render/wgpu/src/lib.rs
 +++ b/render/wgpu/src/lib.rs
 @@ -17,6 +17,7 @@ use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex}
@@ -1214,7 +1298,7 @@ index b6fc744b..108e734e 100644
  use swf::GradientSpread;
  pub use wgpu;
  pub use wgpu_profiler;
-@@ -266,6 +267,16 @@ pub struct Texture {
+@@ -266,6 +267,30 @@ pub struct Texture {
      copy_count: Cell<u8>,
  }
  
@@ -1228,10 +1312,24 @@ index b6fc744b..108e734e 100644
 +    SMOOTH_ALL_BITMAPS.store(smooth, Ordering::Relaxed);
 +}
 +
++/// Whether GPU work has to wait, because the system rejects it.
++///
++/// iOS fails every command buffer submitted while the app is in the background. Until this is
++/// lifted, commands pile up instead of being submitted, and reading a texture back gives zeros.
++static SUBMISSIONS_PAUSED: AtomicBool = AtomicBool::new(false);
++
++pub fn set_submissions_paused(paused: bool) {
++    SUBMISSIONS_PAUSED.store(paused, Ordering::Relaxed);
++}
++
++pub(crate) fn submissions_paused() -> bool {
++    SUBMISSIONS_PAUSED.load(Ordering::Relaxed)
++}
++
  impl Texture {
      pub fn bind_group(
          &self,
-@@ -276,6 +287,7 @@ impl Texture {
+@@ -276,6 +301,7 @@ impl Texture {
          handle: BitmapHandle,
          samplers: &BitmapSamplers,
      ) -> &BitmapBinds {
@@ -1239,6 +1337,21 @@ index b6fc744b..108e734e 100644
          let bind = match (repeating, smoothed) {
              (true, true) => &self.repeating_linear,
              (true, false) => &self.repeating_nearest,
+diff --git a/render/wgpu/src/utils.rs b/render/wgpu/src/utils.rs
+index 52b14a46..75f00d80 100644
+--- a/render/wgpu/src/utils.rs
++++ b/render/wgpu/src/utils.rs
+@@ -134,6 +134,10 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
+     index: Option<wgpu::SubmissionIndex>,
+     with_rgba: F,
+ ) -> R {
++    if crate::submissions_paused() {
++        // The GPU would never finish what this waits for.
++        return with_rgba(&vec![0; buffer.size() as usize], dimensions.padded_bytes_per_row);
++    }
+     let (sender, receiver) = std::sync::mpsc::channel();
+     let buffer_slice = buffer.slice(..);
+     buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
 diff --git a/video/src/backend.rs b/video/src/backend.rs
 index b89bf36c..9bbc1949 100644
 --- a/video/src/backend.rs

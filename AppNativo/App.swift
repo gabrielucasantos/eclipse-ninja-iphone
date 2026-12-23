@@ -155,6 +155,13 @@ final class Medicao {
         var baixados: UInt64 = 0
         var doAparelho: UInt64 = 0
         var avisosDoIOS = 0
+        /// Segundos abaixo de 25 quadros, e o tempo gasto em cada parte, em milissegundos.
+        var segundosLentos = 0.0
+        var logica: UInt64 = 0
+        var desenho: UInt64 = 0
+        var limpeza: UInt64 = 0
+        var pontos: UInt32 = 0
+        var minutosNoFundo = 0.0
         var terminouBem = false
         var rede = ""
         var som = ""
@@ -165,6 +172,8 @@ final class Medicao {
     private var ultimo = CACurrentMediaTime()
     private var ativo = 0.0
     private var proxima = 0.0
+    private var segundo = (tempo: 0.0, quadros: UInt64(0))
+    private var saiu: Double?
     private var inicioDosNumeros = en_numeros()
 
     init(arquivo: URL) { self.arquivo = arquivo }
@@ -192,13 +201,28 @@ final class Medicao {
         ativo += passou
         // A pausa de abertura não conta como engasgo.
         if ativo > 5 { resumo.piorPausa = max(resumo.piorPausa, Int(passou * 1000)) }
+        segundo.tempo += passou
+        if segundo.tempo >= 1 {
+            let quadros = en_numeros().quadros
+            if ativo > 5, Double(quadros - segundo.quadros) < 25 * segundo.tempo { resumo.segundosLentos += segundo.tempo }
+            segundo = (0, quadros)
+        }
         if ativo >= proxima {
             proxima = ativo + 10
             salvar()
         }
     }
 
-    func voltou() { ultimo = CACurrentMediaTime() }
+    func foiParaOFundo() {
+        saiu = CACurrentMediaTime()
+        salvar()
+    }
+
+    func voltou() {
+        ultimo = CACurrentMediaTime()
+        if let saiu { resumo.minutosNoFundo += (ultimo - saiu) / 60 }
+        saiu = nil
+    }
 
     func aviso() {
         resumo.avisosDoIOS += 1
@@ -221,21 +245,17 @@ final class Medicao {
         if ativo > 0, numeros.quadros > 0 { resumo.quadrosPorSegundo = Double(numeros.quadros) / ativo }
         resumo.baixados = numeros.baixados - inicioDosNumeros.baixados
         resumo.doAparelho = numeros.do_aparelho - inicioDosNumeros.do_aparelho
+        resumo.logica = numeros.logica
+        resumo.desenho = numeros.desenho
+        resumo.limpeza = numeros.limpeza - inicioDosNumeros.limpeza
+        resumo.pontos = numeros.pontos
         resumo.rede = Rede.unica.resumo
         resumo.som = "\(Som.situacao), \(numeros.som_segundos) s tocados, volume máximo \(numeros.som_pico / 10)%"
         if let dados = try? JSONEncoder().encode(resumo) { try? dados.write(to: arquivo, options: .atomic) }
     }
 
-    static func descrever(_ r: Resumo, jogando: Bool = false) -> String {
-        """
-        Tempo jogado: \(Int(r.minutos)) min \(jogando || r.terminouBem ? "" : "(fechou sozinho)")
-        Memória: \(r.memoria) MB (pico \(r.pico) MB, faltavam \(r.livre) MB para o limite)
-        Motor: \(r.motor) MB · Imagens: \(r.imagens) MB · Avisos do iOS: \(r.avisosDoIOS)
-        Quadros por segundo: \(String(format: "%.1f", r.quadrosPorSegundo)) · Maior pausa: \(r.piorPausa) ms
-        Arquivos: \(r.doAparelho) do iPhone, \(r.baixados) da internet
-        Rede: \(r.rede)
-        Som: \(r.som)
-        """
+    static func descrever(_ r: Resumo) -> String {
+        "Última partida: \(Int(r.minutos)) min · \(Int(r.quadrosPorSegundo.rounded())) quadros por segundo · \(r.memoria) MB"
     }
 }
 
@@ -375,6 +395,7 @@ final class JogoViewController: UIViewController {
     private let som = Som()
     private let medicao: Medicao
     private var relogio: CADisplayLink?
+    private var fundo: Timer?
     private var aberto = false
     private var fechado = false
     private var pausado = false
@@ -425,7 +446,7 @@ final class JogoViewController: UIViewController {
         ])
 
         let avisos = NotificationCenter.default
-        avisos.addObserver(self, selector: #selector(pausar), name: UIApplication.willResignActiveNotification, object: nil)
+        avisos.addObserver(self, selector: #selector(irParaOFundo), name: UIApplication.willResignActiveNotification, object: nil)
         avisos.addObserver(self, selector: #selector(voltar), name: UIApplication.didBecomeActiveNotification, object: nil)
         avisos.addObserver(self, selector: #selector(faltaMemoria), name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         avisos.addObserver(self, selector: #selector(moverTeclado), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
@@ -480,19 +501,36 @@ final class JogoViewController: UIViewController {
         UIView.animate(withDuration: 0.2) { self.view.layoutIfNeeded() }
     }
 
-    @objc private func pausar() {
+    /// Fora da tela, o jogo só mantém a conversa com o servidor, por até uma hora. O iOS deixa o app rodando
+    /// porque o som dele continua ligado, mudo.
+    @objc private func irParaOFundo() {
         guard aberto, !pausado else { return }
         pausado = true
         relogio?.isPaused = true
-        som.parar()
-        en_pausar(true)
-        medicao.salvar()
+        en_segundo_plano(true)
+        medicao.foiParaOFundo()
+        let limite = Date(timeIntervalSinceNow: 3600)
+        fundo = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if Date() > limite {
+                pararOFundo()
+                som.parar()
+            } else if let motivo = texto(en_quadro()) {
+                sair(motivo)
+            }
+        }
+    }
+
+    private func pararOFundo() {
+        fundo?.invalidate()
+        fundo = nil
     }
 
     @objc private func voltar() {
         guard aberto, pausado else { return }
         pausado = false
-        en_pausar(false)
+        pararOFundo()
+        en_segundo_plano(false)
         medicao.voltou()
         som.tocar()
         relogio?.isPaused = false
@@ -502,14 +540,11 @@ final class JogoViewController: UIViewController {
 
     @objc private func abrirMenu() {
         medicao.salvar()
-        let menu = UIAlertController(title: "Eclipse Ninja 2.0", message: Medicao.descrever(medicao.resumo, jogando: true), preferredStyle: .alert)
+        let menu = UIAlertController(title: "Eclipse Ninja", message: nil, preferredStyle: .alert)
         menu.addAction(UIAlertAction(title: "Continuar", style: .cancel))
         menu.addAction(UIAlertAction(title: imagemNitida ? "Desligar imagem nítida" : "Ligar imagem nítida", style: .default) { [weak self] _ in
             imagemNitida.toggle()
             self?.medirPalco()
-        })
-        menu.addAction(UIAlertAction(title: "Enviar registro de erros", style: .default) { [weak self] _ in
-            if let self { enviarRegistro(de: self) }
         })
         menu.addAction(UIAlertAction(title: "Sair do jogo", style: .destructive) { [weak self] _ in self?.sair(nil) })
         present(menu, animated: true)
@@ -519,6 +554,7 @@ final class JogoViewController: UIViewController {
         guard !fechado else { return }
         fechado = true
         aberto = false
+        pararOFundo()
         relogio?.invalidate()
         relogio = nil
         som.parar()
@@ -760,7 +796,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
     }
 
     private func abrirConfiguracoes() {
-        let ultima = Medicao.anterior(arquivoDaMedicao).map { "Última partida\n" + Medicao.descrever($0) }
+        let ultima = Medicao.anterior(arquivoDaMedicao).map(Medicao.descrever)
         let menu = UIAlertController(title: "Configurar", message: ultima, preferredStyle: .alert)
         menu.addAction(UIAlertAction(title: imagemNitida ? "Desligar imagem nítida" : "Ligar imagem nítida", style: .default) { _ in
             imagemNitida.toggle()
@@ -826,11 +862,17 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
             if presentedViewController as? JogoViewController == nil { UIApplication.shared.isIdleTimerDisabled = baixando }
             darTitulo(baixar, baixando ? "Parar de baixar" : "Baixar arquivos")
         }
-        if n.antecipando || n.antecipado_total > 0 {
-            let falhas = n.antecipado_falhas > 0 ? " · \(n.antecipado_falhas) falharam" : ""
-            progresso.text = "Guardado no iPhone: \(mb(n.antecipado)) de \(mb(n.antecipado_total)) MB\(falhas)"
+        let andamento = "\(mb(n.antecipado)) de \(mb(n.antecipado_total)) MB"
+        if n.antecipando {
+            progresso.text = n.antecipado_total == 0 ? "Conferindo os arquivos…" : "Baixando: \(andamento)"
+        } else if n.antecipado_total > 0, n.antecipado >= n.antecipado_total {
+            progresso.text = n.antecipando_tudo
+                ? "✓ Jogo completo e atualizado. Não precisa baixar nada."
+                : "✓ Jogo principal atualizado. Lutas e histórias baixam quando você joga."
         } else if n.antecipado_falhas > 0 {
             progresso.text = "O site do jogo não respondeu. Espere alguns minutos e tente de novo."
+        } else if n.antecipado_total > 0 {
+            progresso.text = "Download parado em \(andamento)"
         }
 
         guard entrando, let dados = texto(en_estado())?.data(using: .utf8),

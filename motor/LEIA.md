@@ -5,7 +5,8 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - `Loader.unloadAndStop` para os eventos do conteúdo e pede uma coleta; as classes e imagens do SWF continuam
   valendo enquanto o jogo guardar o ApplicationDomain (apagá-las na hora quebrava a troca de cena na guilda);
 - `System.gc` funciona (antes era vazio);
-- coleta completa quando a memória em uso cresce 48 MB ou as texturas crescem 96 MB;
+- coleta completa quando a memória em uso cresce 48 MB (ou um oitavo, se for mais) ou as texturas crescem 192 MB;
+  ela para o jogo por mais tempo quanto mais memória há em uso, então fica mais rara junto;
 - essa coleta também libera os SWF, as imagens e os sons que nada no jogo alcança mais, mesmo sem
   `unloadAndStop` (antes a biblioteca do Ruffle os prendia para sempre);
 - o carregamento de uma imagem é encerrado ao terminar (antes o Ruffle guardava cada imagem carregada por AS3
@@ -14,6 +15,7 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - os vídeos FLV em H.264 informam o instante de cada quadro ao decodificador, que é o do iPhone
   (`nativo/src/video.rs`), e funcionam mesmo sem os metadados no começo do arquivo;
 - `set_smooth_all_bitmaps` suaviza todas as imagens quando a tela é desenhada ampliada (imagem nítida);
+- `set_submissions_paused` segura o trabalho da placa de vídeo em segundo plano, onde o iOS o recusa;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.
 

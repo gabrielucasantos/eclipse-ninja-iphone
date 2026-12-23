@@ -7,8 +7,9 @@ typedef struct {
     uint64_t motor, imagens, quadros, baixados, do_aparelho;
     uint64_t antecipado, antecipado_total, antecipado_falhas;
     uint64_t som_segundos;
-    uint32_t som_pico;
-    bool antecipando;
+    uint64_t logica, desenho, limpeza;
+    uint32_t som_pico, pontos;
+    bool antecipando, antecipando_tudo;
 } Numeros;
 
 bool en_preparar(const char *pasta, const char *registro);
@@ -18,7 +19,7 @@ void en_liberar(char *texto);
 char *en_abrir(void *camada, uint32_t largura, uint32_t altura, uint32_t pontos);
 char *en_quadro(void);
 void en_fechar(void);
-void en_pausar(bool sim);
+void en_segundo_plano(bool sim);
 void en_redimensionar(uint32_t largura, uint32_t altura, uint32_t pontos);
 void en_toque(uint32_t tipo, double x, double y);
 bool en_teclado(void);

@@ -1,6 +1,7 @@
 //! Prova no computador: abre o jogo sem janela e grava a tela em PNG. Com EN_USUARIO, EN_SENHA e EN_SERVIDOR
 //! (0 ou 1) no ambiente, entra na conta e só observa; sem eles, abre sem conta.
 //! EN_TAMANHO muda a tela: largura, altura e pontos reais da altura (padrão 1420,750,1290).
+//! Com EN_FUNDO, passa 8 segundos em segundo plano no meio.
 //! Uso: prova <pasta dos arquivos> <pasta das imagens> <segundos>
 
 use nativo::jogo::{Jogo, Tamanho};
@@ -49,10 +50,17 @@ fn main() -> Result<(), String> {
     )?;
     let fim: u64 = segundos.parse().map_err(|_| "segundos inválidos")?;
     let (inicio, mut foto, mut pior) = (Instant::now(), 0, Duration::ZERO);
+    let mut estava_de_fundo = false;
     let mut volume = 0f32;
     let mut audio = vec![0f32; 1470];
     while inicio.elapsed().as_secs() < fim {
         let quadro = Instant::now();
+        let de_fundo = variavel("EN_FUNDO").is_some() && (8..16).contains(&inicio.elapsed().as_secs());
+        if de_fundo != estava_de_fundo {
+            estava_de_fundo = de_fundo;
+            jogo.segundo_plano(de_fundo);
+            foto = foto.max(16);
+        }
         jogo.quadro();
         som.mix::<f32>(&mut audio);
         volume = audio.iter().fold(volume, |maior, a| maior.max(a.abs()));
@@ -65,7 +73,7 @@ fn main() -> Result<(), String> {
             }
             drop(player);
             println!(
-                "{foto:3}s quadros {} pior {pior:?} baixados {} do disco {} motor {} MB imagens {} MB caiu {} ({}) teclado {} som {volume:.3}",
+                "{foto:3}s quadros {} pior {pior:?} baixados {} do disco {} motor {} MB imagens {} MB caiu {} ({}) teclado {} som {volume:.3} lógica {:?} desenho {:?} limpeza {} ms",
                 jogo.quadros,
                 app.armazem.baixados.load(Relaxed),
                 app.armazem.do_aparelho.load(Relaxed),
@@ -74,11 +82,14 @@ fn main() -> Result<(), String> {
                 jogo.conexao.caiu.load(Relaxed),
                 jogo.conexao.codigo.load(Relaxed),
                 jogo.quer_teclado(),
+                jogo.logica,
+                jogo.desenho,
+                ruffle_core::heap::collection_millis(),
             );
             pior = Duration::ZERO;
             foto += 5;
         }
-        std::thread::sleep(Duration::from_millis(16).saturating_sub(quadro.elapsed()));
+        std::thread::sleep(Duration::from_millis(if de_fundo { 1000 } else { 16 }).saturating_sub(quadro.elapsed()));
     }
     Ok(())
 }

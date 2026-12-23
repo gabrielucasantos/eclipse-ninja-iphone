@@ -350,6 +350,8 @@ impl Publicacao {
 #[derive(Default)]
 pub struct Antecipado {
     pub ativo: AtomicBool,
+    /// Baixando o jogo inteiro, e não só o principal.
+    pub tudo: AtomicBool,
     pub feitos: AtomicU64,
     pub total: AtomicU64,
     pub falhas: AtomicU64,
@@ -371,6 +373,7 @@ impl Antecipado {
     ) {
         self.parar();
         self.ativo.store(true, Relaxed);
+        self.tudo.store(tudo, Relaxed);
         for numero in [&self.feitos, &self.total, &self.falhas] {
             numero.store(0, Relaxed);
         }
