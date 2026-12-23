@@ -120,6 +120,82 @@ index 8b02cb5..935256a 100644
      /// The root SWF file.
      pub root_swf: &'gc mut SwfMovie<'gc>,
  
+diff --git a/core/src/heap.rs b/core/src/heap.rs
+new file mode 100644
+index 0000000..5e34533
+--- /dev/null
++++ b/core/src/heap.rs
+@@ -0,0 +1,58 @@
++//! Counts the bytes currently allocated, so the player can tell when garbage piles up.
++//!
++//! The size of the WebAssembly memory is no substitute: it never shrinks, so garbage that refills
++//! space freed by an earlier collection would go unnoticed.
++
++#[cfg(target_family = "wasm")]
++mod counting {
++    use std::alloc::{GlobalAlloc, Layout, System};
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++
++    pub static LIVE: AtomicUsize = AtomicUsize::new(0);
++
++    struct Counting;
++
++    // SAFETY: Every call is forwarded unchanged to the system allocator.
++    unsafe impl GlobalAlloc for Counting {
++        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++            let ptr = unsafe { System.alloc(layout) };
++            if !ptr.is_null() {
++                LIVE.fetch_add(layout.size(), Relaxed);
++            }
++            ptr
++        }
++
++        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++            let ptr = unsafe { System.alloc_zeroed(layout) };
++            if !ptr.is_null() {
++                LIVE.fetch_add(layout.size(), Relaxed);
++            }
++            ptr
++        }
++
++        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++            unsafe { System.dealloc(ptr, layout) };
++            LIVE.fetch_sub(layout.size(), Relaxed);
++        }
++
++        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++            let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
++            if !new_ptr.is_null() {
++                LIVE.fetch_add(new_size, Relaxed);
++                LIVE.fetch_sub(layout.size(), Relaxed);
++            }
++            new_ptr
++        }
++    }
++
++    #[global_allocator]
++    static ALLOCATOR: Counting = Counting;
++}
++
++/// Bytes currently allocated, or 0 on platforms where they aren't counted.
++pub fn live_bytes() -> usize {
++    #[cfg(target_family = "wasm")]
++    return counting::LIVE.load(std::sync::atomic::Ordering::Relaxed);
++    #[cfg(not(target_family = "wasm"))]
++    return 0;
++}
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+index 25758f8..71398b0 100644
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -28,6 +28,7 @@ pub mod focus_tracker;
+ pub mod font;
+ mod frame_lifecycle;
+ pub mod fte;
++mod heap;
+ mod html;
+ mod input;
+ mod library;
 diff --git a/core/src/library.rs b/core/src/library.rs
 index 8954fb2..17f7783 100644
 --- a/core/src/library.rs
@@ -216,35 +292,20 @@ index 8954fb2..17f7783 100644
      pub fn default_font(
          &mut self,
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff4450..9869498 100644
+index 2ff4450..c45ce37 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
-@@ -308,6 +308,14 @@ impl<'gc> GcRootData<'gc> {
- 
- type GcArena = gc_arena::Arena<Rootable![GcRoot<'_>]>;
- 
-+/// Current size of the WebAssembly heap in bytes, or 0 on other platforms.
-+fn heap_size() -> usize {
-+    #[cfg(target_family = "wasm")]
-+    return core::arch::wasm32::memory_size::<0>() * 65536;
-+    #[cfg(not(target_family = "wasm"))]
-+    return 0;
-+}
-+
- #[derive(Copy, Clone, Debug, Eq, PartialEq)]
- enum RunState {
-     Playing,
-@@ -339,6 +347,9 @@ pub struct Player {
+@@ -339,6 +339,9 @@ pub struct Player {
  
      run_state: RunState,
      needs_render: bool,
 +    needs_gc: bool,
 +    last_full_gc: Option<Instant>,
-+    heap_after_full_gc: usize,
++    live_after_full_gc: usize,
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2332,6 +2343,7 @@ impl Player {
+@@ -2332,6 +2335,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -252,7 +313,7 @@ index 2ff4450..9869498 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2423,10 +2435,40 @@ impl Player {
+@@ -2423,10 +2427,40 @@ impl Player {
  
          // GC
          self.gc_arena.borrow_mut().collect_debt();
@@ -263,12 +324,12 @@ index 2ff4450..9869498 100644
  
 +    /// The collector paces itself by object count, so megabytes of bitmaps and movie data owned by
 +    /// a few dead objects can wait indefinitely. Run a full collection when the content asks for
-+    /// one, or when the WebAssembly heap had to grow noticeably.
++    /// one, or when the memory in use has grown noticeably since the last one.
 +    fn collect_large_memory(&mut self) {
 +        const GROWTH: usize = 48 * 1024 * 1024;
 +        const INTERVAL: Duration = Duration::from_secs(3);
 +
-+        let grew = heap_size().saturating_sub(self.heap_after_full_gc) >= GROWTH;
++        let grew = crate::heap::live_bytes().saturating_sub(self.live_after_full_gc) >= GROWTH;
 +        let requested = self.needs_gc
 +            && self
 +                .last_full_gc
@@ -286,20 +347,20 @@ index 2ff4450..9869498 100644
 +            }
 +            arena.finish_cycle();
 +        }
-+        self.heap_after_full_gc = heap_size();
++        self.live_after_full_gc = crate::heap::live_bytes();
 +        self.last_full_gc = Some(Instant::now());
 +    }
 +
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3169,9 @@ impl PlayerBuilder {
+@@ -3127,6 +3161,9 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
 +                needs_gc: false,
 +                last_full_gc: None,
-+                heap_after_full_gc: 0,
++                live_after_full_gc: 0,
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
