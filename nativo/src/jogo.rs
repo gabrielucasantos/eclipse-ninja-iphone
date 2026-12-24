@@ -307,6 +307,8 @@ const ALTURA_MINIMA: f64 = 600.0;
 const CARREGANDO: &str = "ui.loading::FullScreenProgressLoadingUI";
 /// Com menos memória livre que isto, a limpeza não espera a troca de tela.
 const RESERVA: usize = 2200 << 20;
+/// Com menos que isto, o iOS pode fechar o app: a limpeza insiste, mesmo que a última quase não tenha ajudado.
+const POR_UM_FIO: usize = 1000 << 20;
 /// De quanto em quanto tempo anotar no registro o que se acumula fora da tela.
 const INTERVALO_DO_ACUMULO: Duration = Duration::from_secs(300);
 /// De quantos em quantos quadros da tela ver se uma luta começou ou terminou.
@@ -442,8 +444,10 @@ impl Jogo {
             if self.acumulo.elapsed() >= INTERVALO_DO_ACUMULO {
                 self.anotar_acumulo();
             }
-            let sobra = memoria_livre().is_none_or(|livre| livre > RESERVA);
-            self.player.lock().unwrap().defer_full_collections(sobra);
+            let livre = memoria_livre().unwrap_or(usize::MAX);
+            let mut player = self.player.lock().unwrap();
+            player.defer_full_collections(livre > RESERVA);
+            player.set_memory_is_short(livre < POR_UM_FIO);
         }
         let mut player = self.player.lock().unwrap();
         player.tick(FloatDuration::from_secs(passou.as_secs_f64()));
@@ -534,7 +538,7 @@ impl Jogo {
         }
     }
 
-    /// O iOS avisou que falta memória: limpa já, sem esperar a troca de tela.
+    /// O iOS avisou que falta memória: limpa sem esperar a troca de tela, a não ser que tenha acabado de limpar à toa.
     pub fn limpar(&mut self) {
         self.player.lock().unwrap().collect_at_good_moment();
     }

@@ -36,10 +36,60 @@ index 369c5cc3..b75eccd0 100644
  
  impl Deref for SwfMovie<'_> {
 diff --git a/core/src/avm2.rs b/core/src/avm2.rs
-index b500c9c0..8d0b9e7d 100644
+index b500c9c0..60261412 100644
 --- a/core/src/avm2.rs
 +++ b/core/src/avm2.rs
-@@ -417,6 +417,20 @@ impl<'gc> Avm2<'gc> {
+@@ -94,7 +94,7 @@ pub use crate::avm2::qname::QName;
+ pub use crate::avm2::value::Value;
+ 
+ use self::api_version::ApiVersion;
+-use self::object::WeakObject;
++use self::object::{DictionaryObject, DictionaryObjectWeak, WeakObject};
+ use self::scope::Scope;
+ 
+ const BROADCAST_WHITELIST: [&[u8]; 4] =
+@@ -174,6 +174,9 @@ pub struct Avm2<'gc> {
+     /// currently present on the display list. This list keeps track of that.
+     broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
+ 
++    /// Every `Dictionary` with weak keys.
++    weak_dictionaries: Vec<DictionaryObjectWeak<'gc>>,
++
+     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
+     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
+ 
+@@ -230,6 +233,7 @@ impl<'gc> Avm2<'gc> {
+             native_custom_constructor_table: Default::default(),
+             native_fast_call_list: Default::default(),
+             broadcast_list: Default::default(),
++            weak_dictionaries: Default::default(),
+ 
+             alias_to_class_map: Default::default(),
+             class_to_alias_map: Default::default(),
+@@ -377,6 +381,22 @@ impl<'gc> Avm2<'gc> {
+         events::dispatch_event(&mut activation, target, event, simulate_dispatch)
+     }
+ 
++    pub fn register_weak_dictionary(&mut self, dictionary: DictionaryObjectWeak<'gc>) {
++        self.weak_dictionaries.push(dictionary);
++    }
++
++    /// Removes what was garbage collected from the dictionaries with weak keys. To be called
++    /// between frames.
++    pub fn clean_weak_dictionaries(&mut self, mc: &Mutation<'gc>) {
++        self.weak_dictionaries.retain(|dictionary| {
++            let dictionary = dictionary.0.upgrade(mc).map(DictionaryObject);
++            if let Some(dictionary) = dictionary {
++                dictionary.remove_dead_keys(mc);
++            }
++            dictionary.is_some()
++        });
++    }
++
+     /// Add an object to the broadcast list.
+     ///
+     /// Each broadcastable event contains its own broadcast list. You must
+@@ -417,6 +437,20 @@ impl<'gc> Avm2<'gc> {
          }
      }
  
@@ -78,6 +128,335 @@ index 438da116..41007f4d 100644
  /// A loaded ABC Class which can be used to construct objects with.
  #[derive(Collect)]
  #[collect(no_drop)]
+diff --git a/core/src/avm2/dynamic_map.rs b/core/src/avm2/dynamic_map.rs
+index 6a0c92a1..e58a65e4 100644
+--- a/core/src/avm2/dynamic_map.rs
++++ b/core/src/avm2/dynamic_map.rs
+@@ -1,4 +1,4 @@
+-use crate::avm2::object::Object;
++use crate::avm2::object::{Object, WeakObject};
+ use crate::string::AvmString;
+ use fnv::FnvBuildHasher;
+ use gc_arena::Collect;
+@@ -24,6 +24,8 @@ pub enum DynamicKey<'gc> {
+     // can be `number`
+     Uint(u32),
+     Object(Object<'gc>),
++    /// Only in a `Dictionary` with weak keys. See `DictionaryObject::remove_dead_keys`.
++    WeakObject(WeakObject<'gc>),
+ }
+ 
+ /// A HashMap designed for dynamic properties on an object.
+@@ -146,6 +148,13 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+         }
+     }
+ 
++    /// Keeps only the entries with a key that `f` accepts. Not to be called during an iteration.
++    pub fn retain_keys(&mut self, mut f: impl FnMut(&K) -> bool) {
++        self.table.retain(|(k, _)| f(k));
++        self.public_index.set(0);
++        self.real_index.set(0);
++    }
++
+     // NOTE: Per the docs on `HashTable::find_bucket_index`, bucket indices are
+     // "only meaningful as long as the table is not resized and no entries are
+     // added or removed". The current implementation uses tombstones and never
+diff --git a/core/src/avm2/events.rs b/core/src/avm2/events.rs
+index 4c8adc1e..b091082c 100644
+--- a/core/src/avm2/events.rs
++++ b/core/src/avm2/events.rs
+@@ -4,13 +4,17 @@ use crate::avm2::Avm2;
+ use crate::avm2::activation::Activation;
+ use crate::avm2::function::FunctionArgs;
+ use crate::avm2::globals::slots::flash_events_event_dispatcher as slots;
+-use crate::avm2::object::{EventObject, FunctionObject, Object, TObject as _};
++use crate::avm2::method::Method;
++use crate::avm2::object::{
++    ClassObject, EventObject, FunctionObject, Object, TObject as _, WeakObject,
++};
++use crate::avm2::scope::ScopeChain;
++use crate::context::UpdateContext;
+ use crate::display_object::TDisplayObject;
+ use crate::string::AvmString;
+ use fnv::FnvHashMap;
+-use gc_arena::Collect;
++use gc_arena::{Collect, Mutation};
+ use std::collections::BTreeMap;
+-use std::hash::{Hash, Hasher};
+ 
+ /// Which phase of event dispatch is currently occurring.
+ #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+@@ -208,6 +212,15 @@ impl<'gc> DispatchList<'gc> {
+             .or_default()
+     }
+ 
++    /// Removes the handlers with an object that was garbage collected.
++    fn remove_dead(&mut self, event: AvmString<'gc>, mc: &Mutation<'gc>) {
++        if let Some(event_sheaf) = self.0.get_mut(&event) {
++            for set in event_sheaf.values_mut() {
++                set.retain(|handler| handler.listener.is_alive(mc));
++            }
++        }
++    }
++
+     /// Add an event handler to this dispatch list.
+     ///
+     /// This enforces the invariant that an `EventHandler` must not appear at
+@@ -218,21 +231,31 @@ impl<'gc> DispatchList<'gc> {
+         &mut self,
+         event: AvmString<'gc>,
+         priority: i32,
+-        handler: FunctionObject<'gc>,
++        function: FunctionObject<'gc>,
+         use_capture: bool,
++        weak: bool,
++        mc: &Mutation<'gc>,
+     ) {
+-        let new_handler = EventHandler::new(handler, use_capture);
++        self.remove_dead(event, mc);
++        let listener = Listener::new(function, weak);
+ 
+-        if let Some(event_sheaf) = self.get_event(event) {
+-            for other_set in event_sheaf.values() {
+-                if other_set.contains(&new_handler) {
++        for set in self.get_event_mut(event).values_mut() {
++            for handler in set {
++                if handler.use_capture == use_capture && handler.listener.is(function) {
++                    // One that has to stay is never lost to an earlier one that may go.
++                    if matches!(listener, Listener::Strong(_)) {
++                        handler.listener = listener;
++                    }
+                     return;
+                 }
+             }
+         }
+ 
+         self.get_event_priority_mut(event, priority)
+-            .push(new_handler);
++            .push(EventHandler {
++                listener,
++                use_capture,
++            });
+     }
+ 
+     /// Remove an event handler from this dispatch list.
+@@ -242,50 +265,39 @@ impl<'gc> DispatchList<'gc> {
+     pub fn remove_event_listener(
+         &mut self,
+         event: AvmString<'gc>,
+-        handler: FunctionObject<'gc>,
++        function: FunctionObject<'gc>,
+         use_capture: bool,
+     ) {
+-        let old_handler = EventHandler::new(handler, use_capture);
+-
+         for set in self.get_event_mut(event).values_mut() {
+-            if let Some(pos) = set.iter().position(|h| *h == old_handler) {
++            if let Some(pos) = set
++                .iter()
++                .position(|h| h.use_capture == use_capture && h.listener.is(function))
++            {
+                 set.remove(pos);
+             }
+         }
+     }
+ 
+     /// Determine if there are any event listeners in this dispatch list.
+-    pub fn has_event_listener(&self, event: AvmString<'gc>) -> bool {
+-        if let Some(event_sheaf) = self.get_event(event) {
+-            for set in event_sheaf.values() {
+-                if !set.is_empty() {
+-                    return true;
+-                }
+-            }
+-        }
+-
+-        false
++    pub fn has_event_listener(&mut self, event: AvmString<'gc>, mc: &Mutation<'gc>) -> bool {
++        self.remove_dead(event, mc);
++        self.get_event(event)
++            .is_some_and(|event_sheaf| event_sheaf.values().any(|set| !set.is_empty()))
+     }
+ 
+-    /// Yield the event handlers on this dispatch list for a given event.
+-    ///
+-    /// Event handlers will be yielded in the order they are intended to be
++    /// The listeners on this dispatch list for a given event, in the order they are intended to be
+     /// executed.
+     ///
+     /// `use_capture` indicates if you want handlers that execute during the
+     /// capture phase, or handlers that execute during the bubble and target
+     /// phases.
+-    pub fn iter_event_handlers<'a>(
+-        &'a mut self,
+-        event: AvmString<'gc>,
+-        use_capture: bool,
+-    ) -> impl 'a + Iterator<Item = FunctionObject<'gc>> {
+-        self.get_event_mut(event)
+-            .iter()
+-            .rev()
+-            .flat_map(|(_p, v)| v.iter())
+-            .filter(move |eh| eh.use_capture == use_capture)
+-            .map(|eh| eh.handler)
++    fn listeners(&self, event: AvmString<'gc>, use_capture: bool) -> Vec<Listener<'gc>> {
++        self.get_event(event)
++            .into_iter()
++            .flat_map(|event_sheaf| event_sheaf.values().rev().flatten())
++            .filter(|handler| handler.use_capture == use_capture)
++            .map(|handler| handler.listener.clone())
++            .collect()
+     }
+ }
+ 
+@@ -300,7 +312,7 @@ impl Default for DispatchList<'_> {
+ #[collect(no_drop)]
+ struct EventHandler<'gc> {
+     /// The event handler to call.
+-    handler: FunctionObject<'gc>,
++    listener: Listener<'gc>,
+ 
+     /// Indicates if this handler should only be called for capturing events
+     /// (when `true`), or if it should only be called for bubbling and
+@@ -308,28 +320,75 @@ struct EventHandler<'gc> {
+     use_capture: bool,
+ }
+ 
+-impl<'gc> EventHandler<'gc> {
+-    fn new(handler: FunctionObject<'gc>, use_capture: bool) -> Self {
+-        Self {
+-            handler,
+-            use_capture,
++#[derive(Clone, Collect)]
++#[collect(no_drop)]
++enum Listener<'gc> {
++    Strong(FunctionObject<'gc>),
++
++    /// A method of an object, which listens for as long as the object is around. There may be
++    /// nothing else that refers to the function, so what's needed to get it again is here.
++    WeakMethod {
++        receiver: WeakObject<'gc>,
++        method: Method<'gc>,
++        scope: ScopeChain<'gc>,
++        superclass: Option<ClassObject<'gc>>,
++    },
++}
++
++impl<'gc> Listener<'gc> {
++    /// Functions that aren't bound to an object are always strong, as nobody could tell when
++    /// they would stop listening.
++    fn new(function: FunctionObject<'gc>, weak: bool) -> Self {
++        let exec = function.executable();
++        match exec.bound_object() {
++            Some(receiver) if weak => {
++                let (method, scope, superclass) = exec.binding();
++                Self::WeakMethod {
++                    receiver: receiver.downgrade(),
++                    method,
++                    scope,
++                    superclass,
++                }
++            }
++            _ => Self::Strong(function),
+         }
+     }
+-}
+ 
+-impl PartialEq for EventHandler<'_> {
+-    fn eq(&self, rhs: &Self) -> bool {
+-        self.use_capture == rhs.use_capture
+-            && std::ptr::eq(self.handler.as_ptr(), rhs.handler.as_ptr())
++    fn is(&self, function: FunctionObject<'gc>) -> bool {
++        match self {
++            Self::Strong(own) => std::ptr::eq(own.as_ptr(), function.as_ptr()),
++            Self::WeakMethod {
++                receiver, method, ..
++            } => {
++                let exec = function.executable();
++                *method == exec.as_method()
++                    && exec
++                        .bound_object()
++                        .is_some_and(|object| object.downgrade() == *receiver)
++            }
++        }
+     }
+-}
+ 
+-impl Eq for EventHandler<'_> {}
++    fn is_alive(&self, mc: &Mutation<'gc>) -> bool {
++        match self {
++            Self::Strong(_) => true,
++            Self::WeakMethod { receiver, .. } => receiver.upgrade(mc).is_some(),
++        }
++    }
+ 
+-impl Hash for EventHandler<'_> {
+-    fn hash<H: Hasher>(&self, state: &mut H) {
+-        self.use_capture.hash(state);
+-        self.handler.as_ptr().hash(state);
++    fn function(&self, context: &mut UpdateContext<'gc>) -> Option<FunctionObject<'gc>> {
++        match self {
++            Self::Strong(function) => Some(*function),
++            Self::WeakMethod {
++                receiver,
++                method,
++                scope,
++                superclass,
++            } => {
++                let receiver = receiver.upgrade(context.gc())?;
++                Some(method.bind(context, receiver.into(), *scope, *superclass))
++            }
++        }
+     }
+ }
+ 
+@@ -377,10 +436,13 @@ fn dispatch_event_to_target<'gc>(
+     let name = evtmut.event_type();
+     let use_capture = evtmut.phase() == EventPhase::Capturing;
+ 
+-    let handlers: Vec<FunctionObject<'gc>> = dispatch_list
++    let listeners = dispatch_list
+         .as_dispatch_mut(activation.gc())
+         .expect("Internal dispatch list is missing during dispatch!")
+-        .iter_event_handlers(name, use_capture)
++        .listeners(name, use_capture);
++    let handlers: Vec<FunctionObject<'gc>> = listeners
++        .iter()
++        .filter_map(|listener| listener.function(activation.context))
+         .collect();
+ 
+     if !handlers.is_empty() {
+diff --git a/core/src/avm2/function.rs b/core/src/avm2/function.rs
+index 674ba8a7..fc72da20 100644
+--- a/core/src/avm2/function.rs
++++ b/core/src/avm2/function.rs
+@@ -2,7 +2,7 @@ use crate::avm2::Multiname;
+ use crate::avm2::activation::Activation;
+ use crate::avm2::error::{Error, make_error_1001};
+ use crate::avm2::method::{Method, MethodKind, ParamConfig};
+-use crate::avm2::object::{ClassObject, FunctionObject};
++use crate::avm2::object::{ClassObject, FunctionObject, Object};
+ use crate::avm2::scope::ScopeChain;
+ use crate::avm2::traits::TraitKind;
+ use crate::avm2::value::Value;
+@@ -82,6 +82,18 @@ impl<'gc> BoundMethod<'gc> {
+         )
+     }
+ 
++    /// The object that this function is always called with, if any.
++    pub fn bound_object(&self) -> Option<Object<'gc>> {
++        self.bound_receiver
++            .and_then(|receiver| receiver.as_object())
++    }
++
++    /// The object that `bound_object` returns doesn't belong to the class that defined the method
++    /// in every case, so this is what it takes to bind the method again.
++    pub fn binding(&self) -> (Method<'gc>, ScopeChain<'gc>, Option<ClassObject<'gc>>) {
++        (self.method, self.scope, self.bound_superclass)
++    }
++
+     pub fn as_method(&self) -> Method<'gc> {
+         self.method
+     }
 diff --git a/core/src/avm2/globals/flash/display/loader.rs b/core/src/avm2/globals/flash/display/loader.rs
 index d9f22f16..884c462c 100644
 --- a/core/src/avm2/globals/flash/display/loader.rs
@@ -123,6 +502,50 @@ index d9f22f16..884c462c 100644
 +
 +    Ok(Value::Undefined)
  }
+diff --git a/core/src/avm2/globals/flash/events/event_dispatcher.rs b/core/src/avm2/globals/flash/events/event_dispatcher.rs
+index e721670d..b3f6f072 100644
+--- a/core/src/avm2/globals/flash/events/event_dispatcher.rs
++++ b/core/src/avm2/globals/flash/events/event_dispatcher.rs
+@@ -38,12 +38,19 @@ pub fn add_event_listener<'gc>(
+     let listener = args.get_function(activation, 1, "listener")?;
+     let use_capture = args.get_bool(2);
+     let priority = args.get_i32(3);
++    let weak = args.get_bool(4);
+ 
+-    //TODO: If we ever get weak GC references, we should respect `useWeakReference`.
+     dispatch_list
+         .as_dispatch_mut(activation.gc())
+         .expect("Internal properties should have what I put in them")
+-        .add_event_listener(event_type, priority, listener, use_capture);
++        .add_event_listener(
++            event_type,
++            priority,
++            listener,
++            use_capture,
++            weak,
++            activation.gc(),
++        );
+ 
+     Avm2::register_broadcast_listener(activation.context, this, event_type);
+ 
+@@ -85,7 +92,7 @@ pub fn has_event_listener<'gc>(
+     let does_have = dispatch_list
+         .as_dispatch_mut(activation.gc())
+         .expect("Internal properties should have what I put in them")
+-        .has_event_listener(event_type)
++        .has_event_listener(event_type, activation.gc())
+         .into();
+ 
+     Ok(does_have)
+@@ -105,7 +112,7 @@ pub fn will_trigger<'gc>(
+     if dispatch_list
+         .as_dispatch_mut(activation.gc())
+         .expect("Internal properties should have what I put in them")
+-        .has_event_listener(event_type)
++        .has_event_listener(event_type, activation.gc())
+     {
+         return Ok(true.into());
+     }
 diff --git a/core/src/avm2/globals/flash/system/System.as b/core/src/avm2/globals/flash/system/System.as
 index 45f4e530..f459e982 100644
 --- a/core/src/avm2/globals/flash/system/System.as
@@ -157,6 +580,377 @@ index 85763058..93c224c1 100644
  pub fn exit<'gc>(
      activation: &mut Activation<'_, 'gc>,
      _this: Value<'gc>,
+diff --git a/core/src/avm2/globals/flash/utils/Dictionary.as b/core/src/avm2/globals/flash/utils/Dictionary.as
+index 3184bde5..7aea6f43 100644
+--- a/core/src/avm2/globals/flash/utils/Dictionary.as
++++ b/core/src/avm2/globals/flash/utils/Dictionary.as
+@@ -1,6 +1,4 @@
+ package flash.utils {
+-    import __ruffle__.stub_constructor;
+-
+     [Ruffle(InstanceAllocator)]
+     public dynamic class Dictionary {
+         prototype.toJSON = function(r:String):* {
+@@ -10,8 +8,10 @@ package flash.utils {
+ 
+         public function Dictionary(weakKeys:Boolean = false) {
+             if (weakKeys) {
+-                stub_constructor("flash.utils.Dictionary", "with weak keys");
++                this.useWeakKeys();
+             }
+         }
++
++        private native function useWeakKeys():void;
+     }
+ }
+diff --git a/core/src/avm2/globals/flash/utils/dictionary.rs b/core/src/avm2/globals/flash/utils/dictionary.rs
+index 644bc350..7b9ed573 100644
+--- a/core/src/avm2/globals/flash/utils/dictionary.rs
++++ b/core/src/avm2/globals/flash/utils/dictionary.rs
+@@ -1 +1,20 @@
++//! `flash.utils.Dictionary` builtin
++
++use crate::avm2::Error;
++use crate::avm2::activation::Activation;
++use crate::avm2::function::FunctionArgs;
++use crate::avm2::value::Value;
++
+ pub use crate::avm2::object::dictionary_allocator;
++
++pub fn use_weak_keys<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    this: Value<'gc>,
++    _args: FunctionArgs<'_, 'gc>,
++) -> Result<Value<'gc>, Error<'gc>> {
++    let this = this.as_object().unwrap();
++    if let Some(dictionary) = this.as_dictionary_object() {
++        dictionary.use_weak_keys(activation.context);
++    }
++    Ok(Value::Undefined)
++}
+diff --git a/core/src/avm2/method.rs b/core/src/avm2/method.rs
+index 9838a5db..ff95c150 100644
+--- a/core/src/avm2/method.rs
++++ b/core/src/avm2/method.rs
+@@ -7,17 +7,18 @@ use crate::avm2::error::{
+     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
+ };
+ use crate::avm2::function::FunctionArgs;
+-use crate::avm2::object::{ClassObject, FunctionObject};
++use crate::avm2::object::{ClassObject, FunctionObject, FunctionObjectWeak};
++use crate::avm2::scope::ScopeChain;
+ use crate::avm2::script::TranslationUnit;
+ use crate::avm2::value::{Value, ValueKey, abc_default_value};
+ use crate::avm2::verify::VerifiedMethodInfo;
++use crate::context::UpdateContext;
+ use crate::string::AvmString;
+ use crate::tag_utils::SwfMovie;
+ use gc_arena::barrier::{Write, unlock};
+ use gc_arena::lock::{OnceLock, RefLock};
+ use gc_arena::{Collect, Gc, Mutation};
+ use std::borrow::Cow;
+-use std::cell::RefMut;
+ use std::collections::HashMap;
+ use std::rc::Rc;
+ use swf::avm2::types::{
+@@ -132,8 +133,9 @@ struct MethodData<'gc> {
+ 
+     /// Bound methods associated with this `Method`.
+     ///
+-    /// TODO: This should be a weak map
+-    bound_methods: RefLock<HashMap<ValueKey<'gc>, FunctionObject<'gc>>>,
++    /// Weak, or else everything that ever used one of its methods as a value would stay around for
++    /// as long as its class does.
++    bound_methods: RefLock<BoundMethods<'gc>>,
+ 
+     /// Whether or not this method was declared as a free-standing function.
+     ///
+@@ -148,6 +150,53 @@ struct MethodData<'gc> {
+     is_unchecked: bool,
+ }
+ 
++#[derive(Collect, Default)]
++#[collect(no_drop)]
++struct BoundMethods<'gc> {
++    functions: HashMap<BoundMethodKey<'gc>, FunctionObjectWeak<'gc>>,
++
++    /// At this size, look for functions that were garbage collected.
++    cleanup_size: usize,
++}
++
++impl<'gc> BoundMethods<'gc> {
++    fn insert(
++        &mut self,
++        mc: &Mutation<'gc>,
++        key: BoundMethodKey<'gc>,
++        function: FunctionObject<'gc>,
++    ) {
++        const MIN_CLEANUP_SIZE: usize = 16;
++
++        if self.functions.len() >= self.cleanup_size.max(MIN_CLEANUP_SIZE) {
++            self.functions
++                .retain(|_, function| function.0.upgrade(mc).is_some());
++            self.cleanup_size = self.functions.len() * 2;
++        }
++        let function = FunctionObjectWeak(Gc::downgrade(function.0));
++        self.functions.insert(key, function);
++    }
++}
++
++/// What a method is bound to.
++#[derive(Collect, PartialEq, Eq, Hash)]
++#[collect(no_drop)]
++enum BoundMethodKey<'gc> {
++    /// The address of the object. The function keeps its receiver alive, so while there is a
++    /// function, no other object can have this address.
++    Object(usize),
++    Primitive(ValueKey<'gc>),
++}
++
++impl<'gc> BoundMethodKey<'gc> {
++    fn new(receiver: Value<'gc>) -> Self {
++        match receiver {
++            Value::Object(object) => Self::Object(object.address()),
++            _ => Self::Primitive(ValueKey(receiver)),
++        }
++    }
++}
++
+ impl PartialEq for Method<'_> {
+     fn eq(&self, other: &Self) -> bool {
+         Gc::ptr_eq(self.0, other.0)
+@@ -238,7 +287,7 @@ impl<'gc> Method<'gc> {
+                 return_type,
+                 resolved_info: OnceLock::new(),
+                 association: OnceLock::new(),
+-                bound_methods: RefLock::new(HashMap::new()),
++                bound_methods: RefLock::new(BoundMethods::default()),
+                 is_function,
+                 is_unchecked: is_function && all_params_unchecked,
+             },
+@@ -464,11 +513,36 @@ impl<'gc> Method<'gc> {
+         }
+     }
+ 
+-    pub fn bound_methods(
+-        &self,
+-        mc: &Mutation<'gc>,
+-    ) -> RefMut<'_, HashMap<ValueKey<'gc>, FunctionObject<'gc>>> {
+-        unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut()
++    /// This method as a function bound to the given receiver. It's the same one every time, for as
++    /// long as something uses it.
++    ///
++    /// It is the caller's responsibility to ensure that the `receiver` passed
++    /// to this method is not Value::Null or Value::Undefined.
++    pub fn bind(
++        self,
++        context: &mut UpdateContext<'gc>,
++        receiver: Value<'gc>,
++        scope: ScopeChain<'gc>,
++        superclass: Option<ClassObject<'gc>>,
++    ) -> FunctionObject<'gc> {
++        let mc = context.gc();
++        let key = BoundMethodKey::new(receiver);
++        let existing = self.0.bound_methods.borrow().functions.get(&key).copied();
++        if let Some(function) = existing.and_then(|function| function.0.upgrade(mc)) {
++            return FunctionObject(function);
++        }
++
++        let function =
++            FunctionObject::from_method(context, self, scope, Some(receiver), superclass);
++        let mut bound_methods =
++            unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut();
++        bound_methods.insert(mc, key, function);
++        function
++    }
++
++    #[cfg(test)]
++    pub fn bound_method_count(self) -> usize {
++        self.0.bound_methods.borrow().functions.len()
+     }
+ 
+     pub fn is_function(self) -> bool {
+diff --git a/core/src/avm2/object.rs b/core/src/avm2/object.rs
+index 47d2e78d..1a8e6736 100644
+--- a/core/src/avm2/object.rs
++++ b/core/src/avm2/object.rs
+@@ -909,6 +909,27 @@ impl<'gc> Object<'gc> {
+     }
+ }
+ 
++impl Object<'_> {
++    pub fn address(self) -> usize {
++        self.as_ptr() as *const () as usize
++    }
++}
++
++// A weak reference keeps the address from being used again.
++impl PartialEq for WeakObject<'_> {
++    fn eq(&self, other: &Self) -> bool {
++        std::ptr::eq(self.as_ptr(), other.as_ptr())
++    }
++}
++
++impl Eq for WeakObject<'_> {}
++
++impl Hash for WeakObject<'_> {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        self.as_ptr().hash(state);
++    }
++}
++
+ impl PartialEq for Object<'_> {
+     fn eq(&self, other: &Self) -> bool {
+         Object::ptr_eq(*self, *other)
+diff --git a/core/src/avm2/object/dictionary_object.rs b/core/src/avm2/object/dictionary_object.rs
+index 095b4c03..71fa75d6 100644
+--- a/core/src/avm2/object/dictionary_object.rs
++++ b/core/src/avm2/object/dictionary_object.rs
+@@ -6,10 +6,12 @@ use crate::avm2::dynamic_map::DynamicKey;
+ use crate::avm2::object::script_object::ScriptObjectData;
+ use crate::avm2::object::{ClassObject, Object, TObject};
+ use crate::avm2::value::Value;
++use crate::context::UpdateContext;
+ use crate::string::AvmString;
+ use core::fmt;
+ use gc_arena::{Collect, Gc, GcWeak, Mutation};
+ use ruffle_common::utils::HasPrefixField;
++use std::cell::Cell;
+ 
+ /// A class instance allocator that allocates Dictionary objects.
+ pub fn dictionary_allocator<'gc>(
+@@ -18,7 +20,14 @@ pub fn dictionary_allocator<'gc>(
+ ) -> Result<Object<'gc>, Error<'gc>> {
+     let base = ScriptObjectData::new(class);
+ 
+-    Ok(DictionaryObject(Gc::new(activation.gc(), DictionaryObjectData { base })).into())
++    Ok(DictionaryObject(Gc::new(
++        activation.gc(),
++        DictionaryObjectData {
++            base,
++            weak_keys: Cell::new(false),
++        },
++    ))
++    .into())
+ }
+ 
+ /// An object that allows associations between objects and values.
+@@ -48,32 +57,62 @@ impl fmt::Debug for DictionaryObject<'_> {
+ pub struct DictionaryObjectData<'gc> {
+     /// Base script object
+     base: ScriptObjectData<'gc>,
++
++    #[collect(require_static)]
++    weak_keys: Cell<bool>,
+ }
+ 
+ impl<'gc> DictionaryObject<'gc> {
++    /// Makes this dictionary forget the objects that nothing else refers to. To be called while
++    /// it's still empty.
++    pub fn use_weak_keys(self, context: &mut UpdateContext<'gc>) {
++        if !self.0.weak_keys.replace(true) {
++            let dictionary = DictionaryObjectWeak(Gc::downgrade(self.0));
++            context.avm2.register_weak_dictionary(dictionary);
++        }
++    }
++
++    fn key(self, object: Object<'gc>) -> DynamicKey<'gc> {
++        // A method used as a key may have no other references, even though its object is in use.
++        if self.0.weak_keys.get() && object.as_function_object().is_none() {
++            DynamicKey::WeakObject(object.downgrade())
++        } else {
++            DynamicKey::Object(object)
++        }
++    }
++
++    /// Removes the entries with a key that was garbage collected, which also lets go of the values.
++    pub fn remove_dead_keys(self, mc: &Mutation<'gc>) {
++        let is_dead = |key: &DynamicKey<'gc>| match key {
++            DynamicKey::WeakObject(object) => object.upgrade(mc).is_none(),
++            _ => false,
++        };
++        if self.0.weak_keys.get() && self.base().values().keys().any(is_dead) {
++            self.base().values_mut(mc).retain_keys(|key| !is_dead(key));
++        }
++    }
++
+     /// Retrieve a value in the dictionary's object space.
+     pub fn get_property_by_object(self, name: Object<'gc>) -> Value<'gc> {
+         self.base()
+             .values()
+-            .get(&DynamicKey::Object(name))
++            .get(&self.key(name))
+             .map(|v| v.value)
+             .unwrap_or(Value::Undefined)
+     }
+ 
+     /// Set a value in the dictionary's object space.
+     pub fn set_property_by_object(self, name: Object<'gc>, value: Value<'gc>, mc: &Mutation<'gc>) {
+-        self.base()
+-            .values_mut(mc)
+-            .insert(DynamicKey::Object(name), value);
++        self.base().values_mut(mc).insert(self.key(name), value);
+     }
+ 
+     /// Delete a value from the dictionary's object space.
+     pub fn delete_property_by_object(self, name: Object<'gc>, mc: &Mutation<'gc>) {
+-        self.base().values_mut(mc).remove(&DynamicKey::Object(name));
++        self.base().values_mut(mc).remove(&self.key(name));
+     }
+ 
+     pub fn has_property_by_object(self, name: Object<'gc>) -> bool {
+-        self.base().values().contains_key(&DynamicKey::Object(name))
++        self.base().values().contains_key(&self.key(name))
+     }
+ }
+ 
+@@ -92,6 +131,33 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
+     ) {
+     }
+ 
++    fn get_next_enumerant(
++        self,
++        last_index: u32,
++        activation: &mut Activation<'_, 'gc>,
++    ) -> Result<u32, Error<'gc>> {
++        // Nothing is collected while scripts run, so once is enough for the whole iteration.
++        if last_index == 0 {
++            self.remove_dead_keys(activation.gc());
++        }
++        Ok(self.base().get_next_enumerant(last_index))
++    }
++
++    fn get_enumerant_name(
++        self,
++        index: u32,
++        activation: &mut Activation<'_, 'gc>,
++    ) -> Result<Value<'gc>, Error<'gc>> {
++        if let Some(DynamicKey::WeakObject(object)) = self.base().values().key_at(index as usize) {
++            let object = object.upgrade(activation.gc());
++            return Ok(object.map_or(Value::Undefined, Value::Object));
++        }
++        Ok(self
++            .base()
++            .get_enumerant_name(index)
++            .unwrap_or(Value::Undefined))
++    }
++
+     fn get_enumerant_value(
+         self,
+         index: u32,
+diff --git a/core/src/avm2/object/script_object.rs b/core/src/avm2/object/script_object.rs
+index 7b5dcc82..2b37770f 100644
+--- a/core/src/avm2/object/script_object.rs
++++ b/core/src/avm2/object/script_object.rs
+@@ -314,6 +314,8 @@ impl<'gc> ScriptObjectWrapper<'gc> {
+         self.values().key_at(index as usize).map(|key| match key {
+             DynamicKey::String(name) => Value::String(*name),
+             DynamicKey::Object(obj) => Value::Object(*obj),
++            // `DictionaryObject` handles these.
++            DynamicKey::WeakObject(_) => Value::Undefined,
+             DynamicKey::Uint(val) => Value::Number(*val as f64),
+         })
+     }
 diff --git a/core/src/avm2/object/sound_object.rs b/core/src/avm2/object/sound_object.rs
 index c9f50d31..83064adc 100644
 --- a/core/src/avm2/object/sound_object.rs
@@ -172,6 +966,56 @@ index c9f50d31..83064adc 100644
          let mut sound_data =
              unlock!(Gc::write(context.gc(), self.0), SoundObjectData, sound_data).borrow_mut();
  
+diff --git a/core/src/avm2/specification.rs b/core/src/avm2/specification.rs
+index 3b13a892..3899c7e4 100644
+--- a/core/src/avm2/specification.rs
++++ b/core/src/avm2/specification.rs
+@@ -300,6 +300,7 @@ impl Definition {
+                 DynamicKey::Object(object) => {
+                     Value::Object(*object).coerce_to_string(activation).unwrap()
+                 }
++                DynamicKey::WeakObject(_) => continue,
+             };
+             if &name != b"constructor" {
+                 Self::add_prototype_value(name, value.value, &mut definition.prototype, activation);
+diff --git a/core/src/avm2/vtable.rs b/core/src/avm2/vtable.rs
+index 64e42c5d..739f182e 100644
+--- a/core/src/avm2/vtable.rs
++++ b/core/src/avm2/vtable.rs
+@@ -7,7 +7,7 @@ use crate::avm2::property::{Property, PropertyClass};
+ use crate::avm2::property_map::PropertyMap;
+ use crate::avm2::scope::ScopeChain;
+ use crate::avm2::traits::{Trait, TraitKind};
+-use crate::avm2::value::{Value, ValueKey};
++use crate::avm2::value::Value;
+ use crate::avm2::{Class, Multiname, Namespace, QName};
+ use crate::context::UpdateContext;
+ use crate::string::{AvmString, StringContext};
+@@ -572,18 +572,12 @@ impl<'gc> VTable<'gc> {
+     ) -> FunctionObject<'gc> {
+         let full_method = self.get_full_method(disp_id).expect("Valid disp id passed");
+ 
+-        let mut bound_methods = full_method.method.bound_methods(context.gc());
+-        let entry = bound_methods.entry(ValueKey(receiver)).or_insert_with(|| {
+-            FunctionObject::from_method(
+-                context,
+-                full_method.method,
+-                full_method.scope(),
+-                Some(receiver),
+-                full_method.super_class_obj,
+-            )
+-        });
+-
+-        *entry
++        full_method.method.bind(
++            context,
++            receiver,
++            full_method.scope(),
++            full_method.super_class_obj,
++        )
+     }
+ 
+     pub fn public_properties(self) -> impl Iterator<Item = (AvmString<'gc>, Property)> {
 diff --git a/core/src/backend/audio.rs b/core/src/backend/audio.rs
 index cd3d0a15..3fb5f55e 100644
 --- a/core/src/backend/audio.rs
@@ -369,14 +1213,17 @@ index 8b02cb56..935256a1 100644
      pub root_swf: &'gc mut SwfMovie<'gc>,
  
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index 61b8ae19..5e694926 100644
+index 61b8ae19..9ccd3560 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
-@@ -1,3 +1,4 @@
-+use crate::orphan_manager::SleepState;
- use crate::avm1::{
-     ActivationIdentifier as Avm1ActivationIdentifier, Object as Avm1Object, Value as Avm1Value,
+@@ -8,6 +8,7 @@ use crate::avm2::{
  };
+ use crate::context::{RenderContext, UpdateContext};
+ use crate::drawing::Drawing;
++use crate::orphan_manager::SleepState;
+ use crate::string::{AvmString, WString};
+ use crate::tag_utils::SwfMovie;
+ use crate::types::{Degrees, Percent};
 @@ -318,6 +319,9 @@ pub struct DisplayObjectBase<'gc> {
  
      /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
@@ -528,18 +1375,20 @@ index 87da280c..7a88826b 100644
          let has_pending_script = self.has_frame_script(self.0.current_frame.get());
          self.set_has_pending_script(has_pending_script);
 diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
-index 560f0c77..386e53e8 100644
+index 560f0c77..79f04f96 100644
 --- a/core/src/frame_lifecycle.rs
 +++ b/core/src/frame_lifecycle.rs
-@@ -109,6 +109,7 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
+@@ -109,6 +109,9 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
      // This performs special handling of clips which became orphaned as
      // a result of a RemoveObject tag - see `cleanup_dead_orphans` for details.
      context.orphan_manager.cleanup_dead_orphans(context.gc());
-+    context.orphan_manager.put_idle_to_sleep(context.gc());
++    if context.orphan_manager.put_idle_to_sleep(context.gc()) {
++        context.avm2.clean_weak_dictionaries(context.gc());
++    }
  
      *context.frame_phase = FramePhase::Idle;
  }
-@@ -134,6 +135,13 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -134,6 +137,13 @@ pub fn run_inner_goto_frame<'gc>(
          return;
      }
  
@@ -553,7 +1402,7 @@ index 560f0c77..386e53e8 100644
      let stage = context.stage;
      let old_phase = *context.frame_phase;
  
-@@ -181,7 +189,8 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -181,7 +191,8 @@ pub fn run_inner_goto_frame<'gc>(
  pub fn broadcast_frame_entered(context: &mut UpdateContext) {
      let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
      let dobject_constr = context.avm2.classes().display_object;
@@ -1011,7 +1860,7 @@ index bb2c6afa..4c48bda0 100644
      ///
      /// This is an associated function because we cannot borrow both the update
 diff --git a/core/src/orphan_manager.rs b/core/src/orphan_manager.rs
-index 432b31c3..158e12cf 100644
+index 432b31c3..57573746 100644
 --- a/core/src/orphan_manager.rs
 +++ b/core/src/orphan_manager.rs
 @@ -1,9 +1,15 @@
@@ -1102,7 +1951,7 @@ index 432b31c3..158e12cf 100644
          Rc::make_mut(&mut self.orphans)
      }
  
-@@ -33,38 +93,142 @@ impl<'gc> OrphanManager<'gc> {
+@@ -33,38 +93,145 @@ impl<'gc> OrphanManager<'gc> {
      pub fn add_orphan_obj(&mut self, dobj: DisplayObject<'gc>) {
          // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
          // so the pointers can't overlap by accident.
@@ -1140,7 +1989,8 @@ index 432b31c3..158e12cf 100644
 +    }
 +
 +    /// Sets aside the orphans that have nothing to run. To be called at the end of a frame.
-+    pub fn put_idle_to_sleep(&mut self, mc: &Mutation<'gc>) {
++    /// Once in a while this also forgets what was garbage collected, and then it returns true.
++    pub fn put_idle_to_sleep(&mut self, mc: &Mutation<'gc>) -> bool {
 +        /// How often to look for orphans that were garbage collected while asleep.
 +        const CLEANUP_INTERVAL: u32 = 300;
 +
@@ -1164,11 +2014,13 @@ index 432b31c3..158e12cf 100644
 +            .extend(idle.into_iter().map(|orphan| (orphan.address(), orphan)));
 +
 +        self.frames += 1;
-+        if self.frames >= CLEANUP_INTERVAL {
++        let cleanup = self.frames >= CLEANUP_INTERVAL;
++        if cleanup {
 +            self.frames = 0;
 +            self.forget_collected(mc);
 +        }
 +        self.update_stats();
++        cleanup
 +    }
 +
 +    fn forget_collected(&mut self, mc: &Mutation<'gc>) {
@@ -1255,7 +2107,7 @@ index 432b31c3..158e12cf 100644
                  // All clips that become orphaned (have their parent removed, or start out with no parent)
                  // get added to the orphan list. However, there's a distinction between clips
                  // that are removed from a RemoveObject tag, and clips that are removed from ActionScript.
-@@ -88,8 +252,13 @@ impl<'gc> OrphanManager<'gc> {
+@@ -88,8 +255,13 @@ impl<'gc> OrphanManager<'gc> {
                  dobj.placed_by_avm2_script()
              } else {
                  false
@@ -1269,7 +2121,7 @@ index 432b31c3..158e12cf 100644
      }
  }
  
-@@ -97,6 +266,11 @@ impl Default for OrphanManager<'_> {
+@@ -97,6 +269,11 @@ impl Default for OrphanManager<'_> {
      fn default() -> Self {
          Self {
              orphans: Rc::new(Vec::new()),
@@ -1281,7 +2133,7 @@ index 432b31c3..158e12cf 100644
          }
      }
  }
-@@ -110,3 +284,36 @@ fn valid_orphan<'gc>(
+@@ -110,3 +287,36 @@ fn valid_orphan<'gc>(
  ) -> Option<DisplayObject<'gc>> {
      dobj.upgrade(mc).filter(|dobj| dobj.parent().is_none())
  }
@@ -1319,7 +2171,7 @@ index 432b31c3..158e12cf 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..7932b4a0 100644
+index 2ff44500..da45b712 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -7,7 +7,8 @@ use crate::avm1::Value;
@@ -1353,7 +2205,7 @@ index 2ff44500..7932b4a0 100644
  use std::sync::{Arc, Mutex, Weak};
  use std::time::Duration;
  use swf::{Color, Point, Rectangle, Twips};
-@@ -339,6 +341,13 @@ pub struct Player {
+@@ -339,6 +341,17 @@ pub struct Player {
  
      run_state: RunState,
      needs_render: bool,
@@ -1364,10 +2216,14 @@ index 2ff44500..7932b4a0 100644
 +    textures_after_full_gc: usize,
 +    orphans_after_full_gc: u64,
 +    defer_full_gc: bool,
++
++    /// Whether the last full collection freed enough to be worth its pause.
++    full_gc_paid_off: bool,
++    memory_is_short: bool,
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2332,6 +2341,7 @@ impl Player {
+@@ -2332,6 +2345,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -1375,7 +2231,7 @@ index 2ff44500..7932b4a0 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2432,227 @@ impl Player {
+@@ -2422,11 +2436,252 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -1403,7 +2259,9 @@ index 2ff44500..7932b4a0 100644
 +        const INTERVAL: Duration = Duration::from_secs(3);
 +
 +        let growth = GROWTH.max(self.live_after_full_gc / 8);
-+        let interval = INTERVAL.max(self.full_gc_duration * 30);
++        let interval = self
++            .full_gc_backoff(INTERVAL)
++            .max(self.full_gc_duration * 30);
 +        let grew = self.memory_grew(growth, TEXTURE_GROWTH);
 +        let requested = self.needs_gc
 +            && self
@@ -1421,6 +2279,22 @@ index 2ff44500..7932b4a0 100644
 +        self.defer_full_gc = defer;
 +    }
 +
++    /// While on, full collections are worth a try even if the last one didn't free much.
++    pub fn set_memory_is_short(&mut self, short: bool) {
++        self.memory_is_short = short;
++    }
++
++    /// How long to go without a full collection, given what the last one achieved.
++    fn full_gc_backoff(&self, normal: Duration) -> Duration {
++        const INTERVAL_IF_USELESS: Duration = Duration::from_secs(90);
++
++        if self.full_gc_paid_off || self.memory_is_short {
++            normal
++        } else {
++            INTERVAL_IF_USELESS
++        }
++    }
++
 +    /// Runs a full collection if there may be something worth freeing. To be called when a pause
 +    /// goes unnoticed, such as during a change of scene.
 +    pub fn collect_at_good_moment(&mut self) -> bool {
@@ -1434,7 +2308,7 @@ index 2ff44500..7932b4a0 100644
 +        let orphans = crate::stats::ORPHAN_COUNT.load(Relaxed);
 +        let recent = self
 +            .last_full_gc
-+            .is_some_and(|instant| instant.elapsed() < INTERVAL);
++            .is_some_and(|instant| instant.elapsed() < self.full_gc_backoff(INTERVAL));
 +        let worth = !recent
 +            && (self.needs_gc
 +                || self.memory_grew(GROWTH, GROWTH)
@@ -1453,15 +2327,22 @@ index 2ff44500..7932b4a0 100644
 +    }
 +
 +    fn run_full_collection(&mut self) {
++        const WORTHWHILE: usize = 64 * 1024 * 1024;
++
 +        self.needs_gc = false;
++        let in_use = || crate::heap::live_bytes() + crate::heap::texture_bytes();
++        let before = in_use();
 +        let start = Instant::now();
 +        self.collect_unreachable_movies();
 +        self.full_gc_duration = start.elapsed();
 +        crate::heap::add_collection_time(self.full_gc_duration);
++        self.mutate_with_update_context(|context| {
++            context.avm2.clean_weak_dictionaries(context.gc());
++        });
++        self.full_gc_paid_off = before.saturating_sub(in_use()) >= WORTHWHILE;
 +        self.live_after_full_gc = crate::heap::live_bytes();
 +        self.textures_after_full_gc = crate::heap::texture_bytes();
-+        self.orphans_after_full_gc = self
-+            .mutate_with_update_context(|context| {
++        self.orphans_after_full_gc = self.mutate_with_update_context(|context| {
 +            context.orphan_manager.alive(context.gc()).count() as u64
 +        });
 +        self.last_full_gc = Some(Instant::now());
@@ -1604,7 +2485,7 @@ index 2ff44500..7932b4a0 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3353,13 @@ impl PlayerBuilder {
+@@ -3127,6 +3382,15 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -1615,10 +2496,12 @@ index 2ff44500..7932b4a0 100644
 +                textures_after_full_gc: 0,
 +                orphans_after_full_gc: 0,
 +                defer_full_gc: false,
++                full_gc_paid_off: true,
++                memory_is_short: false,
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3612,314 @@ mod frame_pacing_tests {
+@@ -3379,3 +3643,619 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -1755,11 +2638,15 @@ index 2ff44500..7932b4a0 100644
 +    }
 +
 +    /// A clip created by ActionScript, with another one inside.
-+    fn add_orphan<'gc>(context: &mut UpdateContext<'gc>, movie: SwfMovie<'gc>) -> [MovieClip<'gc>; 2] {
++    fn add_orphan<'gc>(
++        context: &mut UpdateContext<'gc>,
++        movie: SwfMovie<'gc>,
++    ) -> [MovieClip<'gc>; 2] {
 +        let class = context.avm2.classes().movieclip;
 +        let [outer, inner] = [(); 2].map(|_| {
 +            let clip = MovieClip::new(movie, context.gc());
-+            let object = crate::avm2::StageObject::for_display_object(context.gc(), clip.into(), class);
++            let object =
++                crate::avm2::StageObject::for_display_object(context.gc(), clip.into(), class);
 +            clip.set_placed_by_avm2_script(true);
 +            clip.set_object2(context, object);
 +            clip.on_construction_complete(context);
@@ -1779,7 +2666,9 @@ index 2ff44500..7932b4a0 100644
 +            ran.push(orphan);
 +        });
 +        OrphanManager::each_orphan_obj(context, |orphan, context| orphan.construct_frame(context));
-+        OrphanManager::each_orphan_obj(context, |orphan, context| orphan.run_frame_scripts(context));
++        OrphanManager::each_orphan_obj(context, |orphan, context| {
++            orphan.run_frame_scripts(context)
++        });
 +        context.orphan_manager.cleanup_dead_orphans(context.gc());
 +        context.orphan_manager.put_idle_to_sleep(context.gc());
 +        ran
@@ -1797,7 +2686,10 @@ index 2ff44500..7932b4a0 100644
 +            let [a, b, c] = clips.map(|[outer, _]| DisplayObject::from(outer));
 +            let is = |ran: &[DisplayObject<'_>], expected: &[DisplayObject<'_>]| {
 +                ran.len() == expected.len()
-+                    && ran.iter().zip(expected).all(|(a, b)| std::ptr::eq(a.as_ptr(), b.as_ptr()))
++                    && ran
++                        .iter()
++                        .zip(expected)
++                        .all(|(a, b)| std::ptr::eq(a.as_ptr(), b.as_ptr()))
 +            };
 +
 +            assert!(is(&run_orphans(context), &[a, b, c]));
@@ -1932,6 +2824,302 @@ index 2ff44500..7932b4a0 100644
 +        });
 +        assert_eq!(player.tallest_object(WINDOW, "none"), None);
 +    }
++
++    mod weak_references {
++        use super::*;
++        use crate::avm2::object::{Object, ScriptObject, ScriptObjectHandle, TObject as _};
++        use crate::avm2::{Activation, FunctionArgs, Value};
++        use crate::string::AvmString;
++
++        /// Keeps an object of any class, through a property of a plain one.
++        struct ObjectHandle(ScriptObjectHandle);
++
++        impl ObjectHandle {
++            fn stash<'gc>(context: &mut UpdateContext<'gc>, object: Object<'gc>) -> Self {
++                let holder = ScriptObject::new_object(context);
++                let name = AvmString::new_utf8(context.gc(), "held");
++                holder.set_dynamic_property(name, object.into(), context.gc());
++                let Object::ScriptObject(holder) = holder else {
++                    unreachable!()
++                };
++                Self(ScriptObjectHandle::stash(context, holder))
++            }
++
++            fn fetch<'gc>(&self, context: &UpdateContext<'gc>) -> Object<'gc> {
++                let name = AvmString::new_utf8(context.gc(), "held");
++                let holder = Object::from(self.0.fetch(context));
++                holder
++                    .get_dynamic_property(name)
++                    .unwrap()
++                    .as_object()
++                    .unwrap()
++            }
++        }
++
++        fn construct<'gc>(
++            activation: &mut Activation<'_, 'gc>,
++            package: &str,
++            class: &str,
++            args: &[Value<'gc>],
++        ) -> Object<'gc> {
++            let name = AvmString::new_utf8(activation.gc(), format!("{package}.{class}"));
++            let domain = activation.avm2().stage_domain();
++            let class = domain.get_defined_value_handling_vector(activation, name);
++            let class = class
++                .unwrap()
++                .as_object()
++                .unwrap()
++                .as_class_object()
++                .unwrap();
++            let object = class.construct(activation, args).unwrap();
++            object.as_object().unwrap()
++        }
++
++        fn array<'gc>(activation: &mut Activation<'_, 'gc>) -> Object<'gc> {
++            let class = activation.avm2().classes().array;
++            let array = class.construct(activation, &[]).unwrap();
++            array.as_object().unwrap()
++        }
++
++        fn method<'gc>(
++            activation: &mut Activation<'_, 'gc>,
++            object: Object<'gc>,
++            name: &str,
++        ) -> Value<'gc> {
++            let name = AvmString::new_utf8(activation.gc(), name);
++            Value::from(object)
++                .get_public_property(name, activation)
++                .unwrap()
++        }
++
++        /// The method of the class, bound to the array, and not the function in the prototype.
++        fn push<'gc>(activation: &mut Activation<'_, 'gc>, array: Object<'gc>) -> Value<'gc> {
++            let uri = AvmString::new_utf8(activation.gc(), "http://adobe.com/AS3/2006/builtin");
++            let version = crate::avm2::api_version::ApiVersion::AllVersions;
++            let namespace =
++                crate::avm2::Namespace::package(uri, version, &mut activation.context.strings);
++            let name = AvmString::new_utf8(activation.gc(), "push");
++            let name = crate::avm2::Multiname::new(namespace, name);
++            Value::from(array).get_property(&name, activation).unwrap()
++        }
++
++        fn call<'gc>(
++            activation: &mut Activation<'_, 'gc>,
++            object: Object<'gc>,
++            name: &str,
++            args: &[Value<'gc>],
++        ) -> Value<'gc> {
++            let function = method(activation, object, name);
++            function
++                .call(activation, object.into(), FunctionArgs::from_slice(args))
++                .unwrap()
++        }
++
++        fn length(object: Object<'_>) -> usize {
++            object.as_array_storage().unwrap().length()
++        }
++
++        fn run<R>(
++            player: &mut Player,
++            f: impl for<'gc> FnOnce(&mut Activation<'_, 'gc>) -> R,
++        ) -> R {
++            player.mutate_with_update_context(|context| f(&mut Activation::from_nothing(context)))
++        }
++
++        /// Adds `push` of a new array as a listener, and returns the array.
++        fn listen<'gc>(
++            activation: &mut Activation<'_, 'gc>,
++            dispatcher: Object<'gc>,
++            weak: bool,
++        ) -> Object<'gc> {
++            let array = array(activation);
++            let bound = push(activation, array);
++            let name = AvmString::new_utf8(activation.gc(), "test").into();
++            let args = [name, bound, false.into(), 0.into(), weak.into()];
++            call(activation, dispatcher, "addEventListener", &args);
++            array
++        }
++
++        fn dispatch<'gc>(activation: &mut Activation<'_, 'gc>, dispatcher: Object<'gc>) {
++            let name = AvmString::new_utf8(activation.gc(), "test").into();
++            let event = construct(activation, "flash.events", "Event", &[name]);
++            call(activation, dispatcher, "dispatchEvent", &[event.into()]);
++        }
++
++        #[test]
++        fn using_a_method_as_a_value_does_not_keep_its_object() {
++            let player = PlayerBuilder::new().build();
++            let mut player = player.lock().unwrap();
++            let kept = run(&mut player, |activation| {
++                let mut kept = None;
++                for _ in 0..1000 {
++                    let array = array(activation);
++                    let bound = push(activation, array).as_object().unwrap();
++                    let again = push(activation, array).as_object().unwrap();
++                    assert!(Object::ptr_eq(bound, again));
++                    kept = Some(ObjectHandle::stash(activation.context, bound));
++                }
++                kept.unwrap()
++            });
++            player.run_full_collection();
++            run(&mut player, |activation| {
++                // The function alone is enough to keep the last array.
++                let bound = kept.fetch(activation.context);
++                let function = bound.as_function_object().unwrap();
++                let array = function.executable().bound_object().unwrap();
++                let again = push(activation, array).as_object().unwrap();
++                assert!(Object::ptr_eq(bound, again));
++
++                let method = function.executable().as_method();
++                for _ in 0..1000 {
++                    let array = self::array(activation);
++                    self::push(activation, array);
++                }
++                // The first 1000 were forgotten as soon as there were more.
++                assert!(method.bound_method_count() <= 1001 + 1);
++            });
++        }
++
++        #[test]
++        fn weak_listeners_last_as_long_as_their_object() {
++            let player = PlayerBuilder::new().build();
++            let mut player = player.lock().unwrap();
++            let (dispatcher, held) = run(&mut player, |activation| {
++                let dispatcher = construct(activation, "flash.events", "EventDispatcher", &[]);
++                let held = listen(activation, dispatcher, true);
++                dispatch(activation, dispatcher);
++                assert_eq!(length(held), 1);
++                (
++                    ObjectHandle::stash(activation.context, dispatcher),
++                    ObjectHandle::stash(activation.context, held),
++                )
++            });
++            for _ in 0..3 {
++                player.run_full_collection();
++            }
++            run(&mut player, |activation| {
++                let dispatcher = dispatcher.fetch(activation.context);
++                let held = held.fetch(activation.context);
++                // Nothing but the listener referred to the function.
++                dispatch(activation, dispatcher);
++                assert_eq!(length(held), 2);
++
++                // Adding it again changes nothing, and it can still be removed.
++                let bound = push(activation, held);
++                let name = AvmString::new_utf8(activation.gc(), "test").into();
++                let args = [name, bound, false.into(), 0.into(), true.into()];
++                call(activation, dispatcher, "addEventListener", &args);
++                dispatch(activation, dispatcher);
++                assert_eq!(length(held), 3);
++                call(
++                    activation,
++                    dispatcher,
++                    "removeEventListener",
++                    &[name, bound],
++                );
++                dispatch(activation, dispatcher);
++                assert_eq!(length(held), 3);
++                let has = call(activation, dispatcher, "hasEventListener", &[name]);
++                assert!(!has.coerce_to_boolean());
++            });
++        }
++
++        #[test]
++        fn only_strong_listeners_keep_their_object() {
++            let player = PlayerBuilder::new().build();
++            let mut player = player.lock().unwrap();
++            let handle = run(&mut player, |activation| {
++                let dispatcher = construct(activation, "flash.events", "EventDispatcher", &[]);
++                listen(activation, dispatcher, true);
++                ObjectHandle::stash(activation.context, dispatcher)
++            });
++            player.run_full_collection();
++            run(&mut player, |activation| {
++                let dispatcher = handle.fetch(activation.context);
++                let name = AvmString::new_utf8(activation.gc(), "test").into();
++                let has = call(activation, dispatcher, "hasEventListener", &[name]);
++                assert!(!has.coerce_to_boolean());
++
++                // A strong one replaces an earlier weak one.
++                let array = listen(activation, dispatcher, true);
++                let bound = push(activation, array);
++                call(activation, dispatcher, "addEventListener", &[name, bound]);
++            });
++            player.run_full_collection();
++            run(&mut player, |activation| {
++                let dispatcher = handle.fetch(activation.context);
++                let name = AvmString::new_utf8(activation.gc(), "test").into();
++                let has = call(activation, dispatcher, "hasEventListener", &[name]);
++                assert!(has.coerce_to_boolean());
++                dispatch(activation, dispatcher);
++            });
++        }
++
++        #[test]
++        fn dictionaries_with_weak_keys_forget_unused_objects() {
++            fn count(activation: &mut Activation<'_, '_>, handle: &ObjectHandle) -> usize {
++                let dictionary = handle.fetch(activation.context);
++                let (mut count, mut index) = (0, 0);
++                loop {
++                    index = dictionary.get_next_enumerant(index, activation).unwrap();
++                    if index == 0 {
++                        return count;
++                    }
++                    let key = dictionary.get_enumerant_name(index, activation).unwrap();
++                    assert!(key.as_object().is_some());
++                    count += 1;
++                }
++            }
++
++            let player = PlayerBuilder::new().build();
++            let mut player = player.lock().unwrap();
++            let (weak, strong, key) = run(&mut player, |activation| {
++                let mut new =
++                    |weak: bool| construct(activation, "flash.utils", "Dictionary", &[weak.into()]);
++                let (weak, strong) = (new(true), new(false));
++                let mut key = None;
++                for i in 0..100 {
++                    let (object, value) = (array(activation), array(activation));
++                    for dictionary in [weak, strong] {
++                        if Object::ptr_eq(dictionary, strong) && i >= 10 {
++                            continue;
++                        }
++                        let dictionary = dictionary.as_dictionary_object().unwrap();
++                        dictionary.set_property_by_object(object, value.into(), activation.gc());
++                        assert!(dictionary.has_property_by_object(object));
++                    }
++                    key = Some(object);
++                }
++                // The method has no other references, but its object could.
++                let function = push(activation, key.unwrap()).as_object().unwrap();
++                let dictionary = weak.as_dictionary_object().unwrap();
++                dictionary.set_property_by_object(function, true.into(), activation.gc());
++                (
++                    ObjectHandle::stash(activation.context, weak),
++                    ObjectHandle::stash(activation.context, strong),
++                    ObjectHandle::stash(activation.context, key.unwrap()),
++                )
++            });
++            run(&mut player, |activation| {
++                assert_eq!(count(activation, &weak), 101);
++            });
++            player.run_full_collection();
++            run(&mut player, |activation| {
++                // The ten in the other dictionary, the one in use, and the method.
++                assert_eq!(count(activation, &weak), 12);
++                assert_eq!(count(activation, &strong), 10);
++
++                let key = key.fetch(activation.context);
++                let dictionary = weak.fetch(activation.context);
++                let dictionary = dictionary.as_dictionary_object().unwrap();
++                let value = dictionary.get_property_by_object(key).as_object().unwrap();
++                assert_eq!(length(value), 0);
++                dictionary.delete_property_by_object(key, activation.gc());
++                assert!(!dictionary.has_property_by_object(key));
++                assert_eq!(count(activation, &weak), 11);
++            });
++        }
++    }
 +}
 diff --git a/core/src/stats.rs b/core/src/stats.rs
 new file mode 100644
@@ -1991,7 +3179,7 @@ index 00000000..92580a1d
 +/// Those among them with something to run.
 +pub static ORPHANS_AWAKE: AtomicU64 = AtomicU64::new(0);
 diff --git a/core/src/streams.rs b/core/src/streams.rs
-index 633fc1f0..9c6eb6f2 100644
+index 633fc1f0..7e830ea5 100644
 --- a/core/src/streams.rs
 +++ b/core/src/streams.rs
 @@ -923,6 +923,7 @@ impl<'gc> NetStream<'gc> {
@@ -2030,7 +3218,7 @@ index 633fc1f0..9c6eb6f2 100644
          let buffer = slice.data();
  
          match (video_handle, codec, video_data.data) {
-@@ -1049,10 +1071,13 @@ impl<'gc> NetStream<'gc> {
+@@ -1049,10 +1071,15 @@ impl<'gc> NetStream<'gc> {
                  Some(video_handle),
                  Some(codec),
                  FlvVideoPacket::AvcNalu {
@@ -2039,27 +3227,31 @@ index 633fc1f0..9c6eb6f2 100644
                      data,
                  },
              ) => {
-+                context
-+                    .video
-+                    .set_video_stream_time(video_handle, timestamp, composition_time_offset);
++                context.video.set_video_stream_time(
++                    video_handle,
++                    timestamp,
++                    composition_time_offset,
++                );
                  let encoded_frame = EncodedFrame {
                      codec,
                      data,
-@@ -1260,7 +1285,13 @@ impl<'gc> NetStream<'gc> {
+@@ -1259,9 +1286,13 @@ impl<'gc> NetStream<'gc> {
+                             tracing::error!("Error committing sound stream: {}", e);
                          }
                      }
-                     FlvTagData::Video(video_data) if !is_lookahead_tag => {
+-                    FlvTagData::Video(video_data) if !is_lookahead_tag => {
 -                        self.flv_video_tag(context, &slice, video_data, tag_needs_preloading)
-+                        self.flv_video_tag(
-+                            context,
-+                            &slice,
-+                            video_data,
-+                            i64::from(tag.timestamp),
-+                            tag_needs_preloading,
-+                        )
-                     }
+-                    }
++                    FlvTagData::Video(video_data) if !is_lookahead_tag => self.flv_video_tag(
++                        context,
++                        &slice,
++                        video_data,
++                        i64::from(tag.timestamp),
++                        tag_needs_preloading,
++                    ),
                      FlvTagData::Script(script_data) if !is_lookahead_tag => {
                          self.flv_script_tag(context, script_data, tag_needs_preloading);
+                     }
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
 index 3846b637..96f28435 100644
 --- a/render/wgpu/src/backend.rs

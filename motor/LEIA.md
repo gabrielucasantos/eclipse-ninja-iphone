@@ -22,6 +22,11 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - `stats.rs` soma o tempo gasto em cada parte da lógica, para o registro do app;
 - as animações fora da tela que não têm nada a fazer ficam de lado até o jogo mexer nelas
   (`orphan_manager.rs`): o jogo guarda milhares, e o Ruffle percorria todas a cada quadro e a cada `goto`;
+- o jogo volta a soltar o que não usa mais, como no Flash: antes, usar um método de um objeto como ouvinte
+  (`this.onClick`) prendia o objeto para sempre (`BoundMethods` em `avm2/method.rs`), e as chaves fracas do
+  `Dictionary` e o `useWeakReference` do `addEventListener` eram ignorados;
+- depois de uma coleta que liberou pouco, a próxima demora mais, a não ser que a memória esteja no fim
+  (`full_gc_backoff`);
 - `Player::orphan_classes` diz de que tipo elas são, para o registro do app;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.

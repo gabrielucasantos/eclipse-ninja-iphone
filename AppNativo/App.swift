@@ -27,6 +27,9 @@ private func enviarRelatorio(de tela: UIViewController) {
 
 // MARK: - Relatório
 
+/// Quando esta execução do app começou.
+private var aberturaDoApp = Date()
+
 /// Junta em um texto só a medição da última partida e os erros. Nada disso tem a senha.
 enum Relatorio {
     static func escrever(em pasta: URL) throws -> URL {
@@ -44,13 +47,23 @@ enum Relatorio {
         App \(versao) · \(aparelho()) · iOS \(UIDevice.current.systemVersion)
         """]
         if let r = Medicao.anterior(pastaDoJogo.appendingPathComponent("medicao.json")) {
-            partes += [resumo(r), porMinuto(r), pausas(r)]
+            partes += [resumo(r), porMinuto(r), finais(r), pausas(r)]
         } else {
             partes.append(secao("ÚLTIMA PARTIDA", "Nenhuma partida medida nesta versão."))
         }
-        partes.append(secao("ERROS DESDE QUE O APP ABRIU", erros("registro.txt")))
-        partes.append(secao("ERROS DA VEZ ANTERIOR EM QUE O APP FOI ABERTO", erros("registro-anterior.txt")))
+        partes.append(secao("ERROS DA ÚLTIMA PARTIDA", erros(registroDaUltimaPartida())))
         return partes.joined(separator: "\n\n") + "\n"
+    }
+
+    /// O registro recomeça a cada vez que o app abre: se a última partida foi antes disso, está no anterior.
+    private static func registroDaUltimaPartida() -> String {
+        guard let r = Medicao.anterior(pastaDoJogo.appendingPathComponent("medicao.json")) else { return "registro.txt" }
+        return r.inicio >= aberturaDoApp ? "registro.txt" : "registro-anterior.txt"
+    }
+
+    private static func finais(_ r: Medicao.Resumo) -> String {
+        let nomes = ["segundo", "memória", "motor", "imagens", "livre"]
+        return secao("MEMÓRIA NOS SEGUNDOS FINAIS (em MB)", tabela(nomes, r.finais ?? []) ?? "Sem dados.")
     }
 
     private static func resumo(_ r: Medicao.Resumo) -> String {
@@ -264,6 +277,9 @@ final class Medicao {
         var porMinuto: [[Int]] = []
         /// Pausas de mais de meio segundo: segundo da partida, duração, e quanto dela foi limpeza, lógica e desenho.
         var pausas: [[Int]] = []
+        /// Os últimos segundos, um por linha: segundo da partida, memória, motor, imagens e livre, em MB.
+        /// Opcional porque as medições das versões anteriores não têm isto.
+        var finais: [[Int]]? = []
         var terminouBem = false
         var rede = ""
         var som = ""
@@ -311,11 +327,22 @@ final class Medicao {
             let quadros = en_numeros().quadros
             if ativo > 5, Double(quadros - segundo.quadros) < 25 * segundo.tempo { resumo.segundosLentos += segundo.tempo }
             segundo = (0, quadros)
+            anotarMemoria()
         }
         if ativo >= proxima {
-            proxima = ativo + 10
+            // Perto do limite, o app pode fechar a qualquer momento: o que não foi gravado se perde.
+            proxima = ativo + (mb(UInt64(os_proc_available_memory())) < 1500 ? 2 : 10)
             salvar()
         }
+    }
+
+    private func anotarMemoria() {
+        let numeros = en_numeros()
+        let livre = mb(UInt64(os_proc_available_memory()))
+        var finais = resumo.finais ?? []
+        finais.append([Int(ativo), mb(Self.emUso()), mb(numeros.motor), mb(numeros.imagens), livre])
+        resumo.finais = Array(finais.suffix(60))
+        resumo.pico = max(resumo.pico, mb(Self.emUso()))
     }
 
     private func anotar(pausa: Int) {
@@ -1044,11 +1071,19 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         var fora = URLResourceValues()
         fora.isExcludedFromBackup = true // são gigabytes que podem ser baixados de novo
         try? pasta.setResourceValues(fora)
+        aberturaDoApp = Date()
         let registro = pasta.appendingPathComponent("registro.txt")
-        // O registro da vez passada fica guardado: é nele que está o motivo de uma queda.
+        // O registro da última partida fica guardado: é nele que está o motivo de uma queda.
+        // Se da vez passada ninguém jogou, o que vale continua sendo o que já estava guardado.
         let anterior = pasta.appendingPathComponent("registro-anterior.txt")
-        try? FileManager.default.removeItem(at: anterior)
-        try? FileManager.default.moveItem(at: registro, to: anterior)
+        let partida = Medicao.anterior(pasta.appendingPathComponent("medicao.json"))?.inicio ?? .distantPast
+        let criado = try? registro.resourceValues(forKeys: [.creationDateKey]).creationDate
+        if partida >= criado ?? .distantPast {
+            try? FileManager.default.removeItem(at: anterior)
+            try? FileManager.default.moveItem(at: registro, to: anterior)
+        } else {
+            try? FileManager.default.removeItem(at: registro)
+        }
         Rede.unica.iniciar()
         guard en_preparar(pasta.path, registro.path) else { fatalError("O motor não iniciou") }
 
