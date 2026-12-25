@@ -3530,10 +3530,27 @@ index 633fc1f0..7e830ea5 100644
                          self.flv_script_tag(context, script_data, tag_needs_preloading);
                      }
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 3846b637..148237a7 100644
+index 3846b637..9fb45268 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
-@@ -79,6 +79,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
+@@ -1,5 +1,7 @@
+ use crate::buffer_builder::BufferBuilder;
+-use crate::buffer_pool::{BufferPool, TexturePool};
++use crate::buffer_pool::{
++    BufferPool, TexturePool, add_unsubmitted_bytes, take_unsubmitted_bytes, unsubmitted_bytes,
++};
+ use crate::context3d::WgpuContext3D;
+ use crate::filters::FilterSource;
+ use crate::mesh::{CommonGradient, Mesh, PendingDraw};
+@@ -32,6 +34,7 @@ use ruffle_render::tessellator::ShapeTessellator;
+ use std::any::Any;
+ use std::borrow::Cow;
+ use std::cell::Cell;
++use std::collections::VecDeque;
+ use std::num::NonZeroU32;
+ use std::sync::Arc;
+ use swf::Color;
+@@ -79,6 +82,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
      viewport_scale_factor: f64,
      texture_pool: TexturePool,
      offscreen_texture_pool: TexturePool,
@@ -3541,7 +3558,7 @@ index 3846b637..148237a7 100644
      pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
      chunk_buffers: ChunkBuffers,
      active_frame: ActiveFrame,
-@@ -276,6 +277,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -276,6 +280,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
              viewport_scale_factor: 1.0,
              texture_pool: TexturePool::new(),
              offscreen_texture_pool: TexturePool::new(),
@@ -3549,7 +3566,7 @@ index 3846b637..148237a7 100644
              offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
              chunk_buffers,
              active_frame,
-@@ -425,6 +427,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -425,6 +430,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
      }
  }
  
@@ -3559,7 +3576,7 @@ index 3846b637..148237a7 100644
  impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
      fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
          // Avoid panics from creating 0-sized framebuffers.
-@@ -670,6 +675,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -670,6 +678,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          self.active_frame
              .submit_for_target(&self.descriptors, &self.target, frame_output);
          self.offscreen_texture_pool = TexturePool::new();
@@ -3571,19 +3588,80 @@ index 3846b637..148237a7 100644
          self.profiler
              .end_frame()
              .expect("Frame should end successfully");
-@@ -1270,6 +1280,7 @@ pub struct ActiveFrame {
+@@ -722,6 +735,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             },
+             extent,
+         );
++        add_unsubmitted_bytes(4 * extent.width as usize * extent.height as usize);
++        self.active_frame.flush_if_heavy(&self.descriptors);
+ 
+         let handle = BitmapHandle(Arc::new(Texture {
+             view: texture.create_view(&Default::default()),
+@@ -785,6 +800,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             },
+             extent,
+         );
++        add_unsubmitted_bytes(4 * extent.width as usize * extent.height as usize);
+ 
+         Ok(())
+     }
+@@ -1153,6 +1169,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                     | wgpu::TextureUsages::RENDER_ATTACHMENT
+                     | wgpu::TextureUsages::COPY_SRC,
+             });
++        add_unsubmitted_bytes(4 * extent.width as usize * extent.height as usize);
+         Ok(BitmapHandle(Arc::new(Texture {
+             view: texture.create_view(&Default::default()),
+             texture,
+@@ -1270,11 +1287,20 @@ pub struct ActiveFrame {
      pub staging_belt: wgpu::util::StagingBelt,
      pub command_encoder: wgpu::CommandEncoder,
      draws_since_flush: u32,
 +    last_submission: Option<SubmissionIndex>,
++
++    /// Submissions that the GPU may still be working on, and the memory that each one holds.
++    in_flight: VecDeque<(SubmissionIndex, usize)>,
++    bytes_in_flight: usize,
  }
  
  impl ActiveFrame {
-@@ -1282,15 +1293,26 @@ impl ActiveFrame {
+     const MAX_DRAWS_PER_FLUSH: u32 = 100;
+ 
++    /// Textures and staging buffers are only freed once the GPU is done with them. Without a limit,
++    /// a busy scene piles up those of several frames, which is enough for iOS to kill the app.
++    const MAX_BYTES_IN_FLIGHT: usize = 128 * 1024 * 1024;
++
+     pub fn new(descriptors: &Descriptors) -> Self {
+         Self {
+             command_encoder: descriptors
+@@ -1282,15 +1308,49 @@ impl ActiveFrame {
                  .create_command_encoder(&Default::default()),
              staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 65536),
              draws_since_flush: 0,
 +            last_submission: None,
++            in_flight: VecDeque::new(),
++            bytes_in_flight: 0,
++        }
++    }
++
++    /// Notes a new submission, and waits for the oldest ones while they hold too much memory.
++    fn submitted(&mut self, descriptors: &Descriptors, index: SubmissionIndex) {
++        self.last_submission = Some(index.clone());
++        let bytes = take_unsubmitted_bytes();
++        if bytes > 0 {
++            self.in_flight.push_back((index, bytes));
++            self.bytes_in_flight += bytes;
++        }
++        while self.bytes_in_flight > Self::MAX_BYTES_IN_FLIGHT
++            && let Some((oldest, bytes)) = self.in_flight.pop_front()
++        {
++            // Returns right away if that one is done already. The timeout is for a GPU that got
++            // stuck: running short of memory is better than hanging.
++            let _ = descriptors.device.poll(wgpu::PollType::Wait {
++                submission_index: Some(oldest),
++                timeout: Some(std::time::Duration::from_secs(1)),
++            });
++            self.bytes_in_flight -= bytes;
          }
      }
  
@@ -3606,11 +3684,11 @@ index 3846b637..148237a7 100644
          self.draws_since_flush = 0;
          self.staging_belt.finish();
          let draw_encoder = std::mem::replace(
-@@ -1306,10 +1328,14 @@ impl ActiveFrame {
+@@ -1306,10 +1366,14 @@ impl ActiveFrame {
              frame,
          );
          self.staging_belt.recall();
-+        self.last_submission = Some(index.clone());
++        self.submitted(descriptors, index.clone());
          index
      }
  
@@ -3621,19 +3699,35 @@ index 3846b637..148237a7 100644
          self.draws_since_flush = 0;
          self.staging_belt.finish();
          let draw_encoder = std::mem::replace(
-@@ -1320,6 +1346,7 @@ impl ActiveFrame {
+@@ -1320,6 +1384,7 @@ impl ActiveFrame {
          );
          let index = descriptors.queue.submit(Some(draw_encoder.finish()));
          self.staging_belt.recall();
-+        self.last_submission = Some(index.clone());
++        self.submitted(descriptors, index.clone());
          index
      }
  
+@@ -1332,6 +1397,15 @@ impl ActiveFrame {
+ 
+         if self.draws_since_flush > Self::MAX_DRAWS_PER_FLUSH {
+             self.submit_direct(descriptors);
++        } else {
++            self.flush_if_heavy(descriptors);
++        }
++    }
++
++    /// Submits early if what was allocated since the last submission takes a lot of memory.
++    pub fn flush_if_heavy(&mut self, descriptors: &Descriptors) {
++        if unsubmitted_bytes() > Self::MAX_BYTES_IN_FLIGHT / 2 {
++            self.submit_direct(descriptors);
+         }
+     }
+ }
 diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
-index 42398450..57462cdd 100644
+index 42398450..626503fa 100644
 --- a/render/wgpu/src/buffer_pool.rs
 +++ b/render/wgpu/src/buffer_pool.rs
-@@ -3,14 +3,45 @@ use crate::globals::Globals;
+@@ -3,14 +3,61 @@ use crate::globals::Globals;
  use fnv::FnvHashMap;
  use std::fmt::{Debug, Formatter};
  use std::ops::Deref;
@@ -3645,6 +3739,21 @@ index 42398450..57462cdd 100644
  
 +static POOLED_BYTES: AtomicUsize = AtomicUsize::new(0);
 +static POOLED_PEAK: AtomicUsize = AtomicUsize::new(0);
++static UNSUBMITTED: AtomicUsize = AtomicUsize::new(0);
++
++/// Notes memory that the GPU will hold on to at least until the next submission completes, even if
++/// it's dropped before.
++pub(crate) fn add_unsubmitted_bytes(bytes: usize) {
++    UNSUBMITTED.fetch_add(bytes, Ordering::Relaxed);
++}
++
++pub(crate) fn unsubmitted_bytes() -> usize {
++    UNSUBMITTED.load(Ordering::Relaxed)
++}
++
++pub(crate) fn take_unsubmitted_bytes() -> usize {
++    UNSUBMITTED.swap(0, Ordering::Relaxed)
++}
 +
 +/// The most bytes that pooled textures took since the last call.
 +pub fn take_pooled_texture_peak() -> usize {
@@ -3661,6 +3770,7 @@ index 42398450..57462cdd 100644
 +        let bytes = pixels * format.block_copy_size(None).unwrap_or(4) as usize;
 +        let total = POOLED_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
 +        POOLED_PEAK.fetch_max(total, Ordering::Relaxed);
++        add_unsubmitted_bytes(bytes);
 +        Self(bytes)
 +    }
 +}
@@ -3680,7 +3790,7 @@ index 42398450..57462cdd 100644
      globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
  }
  
-@@ -26,7 +57,7 @@ impl TexturePool {
+@@ -26,7 +73,7 @@ impl TexturePool {
          usage: wgpu::TextureUsages,
          format: wgpu::TextureFormat,
          sample_count: u32,
@@ -3689,7 +3799,7 @@ index 42398450..57462cdd 100644
          let key = TextureKey {
              size,
              usage,
-@@ -54,12 +85,20 @@ impl TexturePool {
+@@ -54,12 +101,20 @@ impl TexturePool {
                      usage,
                  });
                  let view = texture.create_view(&Default::default());
@@ -3711,7 +3821,7 @@ index 42398450..57462cdd 100644
      pub fn get_globals(
          &mut self,
          descriptors: &Descriptors,
-@@ -123,6 +162,9 @@ impl BufferDescription for AlwaysCompatible {
+@@ -123,6 +178,9 @@ impl BufferDescription for AlwaysCompatible {
  pub struct BufferPool<Type, Description: BufferDescription> {
      available: Arc<PoolInner<(Type, Description)>>,
      constructor: Constructor<Type, Description>,
@@ -3721,7 +3831,7 @@ index 42398450..57462cdd 100644
  }
  
  impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Description> {
-@@ -136,9 +178,21 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+@@ -136,9 +194,21 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
          Self {
              available: Arc::new(Mutex::new(vec![])),
              constructor,
@@ -3743,7 +3853,7 @@ index 42398450..57462cdd 100644
      pub fn take(
          &self,
          descriptors: &Descriptors,
-@@ -167,6 +221,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+@@ -167,6 +237,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
              let item = (self.constructor)(descriptors, &description);
              (item, description)
          };

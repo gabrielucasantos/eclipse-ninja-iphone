@@ -35,6 +35,9 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - `Player::orphan_classes` diz de que tipo elas são, para o registro do app;
 - as imagens temporárias do desenho são soltas quando sobram (`TexturePool::trim`): cada efeito de luz ou transparência
   usa uma do tamanho da tela, e o Ruffle guardava todas as de um quadro cheio até a tela mudar de tamanho;
+- o desenho espera a placa de vídeo quando ela ainda segura mais de 128 MB de imagens de quadros anteriores
+  (`ActiveFrame::submitted`): elas só são devolvidas quando a placa termina, e nas lutas se acumulavam até o iOS
+  fechar o app (`nativo/tests/em_voo.rs`);
 - `take_pooled_texture_peak` mede essas imagens, e `heap::cache_bytes` as dos objetos com filtro, para o registro do app;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.

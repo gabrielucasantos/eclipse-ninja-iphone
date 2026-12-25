@@ -297,7 +297,9 @@ pub struct Jogo {
     proposta: f64,
     /// Desde quando a mudança do palco espera uma janela terminar de abrir.
     esperando: Option<Instant>,
+    /// Conta o tempo em voltas de `VOLTA`, e quando começou a atual.
     voltas: u32,
+    volta: Instant,
 }
 
 /// Classe das janelas do jogo, e a das que já se ajustam sozinhas ao tamanho da tela.
@@ -307,7 +309,7 @@ const TELA_CHEIA: &str = "com.tencent.morefun.naruto.plugin.ui.box::IFullScreenB
 const LUTA: &str = "com.tencent.morefun.naruto.plugin.battle.view::BattleView";
 const LARGURA_DA_LUTA: f64 = 1300.0;
 /// Largura do fundo das janelas de tela cheia do jogo, que têm 900 de altura e são cortadas em cima e
-/// embaixo de propósito: afastar a tela para caberem só criaria faixas dos lados.
+/// embaixo de propósito.
 const LARGURA_DE_TELA_CHEIA: f64 = 1400.0;
 const ALTURA_DE_TELA_CHEIA: f64 = 900.0;
 /// A tela "Infinite Illusion", com o título desenhado no fundo, e quanto descer o fundo para o título não
@@ -324,13 +326,16 @@ const RESERVA: usize = 2200 << 20;
 const POR_UM_FIO: usize = 1000 << 20;
 /// De quanto em quanto tempo anotar no registro o que se acumula fora da tela.
 const INTERVALO_DO_ACUMULO: Duration = Duration::from_secs(300);
-/// De quantos em quantos quadros da tela ver se uma luta começou ou terminou.
+/// Uma atualização de uma tela de 60 Hz, com folga. As de 120 Hz chamam `quadro` o dobro de vezes, e as
+/// conferências abaixo não precisam rodar em dobro.
+const VOLTA: Duration = Duration::from_millis(12);
+/// De quantas em quantas voltas ver se uma luta começou ou terminou.
 const INTERVALO_DA_LUTA: u32 = 4;
 /// Além desta altura, os textos ficariam pequenos demais no iPhone.
 const ALTURA_MAXIMA: f64 = 800.0;
 /// O jogo centraliza pelo fundo da janela, e os enfeites podem sobrar mais de um lado que do outro.
 const FOLGA_MAXIMA: f64 = 80.0;
-/// De quantos em quantos quadros da tela procurar janelas altas.
+/// De quantas em quantas voltas procurar janelas altas.
 const INTERVALO_DAS_JANELAS: u32 = 30;
 /// Uma janela leva menos que isto para abrir; se parece levar mais, é que tem algo sempre transparente.
 const ABERTURA_MAXIMA: Duration = Duration::from_secs(3);
@@ -348,6 +353,22 @@ fn altura_para(atual: f64, (topo, fundo): (f64, f64)) -> f64 {
 fn altura_com_largura(maxima: f64, largura: u32, altura: u32) -> f64 {
     let (largura, altura) = (f64::from(largura), f64::from(altura));
     (altura * maxima / largura).max(ALTURA_MINIMA).min(altura)
+}
+
+/// Altura do palco conforme as janelas abertas: a mais alta, de `topo` a `fundo`, e se há uma de tela cheia.
+fn altura_do_palco(base: f64, atual: f64, mais_alta: Option<(f64, f64)>, tela_cheia: bool) -> f64 {
+    if tela_cheia {
+        // Quando o palco muda, algumas dessas janelas se arrumam de novo pela medida errada: o ranking do
+        // "Infinite Illusion" ia parar no meio da tela. Sobra uma faixa fina dos lados, e nada sai do lugar.
+        return atual;
+    }
+    match mais_alta {
+        Some((topo, fundo)) if fundo - topo > base && fundo > 0.0 && topo < atual => {
+            // Com a janela aberta, o palco só cresce, para a tela não ficar oscilando.
+            altura_para(atual, (topo, fundo)).max(atual)
+        }
+        _ => base,
+    }
 }
 
 /// Quanto descer o fundo da `ILUSAO`: só até onde ele sobra em cima.
@@ -447,7 +468,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, carregando: false, acumulo: Instant::now(), proposta: 0.0, esperando: None, voltas: 0 }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, carregando: false, acumulo: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now() }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -456,18 +477,24 @@ impl Jogo {
         let agora = Instant::now();
         let passou = agora - self.antes;
         self.antes = agora;
-        self.voltas = self.voltas.wrapping_add(1);
-        if !self.de_fundo && self.voltas.is_multiple_of(INTERVALO_DA_LUTA) {
+        let nova_volta = agora - self.volta >= VOLTA;
+        if nova_volta {
+            self.volta = agora;
+            self.voltas = self.voltas.wrapping_add(1);
+        }
+        let ver_luta = nova_volta && self.voltas.is_multiple_of(INTERVALO_DA_LUTA);
+        let ver_janelas = nova_volta && self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS);
+        if !self.de_fundo && ver_luta {
             self.ajustar_a_luta();
             self.limpar_na_troca_de_tela();
             if self.nitidez.conferir_memoria(livre_agora(), Instant::now()) {
                 self.mudar_nitidez("pouca memória");
             }
         }
-        if !self.de_fundo && self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
+        if !self.de_fundo && ver_janelas {
             self.enquadrar();
         }
-        if self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
+        if ver_janelas {
             if self.acumulo.elapsed() >= INTERVALO_DO_ACUMULO {
                 self.anotar_acumulo();
             }
@@ -603,16 +630,7 @@ impl Jogo {
         let base = self.altura_normal();
         let atual = f64::from(self.tamanho.altura) * self.afastado;
         let janelas = self.player.lock().unwrap().survey_windows(JANELA, TELA_CHEIA, LARGURA_DE_TELA_CHEIA - 1.0);
-        let altura = match janelas.tallest {
-            Some((topo, fundo)) if fundo - topo > base && fundo > 0.0 && topo < atual => {
-                // Com a janela aberta, o palco só cresce, para a tela não ficar oscilando.
-                altura_para(atual, (topo, fundo)).max(atual)
-            }
-            _ if janelas.full_screen => {
-                altura_com_largura(LARGURA_DE_TELA_CHEIA, self.tamanho.largura, self.tamanho.altura).min(base)
-            }
-            _ => base,
-        };
+        let altura = altura_do_palco(base, atual, janelas.tallest, janelas.full_screen);
         if janelas.full_screen {
             self.player.lock().unwrap().move_first_child(ILUSAO, descida_da_ilusao(altura));
         }
@@ -725,14 +743,20 @@ mod tests {
     }
 
     #[test]
-    fn fundo_de_tela_cheia_nao_deixa_faixas() {
-        // No iPhone do relatório sobravam 57 pontos de cada lado, com o palco afastado para 800.
-        let altura = altura_com_largura(LARGURA_DE_TELA_CHEIA, 1420, 750);
-        assert!((altura * 1420.0 / 750.0 - 1400.0).abs() < 0.01);
-        // O título, que começa a 57 do topo do fundo, aparece inteiro.
-        assert!((900.0 - altura) / 2.0 - descida_da_ilusao(altura) < 57.0);
-        // Telas mais estreitas que o fundo ficam como estão, e o fundo nunca descola do topo.
-        assert_eq!(altura_com_largura(LARGURA_DE_TELA_CHEIA, 1334, 750), 750.0);
+    fn janela_de_tela_cheia_nao_mexe_no_palco() {
+        assert_eq!(altura_do_palco(750.0, 750.0, None, true), 750.0);
+        // Nem se outra janela alta abre ou fecha enquanto isso.
+        assert_eq!(altura_do_palco(750.0, 750.0, Some((-20.0, 770.0)), true), 750.0);
+        assert_eq!(altura_do_palco(750.0, 790.0, None, true), 790.0);
+        // Sem ela, o palco cresce para a janela alta e depois volta.
+        assert_eq!(altura_do_palco(750.0, 750.0, Some((-20.0, 770.0)), false), 790.0);
+        assert_eq!(altura_do_palco(750.0, 790.0, None, false), 750.0);
+    }
+
+    #[test]
+    fn titulo_da_ilusao_aparece_inteiro() {
+        // Ele começa a 57 do topo do fundo, que nunca descola do topo da tela.
+        assert!((900.0 - 750.0) / 2.0 - descida_da_ilusao(750.0) < 57.0);
         assert_eq!(descida_da_ilusao(890.0), 5.0);
         assert_eq!(descida_da_ilusao(1000.0), 0.0);
     }

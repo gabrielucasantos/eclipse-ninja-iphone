@@ -1,0 +1,62 @@
+//! O desenho não pode se adiantar tanto à placa de vídeo que as imagens temporárias de vários quadros
+//! fiquem na memória ao mesmo tempo: elas só são devolvidas quando a placa termina de usá-las.
+//! Precisa de uma placa de vídeo.
+
+use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
+use ruffle_render::bitmap::BitmapHandle;
+use ruffle_render::commands::{CommandHandler, CommandList};
+use ruffle_render::filters::Filter;
+use ruffle_render::matrix::Matrix;
+use ruffle_render_wgpu::backend::WgpuRenderBackend;
+use ruffle_render_wgpu::target::TextureTarget;
+use ruffle_render_wgpu::{take_pooled_texture_peak, wgpu};
+use std::num::NonZeroU32;
+use swf::{BlurFilter, BlurFilterFlags, Color, Fixed16};
+
+const LADO: u32 = 1024;
+const OBJETOS: usize = 12;
+const MB: u64 = 1 << 20;
+
+fn na_placa(desenho: &WgpuRenderBackend<TextureTarget>) -> u64 {
+    desenho.device().generate_allocator_report().expect("sem relatório da placa").total_allocated_bytes / MB
+}
+
+fn quadro(desenho: &mut WgpuRenderBackend<TextureTarget>, objetos: &[BitmapHandle]) {
+    let filtrados = objetos
+        .iter()
+        .map(|objeto| {
+            let mut commands = CommandList::new();
+            commands.draw_rect(Color::WHITE, Matrix::scale(500.0, 500.0));
+            let blur = BlurFilter {
+                blur_x: Fixed16::from_f32(60.0),
+                blur_y: Fixed16::from_f32(60.0),
+                flags: BlurFilterFlags::from_passes(15),
+            };
+            BitmapCacheEntry { handle: objeto.clone(), commands, clear: Color::BLACK, filters: vec![Filter::BlurFilter(blur)] }
+        })
+        .collect();
+    desenho.submit_frame(Color::BLACK, CommandList::new(), filtrados);
+}
+
+#[test]
+fn as_temporarias_de_varios_quadros_nao_se_acumulam() {
+    let mut desenho =
+        WgpuRenderBackend::for_offscreen((1300, 600), wgpu::Backends::PRIMARY, wgpu::PowerPreference::HighPerformance).unwrap();
+    // Tamanhos diferentes: assim um objeto não aproveita a imagem temporária do outro, como no jogo.
+    let objetos: Vec<_> = (0..OBJETOS as u32)
+        .map(|i| {
+            let lado = NonZeroU32::new(LADO + i).unwrap();
+            desenho.create_empty_texture(lado, lado).unwrap()
+        })
+        .collect();
+    let antes = na_placa(&desenho);
+    take_pooled_texture_peak();
+    let mut maior = 0;
+    for _ in 0..40 {
+        quadro(&mut desenho, &objetos);
+        maior = maior.max(na_placa(&desenho).saturating_sub(antes));
+    }
+    let contadas = take_pooled_texture_peak() as u64 / MB;
+    println!("contadas: {contadas} MB; de verdade na placa: {maior} MB");
+    assert!(maior <= contadas + 200, "contadas: {contadas} MB; na placa: {maior} MB");
+}

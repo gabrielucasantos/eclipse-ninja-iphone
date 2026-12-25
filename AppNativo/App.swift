@@ -1,4 +1,5 @@
 import AVFoundation
+import Metal
 import Network
 import os
 import QuartzCore
@@ -62,7 +63,7 @@ enum Relatorio {
     }
 
     private static func finais(_ r: Medicao.Resumo) -> String {
-        let nomes = ["segundo", "memória", "motor", "imagens", "livre", "temporárias", "guardadas", "pontos"]
+        let nomes = ["segundo", "memória", "motor", "imagens", "livre", "temporárias", "guardadas", "pontos", "placa"]
         return secao("MEMÓRIA NOS SEGUNDOS FINAIS (em MB)", tabela(nomes, r.finais ?? []) ?? "Sem dados.")
     }
 
@@ -279,7 +280,7 @@ final class Medicao {
         /// Pausas de mais de meio segundo: segundo da partida, duração, e quanto dela foi limpeza, lógica e desenho.
         var pausas: [[Int]] = []
         /// Os últimos segundos, um por linha: segundo da partida; memória, motor, imagens, livre, temporárias (o
-        /// máximo daquele segundo) e guardadas, em MB; e a altura desenhada.
+        /// máximo daquele segundo) e guardadas, em MB; a altura desenhada; e tudo o que a placa de vídeo ocupa, em MB.
         /// Opcional porque as medições das versões anteriores não têm isto.
         var finais: [[Int]]? = []
         var terminouBem = false
@@ -303,6 +304,8 @@ final class Medicao {
     static func anterior(_ arquivo: URL) -> Resumo? {
         (try? Data(contentsOf: arquivo)).flatMap { try? JSONDecoder().decode(Resumo.self, from: $0) }
     }
+
+    private static let placa = MTLCreateSystemDefaultDevice()
 
     /// Memória que o iOS cobra do app.
     private static func emUso() -> UInt64 {
@@ -347,6 +350,7 @@ final class Medicao {
         finais.append([
             Int(ativo), mb(Self.emUso()), mb(numeros.motor), mb(numeros.imagens), livre,
             temporarias, mb(numeros.guardadas), Int(numeros.pontos),
+            mb(UInt64(Self.placa?.currentAllocatedSize ?? 0)),
         ])
         resumo.finais = Array(finais.suffix(60))
         resumo.pico = max(resumo.pico, mb(Self.emUso()))
@@ -637,7 +641,8 @@ final class JogoViewController: UIViewController {
         if Rede.unica.semLimite { en_baixar_jogando() }
         UIApplication.shared.isIdleTimerDisabled = true
         let relogio = CADisplayLink(target: self, selector: #selector(quadro))
-        relogio.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        // As lutas têm 24 quadros por segundo: em 120 Hz cada um fica o mesmo tempo na tela; em 60, não.
+        relogio.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         relogio.add(to: .main, forMode: .common)
         self.relogio = relogio
     }
