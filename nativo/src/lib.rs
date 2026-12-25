@@ -5,10 +5,11 @@
 pub mod arquivos;
 pub mod conta;
 pub mod jogo;
+pub mod nitidez;
 pub mod rede;
 pub mod video;
 
-use arquivos::{Antecipado, Armazem, Publicacao};
+use arquivos::{Antecipado, Armazem, Publicacao, Trabalho};
 use conta::{SERVIDORES, Sessao};
 use jogo::{Jogo, Tamanho, Toque};
 use ruffle_core::backend::audio::AudioMixerProxy;
@@ -391,12 +392,18 @@ pub struct Numeros {
     pub fora_da_tela: u64,
     /// Quantas delas têm algo a fazer; as outras o motor deixa de lado.
     pub acordadas: u64,
+    /// Bytes das imagens prontas dos objetos com filtro, que o motor guarda para não refazer.
+    pub guardadas: u64,
     pub som_pico: u32,
     /// Altura desenhada, em pontos reais; 0 sem a imagem nítida.
     pub pontos: u32,
     pub antecipando: bool,
     pub antecipando_tudo: bool,
     pub em_luta: bool,
+    /// O trabalho atual, ou o último, é o reparo.
+    pub reparando: bool,
+    /// Arquivos que o reparo baixou de novo.
+    pub reparados: u64,
 }
 
 #[unsafe(no_mangle)]
@@ -419,6 +426,7 @@ pub extern "C" fn en_numeros() -> Numeros {
         trocas: stats::GOTOS.count(),
         fora_da_tela: stats::ORPHAN_COUNT.load(Relaxed),
         acordadas: stats::ORPHANS_AWAKE.load(Relaxed),
+        guardadas: ruffle_core::heap::cache_bytes() as u64,
         pontos,
         baixados: app.armazem.baixados.load(Relaxed),
         do_aparelho: app.armazem.do_aparelho.load(Relaxed),
@@ -430,7 +438,15 @@ pub extern "C" fn en_numeros() -> Numeros {
         antecipando: antecipado.ativo.load(Relaxed),
         antecipando_tudo: antecipado.tudo.load(Relaxed),
         em_luta,
+        reparando: antecipado.reparando.load(Relaxed),
+        reparados: antecipado.reparados.load(Relaxed),
     }
+}
+
+/// O máximo que as imagens temporárias do desenho ocuparam desde a última chamada, em bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_pico_das_temporarias() -> u64 {
+    ruffle_render_wgpu::take_pooled_texture_peak() as u64
 }
 
 /// Baixa os arquivos antes de jogar: todos, ou todos menos lutas e animações de história.
@@ -438,7 +454,16 @@ pub extern "C" fn en_numeros() -> Numeros {
 pub extern "C" fn en_baixar(tudo: bool) {
     let app = app();
     let publicacao = async { Publicacao::abrir(app.armazem.clone()).await.map(Arc::new) };
-    app.antecipado.clone().comecar(app.rede.handle(), publicacao, tudo, false);
+    app.antecipado.clone().comecar(app.rede.handle(), publicacao, Trabalho::Baixar { tudo, de_fundo: false });
+}
+
+/// Confere os arquivos que estão no aparelho e baixa de novo só os danificados, e os necessários para entrar
+/// que faltarem. Para com `en_parar_de_baixar`.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_reparar() {
+    let app = app();
+    let publicacao = async { Publicacao::abrir(app.armazem.clone()).await.map(Arc::new) };
+    app.antecipado.clone().comecar(app.rede.handle(), publicacao, Trabalho::Reparar);
 }
 
 /// Com o jogo aberto, baixa o resto aos poucos, sem atrapalhar o que o jogo pede.
@@ -446,7 +471,8 @@ pub extern "C" fn en_baixar(tudo: bool) {
 pub extern "C" fn en_baixar_jogando() {
     let app = app();
     if let Some(publicacao) = com_jogo(|jogo| jogo.publicacao.clone()) {
-        app.antecipado.clone().comecar(app.rede.handle(), async { Ok(publicacao) }, false, true);
+        let trabalho = Trabalho::Baixar { tudo: false, de_fundo: true };
+        app.antecipado.clone().comecar(app.rede.handle(), async { Ok(publicacao) }, trabalho);
     }
 }
 

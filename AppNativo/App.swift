@@ -62,7 +62,7 @@ enum Relatorio {
     }
 
     private static func finais(_ r: Medicao.Resumo) -> String {
-        let nomes = ["segundo", "memória", "motor", "imagens", "livre"]
+        let nomes = ["segundo", "memória", "motor", "imagens", "livre", "temporárias", "guardadas", "pontos"]
         return secao("MEMÓRIA NOS SEGUNDOS FINAIS (em MB)", tabela(nomes, r.finais ?? []) ?? "Sem dados.")
     }
 
@@ -273,11 +273,13 @@ final class Medicao {
         var minutosNoFundo = 0.0
         /// Uma linha por minuto, para ver o que muda ao longo da partida. As partes estão em milissegundos.
         var colunas = "minuto, segundos, quadros, lógica, desenho, limpeza, trocas ms, eventos ms, fora da tela ms, "
-            + "coleta ms, trocas, fora da tela, memória MB, motor MB, imagens MB, pior pausa ms, em luta, acordadas"
+            + "coleta ms, trocas, fora da tela, memória MB, motor MB, imagens MB, pior pausa ms, em luta, acordadas, "
+            + "temporárias MB, guardadas MB, pontos"
         var porMinuto: [[Int]] = []
         /// Pausas de mais de meio segundo: segundo da partida, duração, e quanto dela foi limpeza, lógica e desenho.
         var pausas: [[Int]] = []
-        /// Os últimos segundos, um por linha: segundo da partida, memória, motor, imagens e livre, em MB.
+        /// Os últimos segundos, um por linha: segundo da partida; memória, motor, imagens, livre, temporárias (o
+        /// máximo daquele segundo) e guardadas, em MB; e a altura desenhada.
         /// Opcional porque as medições das versões anteriores não têm isto.
         var finais: [[Int]]? = []
         var terminouBem = false
@@ -292,7 +294,7 @@ final class Medicao {
     private var proxima = 0.0
     private var segundo = (tempo: 0.0, quadros: UInt64(0))
     private var saiu: Double?
-    private var minuto = (comeco: 0.0, piorPausa: 0, numeros: en_numeros())
+    private var minuto = (comeco: 0.0, piorPausa: 0, temporarias: 0, numeros: en_numeros())
     private var antesDoQuadro = en_numeros()
     private var inicioDosNumeros = en_numeros()
 
@@ -340,7 +342,12 @@ final class Medicao {
         let numeros = en_numeros()
         let livre = mb(UInt64(os_proc_available_memory()))
         var finais = resumo.finais ?? []
-        finais.append([Int(ativo), mb(Self.emUso()), mb(numeros.motor), mb(numeros.imagens), livre])
+        let temporarias = mb(en_pico_das_temporarias())
+        minuto.temporarias = max(minuto.temporarias, temporarias)
+        finais.append([
+            Int(ativo), mb(Self.emUso()), mb(numeros.motor), mb(numeros.imagens), livre,
+            temporarias, mb(numeros.guardadas), Int(numeros.pontos),
+        ])
         resumo.finais = Array(finais.suffix(60))
         resumo.pico = max(resumo.pico, mb(Self.emUso()))
     }
@@ -364,8 +371,9 @@ final class Medicao {
         linha += partes.map { desde($0, minuto.numeros) }
         linha += [Int(agora.fora_da_tela), mb(Self.emUso()), mb(agora.motor), mb(agora.imagens)]
         linha += [minuto.piorPausa, agora.em_luta ? 1 : 0, Int(agora.acordadas)]
+        linha += [minuto.temporarias, mb(agora.guardadas), Int(agora.pontos)]
         resumo.porMinuto.append(linha)
-        minuto = (ativo, 0, agora)
+        minuto = (ativo, 0, 0, agora)
     }
 
     func foiParaOFundo() {
@@ -477,12 +485,6 @@ final class Som {
 
 // MARK: - Tela do jogo
 
-/// Desenhar com todos os pontos da tela do iPhone; ligado até a pessoa desligar no menu.
-private var imagemNitida: Bool {
-    get { UserDefaults.standard.object(forKey: "imagemNitida") as? Bool ?? true }
-    set { UserDefaults.standard.set(newValue, forKey: "imagemNitida") }
-}
-
 /// Desenha o jogo e recebe o toque e o teclado.
 final class Palco: UIView, UIKeyInput {
     override class var layerClass: AnyClass { CAMetalLayer.self }
@@ -490,7 +492,8 @@ final class Palco: UIView, UIKeyInput {
 
     /// Altura do palco do jogo: cabe a janela mais alta dele (747).
     private static let alturaDoPalco = 750.0
-    /// Tamanho do palco que o jogo enxerga, e a altura em pontos reais da tela (0 sem a imagem nítida).
+    /// Tamanho do palco que o jogo enxerga, e a altura em pontos reais da tela. O motor desenha com menos
+    /// pontos quando falta memória.
     private(set) var tamanho = (largura: UInt32(1420), altura: UInt32(750), pontos: UInt32(0))
     private(set) var ultimoToque = CGPoint.zero
     private var dedo: UITouch?
@@ -507,7 +510,7 @@ final class Palco: UIView, UIKeyInput {
         guard bounds.width > 0, bounds.height > 0 else { return false }
         let largura = max(1020, (Self.alturaDoPalco * bounds.width / bounds.height).rounded())
         let altura = (largura * bounds.height / bounds.width).rounded()
-        let pontos = imagemNitida ? (bounds.height * (window?.screen.nativeScale ?? 1)).rounded() : 0
+        let pontos = (bounds.height * (window?.screen.nativeScale ?? 1)).rounded()
         let novo = (largura: UInt32(largura), altura: UInt32(altura), pontos: UInt32(pontos))
         defer { tamanho = novo }
         return novo != tamanho
@@ -700,10 +703,6 @@ final class JogoViewController: UIViewController {
         medicao.salvar()
         let menu = UIAlertController(title: "Eclipse Ninja", message: nil, preferredStyle: .alert)
         menu.addAction(UIAlertAction(title: "Continuar", style: .cancel))
-        menu.addAction(UIAlertAction(title: imagemNitida ? "Desligar imagem nítida" : "Ligar imagem nítida", style: .default) { [weak self] _ in
-            imagemNitida.toggle()
-            self?.medirPalco()
-        })
         menu.addAction(UIAlertAction(title: "Sair do jogo", style: .destructive) { [weak self] _ in self?.sair(nil) })
         present(menu, animated: true)
     }
@@ -768,6 +767,7 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
     private let salvar = UIButton(configuration: .plain())
     private let entrar = UIButton(configuration: .filled())
     private let baixar = UIButton(configuration: .plain())
+    private let reparar = UIButton(configuration: .plain())
     private let aviso = UILabel()
     private let progresso = UILabel()
     private var relogio: Timer?
@@ -847,8 +847,10 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
 
         darTitulo(baixar, "Baixar arquivos")
         baixar.addTarget(self, action: #selector(tocouBaixar), for: .touchUpInside)
+        darTitulo(reparar, "Reparar cliente")
+        reparar.addTarget(self, action: #selector(tocouReparar), for: .touchUpInside)
         let configurar = atalho("Configurar", .white) { $0.abrirConfiguracoes() }
-        let atalhos = UIStackView(arrangedSubviews: [baixar, configurar])
+        let atalhos = UIStackView(arrangedSubviews: [baixar, reparar, configurar])
         atalhos.distribution = .equalSpacing
 
         aviso.textColor = .systemOrange
@@ -956,9 +958,6 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
     private func abrirConfiguracoes() {
         let ultima = Medicao.anterior(arquivoDaMedicao).map(Medicao.descrever)
         let menu = UIAlertController(title: "Configurar", message: ultima, preferredStyle: .alert)
-        menu.addAction(UIAlertAction(title: imagemNitida ? "Desligar imagem nítida" : "Ligar imagem nítida", style: .default) { _ in
-            imagemNitida.toggle()
-        })
         menu.addAction(UIAlertAction(title: "Enviar relatório", style: .default) { [weak self] _ in
             if let self { enviarRelatorio(de: self) }
         })
@@ -1013,15 +1012,45 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
         present(escolha, animated: true)
     }
 
+    private static func reparo(_ n: Numeros, _ andamento: String) -> String {
+        let feitos = n.reparados == 1 ? "1 arquivo reparado" : "\(n.reparados) arquivos reparados"
+        if n.antecipando {
+            return n.antecipado_total == 0 ? "Preparando o reparo…" : "Conferindo: \(andamento), \(feitos)"
+        }
+        if n.antecipado_falhas > 0 {
+            return "O reparo não terminou (\(feitos)): o site do jogo não respondeu. Tente de novo em alguns minutos."
+        }
+        if n.antecipado_total == 0 || n.antecipado < n.antecipado_total { return "Reparo parado em \(andamento), \(feitos)" }
+        return n.reparados == 0 ? "✓ Todos os arquivos estão certos." : "✓ Reparo concluído: \(feitos)."
+    }
+
+    @objc private func tocouReparar() {
+        guard !entrando else { return }
+        let pergunta = UIAlertController(
+            title: "Reparar cliente",
+            message: "Conferir arquivos essenciais e opcionais instalados? Apenas os que precisarem de reparo serão baixados.",
+            preferredStyle: .alert)
+        pergunta.addAction(UIAlertAction(title: "Não", style: .cancel))
+        let sim = UIAlertAction(title: "Sim", style: .default) { [weak self] _ in
+            if self?.entrando == false { en_reparar() }
+        }
+        pergunta.addAction(sim)
+        pergunta.preferredAction = sim
+        present(pergunta, animated: true)
+    }
+
     private func atualizar() {
         let n = en_numeros()
         if n.antecipando != baixando {
             baixando = n.antecipando
             if presentedViewController as? JogoViewController == nil { UIApplication.shared.isIdleTimerDisabled = baixando }
-            darTitulo(baixar, baixando ? "Parar de baixar" : "Baixar arquivos")
+            darTitulo(baixar, !baixando ? "Baixar arquivos" : n.reparando ? "Parar reparo" : "Parar de baixar")
+            reparar.isEnabled = !baixando
         }
         let andamento = "\(mb(n.antecipado)) de \(mb(n.antecipado_total)) MB"
-        if n.antecipando {
+        if n.reparando {
+            progresso.text = Self.reparo(n, andamento)
+        } else if n.antecipando {
             progresso.text = n.antecipado_total == 0 ? "Conferindo os arquivos…" : "Baixando: \(andamento)"
         } else if n.antecipado_total > 0, n.antecipado >= n.antecipado_total {
             progresso.text = n.antecipando_tudo

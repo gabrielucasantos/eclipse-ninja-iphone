@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -127,6 +127,8 @@ impl Mapa {
 /// Guarda os objetos em <pasta>/aa/<sha256>. O nome é o conteúdo, então nunca ficam velhos.
 pub struct Armazem {
     pasta: PathBuf,
+    /// Endereço do site; só os testes usam outro.
+    origem: String,
     cliente: reqwest::Client,
     vagas: tokio::sync::Semaphore,
     /// Downloads em andamento: quem pede o mesmo arquivo espera o primeiro terminar.
@@ -141,6 +143,7 @@ impl Armazem {
     pub fn novo(pasta: PathBuf, cliente: reqwest::Client) -> Self {
         Self {
             pasta,
+            origem: ORIGEM.to_owned(),
             cliente,
             vagas: tokio::sync::Semaphore::new(8),
             andamento: Mutex::default(),
@@ -166,6 +169,36 @@ impl Armazem {
         resultado
     }
 
+    /// O conteúdo do arquivo guardado ainda é o publicado? `None` se ele não está no aparelho.
+    async fn intacto(&self, hash: &Hash) -> Option<bool> {
+        let (lugar, hash) = (self.lugar(hash), *hash);
+        let conferir = move || {
+            let mut arquivo = match std::fs::File::open(lugar) {
+                Ok(arquivo) => arquivo,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(_) => return Some(false),
+            };
+            let mut conta = Sha256::new();
+            Some(std::io::copy(&mut arquivo, &mut conta).is_ok() && Hash::from(conta.finalize()) == hash)
+        };
+        tokio::task::spawn_blocking(conferir).await.unwrap_or(Some(false))
+    }
+
+    /// Baixa de novo o arquivo se ele está danificado, ou se falta e `essencial`. Diz se precisou.
+    async fn reparar(&self, hash: &Hash, essencial: bool) -> Result<bool, String> {
+        match self.intacto(hash).await {
+            Some(true) => return Ok(false),
+            None if !essencial => return Ok(false),
+            None => {}
+            Some(false) => {
+                tracing::warn!("Arquivo danificado: {}", hex(hash));
+                // Sem ele aqui, o jogo o baixa quando precisar, mesmo que o download de agora falhe.
+                tokio::fs::remove_file(self.lugar(hash)).await.map_err(|e| e.to_string())?;
+            }
+        }
+        self.baixar_uma_vez(hash).await.map(|_| true)
+    }
+
     async fn baixar_uma_vez(&self, hash: &Hash) -> Result<Vec<u8>, String> {
         let vez = {
             let mut andamento = self.andamento.lock().unwrap();
@@ -185,7 +218,7 @@ impl Armazem {
     async fn baixar(&self, hash: &Hash) -> Result<Vec<u8>, String> {
         let _vaga = self.vagas.acquire().await.map_err(|e| e.to_string())?;
         let nome = hex(hash);
-        let endereco = format!("{ORIGEM}/cliente/objetos/{}/{nome}", &nome[..2]);
+        let endereco = format!("{}/cliente/objetos/{}/{nome}", self.origem, &nome[..2]);
         let dados = baixar(&self.cliente, &endereco, Some(hash)).await?;
         if let Err(e) = self.gravar(hash, &dados).await {
             // Sem espaço, por exemplo: o jogo segue com o que baixou, só não fica guardado.
@@ -257,6 +290,8 @@ impl Publicacao {
         let doc: Versao = serde_json::from_slice(&doc).map_err(|_| "versao.json fora do formato.")?;
         let web = doc.web.filter(|_| doc.formato == 1).ok_or("O jogo não está publicado para o navegador agora.")?;
         let sha = ler_hash(&web.sha256)?;
+        // Com a lista danificada, nem o reparo começaria.
+        armazem.reparar(&sha, true).await?;
         let fechado = armazem.pegar(&sha).await?;
         let mut aberto = Vec::new();
         flate2::read::GzDecoder::new(&fechado[..])
@@ -321,6 +356,23 @@ impl Publicacao {
         Ok(())
     }
 
+    /// O que o reparo confere: tudo o que está no aparelho, e o necessário para entrar mesmo que falte.
+    fn para_reparar(&self) -> Vec<(Hash, u64, bool)> {
+        let essenciais: HashSet<Hash> = include_str!("entrada.txt")
+            .lines()
+            .filter_map(|caminho| self.mapa.entradas.get(caminho).map(|(hash, _)| *hash))
+            .collect();
+        let mut lista: HashMap<Hash, u64> = self.mapa.entradas.values().copied().collect();
+        if let Ok(modelo) = ler_hash(&self.login.modelo.h) {
+            lista.insert(modelo, self.login.modelo.t);
+        }
+        lista
+            .into_iter()
+            .map(|(hash, tamanho)| (hash, tamanho, essenciais.contains(&hash)))
+            .filter(|(hash, _, essencial)| *essencial || self.armazem.lugar(hash).exists())
+            .collect()
+    }
+
     pub async fn fontes(&self) -> Result<Vec<Vec<u8>>, String> {
         let pasta = self.armazem.pasta.join("fontes");
         tokio::fs::create_dir_all(&pasta).await.map_err(|e| e.to_string())?;
@@ -355,32 +407,45 @@ pub struct Antecipado {
     pub feitos: AtomicU64,
     pub total: AtomicU64,
     pub falhas: AtomicU64,
+    /// Conferindo os arquivos do aparelho, em vez de baixar os que faltam.
+    pub reparando: AtomicBool,
+    /// Quantos arquivos o reparo baixou de novo.
+    pub reparados: AtomicU64,
     tarefa: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Trabalho {
+    /// `de_fundo`: um arquivo por vez, e só quando o jogo não está esperando nenhum.
+    Baixar { tudo: bool, de_fundo: bool },
+    Reparar,
 }
 
 /// O que não entra no download parcial: lutas e animações de história, que somam a maior parte dos 9 GB.
 const SO_NO_COMPLETO: [&str; 3] = ["assets/battle/", "assets/rumorplot/", "assets/plot/"];
 
 impl Antecipado {
-    /// Começa a baixar, no lugar do que estiver em andamento. `de_fundo`: um arquivo por vez, e só quando o
-    /// jogo não está esperando nenhum.
+    /// Começa o trabalho, no lugar do que estiver em andamento.
     pub fn comecar(
         self: Arc<Self>,
         rede: &tokio::runtime::Handle,
         publicacao: impl Future<Output = Result<Arc<Publicacao>, String>> + Send + 'static,
-        tudo: bool,
-        de_fundo: bool,
+        trabalho: Trabalho,
     ) {
         self.parar();
         self.ativo.store(true, Relaxed);
-        self.tudo.store(tudo, Relaxed);
-        for numero in [&self.feitos, &self.total, &self.falhas] {
+        self.tudo.store(matches!(trabalho, Trabalho::Baixar { tudo: true, .. }), Relaxed);
+        self.reparando.store(trabalho == Trabalho::Reparar, Relaxed);
+        for numero in [&self.feitos, &self.total, &self.falhas, &self.reparados] {
             numero.store(0, Relaxed);
         }
         let eu = self.clone();
         let tarefa = rede.spawn(async move {
             match publicacao.await {
-                Ok(publicacao) => eu.baixar(&publicacao, tudo, de_fundo).await,
+                Ok(publicacao) => match trabalho {
+                    Trabalho::Baixar { tudo, de_fundo } => eu.baixar(&publicacao, tudo, de_fundo).await,
+                    Trabalho::Reparar => eu.reparar(publicacao).await,
+                },
                 Err(e) => {
                     tracing::error!("Download antecipado: {e}");
                     eu.falhas.store(1, Relaxed);
@@ -397,6 +462,30 @@ impl Antecipado {
             tarefa.abort();
         }
         self.ativo.store(false, Relaxed);
+    }
+
+    async fn reparar(&self, publicacao: Arc<Publicacao>) {
+        use futures::StreamExt;
+        let armazem = publicacao.armazem.clone();
+        let lista = tokio::task::spawn_blocking(move || publicacao.para_reparar()).await.unwrap_or_default();
+        self.total.store(lista.iter().map(|(_, tamanho, _)| tamanho).sum(), Relaxed);
+        let reparar_um = async |(hash, tamanho, essencial): (Hash, u64, bool)| {
+            // Site ou internet fora: para, em vez de apagar mais arquivos que não daria para repor agora.
+            if self.falhas.load(Relaxed) >= 5 {
+                return;
+            }
+            match armazem.reparar(&hash, essencial).await {
+                Ok(precisou) => {
+                    self.reparados.fetch_add(precisou.into(), Relaxed);
+                    self.feitos.fetch_add(tamanho, Relaxed);
+                }
+                Err(e) => {
+                    tracing::error!("Reparo: {e}");
+                    self.falhas.fetch_add(1, Relaxed);
+                }
+            }
+        };
+        futures::stream::iter(lista).map(reparar_um).buffer_unordered(4).collect::<()>().await;
     }
 
     async fn baixar(&self, publicacao: &Publicacao, tudo: bool, de_fundo: bool) {
@@ -501,6 +590,75 @@ mod tests {
         assert_eq!(baixado.unwrap(), conteudo);
         // Sem retomada, o servidor nunca entrega tudo: precisa desistir, e não ficar preso.
         assert!(rede.block_on(baixar(&cliente, &servidor_que_corta(conteudo, false), Some(&hash))).is_err());
+    }
+
+    /// Site com estes arquivos, no endereço dos objetos. Conta os pedidos.
+    fn site(arquivos: Vec<&'static [u8]>) -> (String, Arc<AtomicU64>) {
+        use std::io::{BufRead, BufReader, Write};
+        let escuta = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endereco = format!("http://{}", escuta.local_addr().unwrap());
+        let pedidos = Arc::new(AtomicU64::new(0));
+        let conta = pedidos.clone();
+        std::thread::spawn(move || {
+            for canal in escuta.incoming() {
+                let mut canal = canal.unwrap();
+                let linhas = BufReader::new(canal.try_clone().unwrap()).lines().map_while(Result::ok);
+                let cabecalho: Vec<_> = linhas.take_while(|linha| !linha.is_empty()).collect();
+                conta.fetch_add(1, Relaxed);
+                let achado = arquivos.iter().find(|dados| cabecalho[0].contains(&hex(&Sha256::digest(dados).into())));
+                let (situacao, dados) = achado.map_or(("404 Not Found", &b""[..]), |dados| ("200 OK", *dados));
+                write!(canal, "HTTP/1.1 {situacao}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", dados.len()).unwrap();
+                canal.write_all(dados).unwrap();
+            }
+        });
+        (endereco, pedidos)
+    }
+
+    #[test]
+    fn reparo_so_baixa_o_que_precisa() {
+        let [bom, ruim, ausente, essencial, modelo] =
+            [&b"bom"[..], b"danificado no aparelho", b"nunca foi baixado", b"necessario para entrar", b"modelo"];
+        let hash = |dados: &[u8]| Hash::from(Sha256::digest(dados));
+        let (origem, pedidos) = site(vec![bom, ruim, ausente, essencial, modelo]);
+        let pasta = std::env::temp_dir().join(format!("eclipse-reparo-{}", std::process::id()));
+        let mut armazem = Armazem::novo(pasta.clone(), reqwest::Client::new());
+        armazem.origem = origem;
+        let armazem = Arc::new(armazem);
+        let entrada = include_str!("entrada.txt").lines().next().unwrap();
+        let arquivos = [("a", bom), ("b", ruim), ("b-repetido", ruim), ("c", ausente), (entrada, essencial)];
+        let publicacao = Arc::new(Publicacao {
+            versao: 1,
+            sha: [0; 32],
+            mapa: Mapa::novo(arquivos.map(|(nome, dados)| (nome.to_owned(), hash(dados), dados.len() as u64))),
+            login: Login {
+                caminho: String::new(),
+                uin: String::new(),
+                base: String::new(),
+                modelo: Item { h: hex(&hash(modelo)), t: modelo.len() as u64 },
+            },
+            armazem: armazem.clone(),
+        });
+        let rede = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let trabalho = Antecipado::default();
+        rede.block_on(async {
+            armazem.gravar(&hash(bom), bom).await.unwrap();
+            armazem.gravar(&hash(ruim), b"danificado no aparelhO").await.unwrap();
+            armazem.gravar(&hash(modelo), b"").await.unwrap();
+            trabalho.reparar(publicacao.clone()).await;
+            for dados in [bom, ruim, essencial, modelo] {
+                assert_eq!(tokio::fs::read(armazem.lugar(&hash(dados))).await.unwrap(), dados);
+            }
+        });
+        let numeros = |t: &Antecipado| [&t.reparados, &t.falhas].map(|n| n.load(Relaxed));
+        assert!(!armazem.lugar(&hash(ausente)).exists());
+        assert_eq!(numeros(&trabalho), [3, 0]);
+        assert_eq!(trabalho.feitos.load(Relaxed), trabalho.total.load(Relaxed));
+        assert_eq!(pedidos.load(Relaxed), 3);
+        // Da segunda vez está tudo certo, e nada é baixado.
+        let de_novo = Antecipado::default();
+        rede.block_on(de_novo.reparar(publicacao));
+        assert_eq!((numeros(&de_novo), pedidos.load(Relaxed)), ([0, 0], 3));
+        std::fs::remove_dir_all(pasta).unwrap();
     }
 
     #[test]

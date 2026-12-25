@@ -457,6 +457,143 @@ index 674ba8a7..fc72da20 100644
      pub fn as_method(&self) -> Method<'gc> {
          self.method
      }
+diff --git a/core/src/avm2/globals/array.rs b/core/src/avm2/globals/array.rs
+index 9a32754d..5d051af4 100644
+--- a/core/src/avm2/globals/array.rs
++++ b/core/src/avm2/globals/array.rs
+@@ -1198,18 +1198,37 @@ pub fn sort_on<'gc>(
+         );
+     }
+ 
++    // Only objects have fields. With a single field, Flash Player puts everything else (even strings
++    // and numbers) last, like `undefined`, whatever the order; `sort_postprocess` puts the original
++    // elements back.
++    // See https://github.com/adobe/avmplus/blob/858d034a3bd3a54d9b70909386435cf4aec81d21/core/ArrayClass.cpp#L454
++    if field_names.len() == 1 {
++        for (_, value) in &mut values {
++            if value.as_object().is_none() {
++                *value = Value::Undefined;
++            }
++        }
++    }
++
+     let unique_satisfied =
+         sort_inner(activation, &mut values, first_option, |activation, a, b| {
+-            for (field_name, options) in field_names.iter().zip(options.iter()) {
+-                // note: these are incorrect: pretty sure
+-                // if the object is null/undefined or does not have the field,
+-                // it's treated as if the field's value was undefined.
+-                // TODO: verify this and fix it
+-                let a_object = a.null_check(activation, None)?;
+-                let a_field = a_object.get_public_property(*field_name, activation)?;
++            // With several fields, the order applies to them too.
++            // See `ArraySort::FieldCompare` in avmplus.
++            let ord = match (a.as_object(), b.as_object()) {
++                (Some(_), Some(_)) => Ordering::Equal,
++                (Some(_), None) => Ordering::Less,
++                (None, Some(_)) => Ordering::Greater,
++                (None, None) => return Ok(Ordering::Equal),
++            };
++            if ord.is_ne() {
++                let descending = |options: &SortOptions| options.contains(SortOptions::DESCENDING);
++                let reverse = options.first().is_some_and(descending);
++                return Ok(if reverse { ord.reverse() } else { ord });
++            }
+ 
+-                let b_object = b.null_check(activation, None)?;
+-                let b_field = b_object.get_public_property(*field_name, activation)?;
++            for (field_name, options) in field_names.iter().zip(options.iter()) {
++                let a_field = a.get_public_property(*field_name, activation)?;
++                let b_field = b.get_public_property(*field_name, activation)?;
+ 
+                 let ord = if options.contains(SortOptions::NUMERIC) {
+                     compare_numeric_slow(activation, a_field, b_field)?
+@@ -1252,3 +1271,85 @@ pub fn remove_at<'gc>(
+ 
+     Ok(Value::Undefined)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::player::PlayerBuilder;
++
++    /// Sorts a list with `items` on the fields `fields` and `options`, and describes the result: objects
++    /// by their field `index`, and everything else by its string value in quotes.
++    fn sorted_on(items: &[&str], fields: &[&'static str], options: SortOptions) -> String {
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++        player.mutate_with_update_context(|context| {
++            let domain = context.avm2.stage_domain();
++            let mut act = Activation::from_domain(context, domain);
++            let index = AvmString::new_utf8(act.gc(), "index");
++            let mut values = Vec::new();
++            for item in items {
++                values.push(match *item {
++                    "" => AvmString::new_utf8(act.gc(), "").into(),
++                    "null" => Value::Null,
++                    "undefined" => Value::Undefined,
++                    "7" => 7.into(),
++                    number => {
++                        let object = act.avm2().classes().object;
++                        let object = object.construct(&mut act, &[]).unwrap();
++                        let number = number.trim_start_matches('#').parse::<i32>().unwrap();
++                        let object = object.as_object().unwrap();
++                        object.set_dynamic_property(index, number.into(), act.gc());
++                        object.into()
++                    }
++                });
++            }
++            let list = build_array(&mut act, values.into_iter().collect());
++            let mut names = Vec::new();
++            for field in fields {
++                names.push(AvmString::new_utf8(act.gc(), *field).into());
++            }
++            let names = if let [name] = names[..] {
++                name
++            } else {
++                build_array(&mut act, names.into_iter().collect())
++            };
++            let args = [names, i32::from(options.bits()).into()];
++            let Ok(result) = sort_on(&mut act, list, FunctionArgs::from_slice(&args)) else {
++                return "error".to_string();
++            };
++            let result = extract_array_values(&mut act, result).unwrap().unwrap();
++            let mut described = Vec::new();
++            for value in result {
++                described.push(match value.as_object() {
++                    Some(object) => {
++                        let value = object.get_dynamic_property(index).unwrap();
++                        value.coerce_to_string(&mut act).unwrap().to_string()
++                    }
++                    None => format!("'{}'", value.coerce_to_string(&mut act).unwrap()),
++                });
++            }
++            described.join(" ")
++        })
++    }
++
++    #[test]
++    fn sort_on_puts_what_has_no_fields_last() {
++        let bag = ["#3", "#1", "", "#2", "", "", "#10"];
++        let numeric = SortOptions::NUMERIC;
++        assert_eq!(sorted_on(&bag, &["index"], numeric), "1 2 3 10 '' '' ''");
++        // With only one field, they are last even in descending order.
++        let descending = numeric | SortOptions::DESCENDING;
++        assert_eq!(sorted_on(&bag, &["index"], descending), "10 3 2 1 '' '' ''");
++        let two = ["index", "index"];
++        assert_eq!(sorted_on(&bag, &two, numeric), "1 2 3 10 '' '' ''");
++        assert_eq!(sorted_on(&bag, &two, descending), "'' '' '' 10 3 2 1");
++
++        for other in ["null", "undefined", "7"] {
++            let list = ["#3", other, "#1"];
++            let expected = format!("1 3 '{other}'");
++            assert_eq!(sorted_on(&list, &["index"], numeric), expected);
++            assert_eq!(sorted_on(&list, &["index"], SortOptions::empty()), expected);
++        }
++        assert_eq!(sorted_on(&["#3", "#1", "#2"], &["index"], numeric), "1 2 3");
++    }
++}
 diff --git a/core/src/avm2/globals/flash/display/loader.rs b/core/src/avm2/globals/flash/display/loader.rs
 index d9f22f16..884c462c 100644
 --- a/core/src/avm2/globals/flash/display/loader.rs
@@ -1213,7 +1350,7 @@ index 8b02cb56..935256a1 100644
      pub root_swf: &'gc mut SwfMovie<'gc>,
  
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index 61b8ae19..9ccd3560 100644
+index 61b8ae19..e0b57e7a 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
 @@ -8,6 +8,7 @@ use crate::avm2::{
@@ -1224,7 +1361,46 @@ index 61b8ae19..9ccd3560 100644
  use crate::string::{AvmString, WString};
  use crate::tag_utils::SwfMovie;
  use crate::types::{Degrees, Percent};
-@@ -318,6 +319,9 @@ pub struct DisplayObjectBase<'gc> {
+@@ -25,6 +26,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
+ use std::fmt::Debug;
+ use std::hash::Hash;
+ use std::num::NonZero;
++use std::rc::Rc;
+ use swf::{CharacterId, Color, ColorTransform, Fixed8, Point, Rectangle, Twips};
+ 
+ mod avm1_button;
+@@ -110,6 +112,9 @@ pub struct BitmapCache {
+     /// The current contents of the cache, if any. Values are post-filters.
+     bitmap: Option<BitmapInfo>,
+ 
++    /// Accounts for the memory used by `bitmap`; shared by clones, as the texture is.
++    memory: Option<Rc<crate::heap::CacheMemory>>,
++
+     /// Whether we warned that this bitmap was too large to be cached
+     warned_for_oversize: bool,
+ }
+@@ -177,8 +182,11 @@ impl BitmapCache {
+                 height: actual_height.get(),
+                 handle,
+             });
++            self.memory = self.bitmap.as_ref().map(|bitmap| {
++                Rc::new(crate::heap::CacheMemory::new(bitmap.width, bitmap.height))
++            });
+         } else {
+-            self.bitmap = None;
++            self.clear();
+         }
+     }
+ 
+@@ -187,6 +195,7 @@ impl BitmapCache {
+     /// temporarily disabled.
+     fn clear(&mut self) {
+         self.bitmap = None;
++        self.memory = None;
+     }
+ 
+     fn bitmap(&self) -> Option<BitmapInfo> {
+@@ -318,6 +327,9 @@ pub struct DisplayObjectBase<'gc> {
  
      /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
      scaling_grid: Cell<Rectangle<Twips>>,
@@ -1234,7 +1410,7 @@ index 61b8ae19..9ccd3560 100644
  }
  
  #[derive(Clone)]
-@@ -362,6 +366,7 @@ impl Default for DisplayObjectBase<'_> {
+@@ -362,6 +374,7 @@ impl Default for DisplayObjectBase<'_> {
              flags: Cell::new(DisplayObjectFlags::VISIBLE),
              scroll_rect: Cell::new(None),
              next_scroll_rect: Default::default(),
@@ -1242,7 +1418,7 @@ index 61b8ae19..9ccd3560 100644
              scaling_grid: Default::default(),
          }
      }
-@@ -690,6 +695,10 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -690,6 +703,10 @@ impl<'gc> DisplayObjectBase<'gc> {
          self.contains_flag(DisplayObjectFlags::AVM1_PENDING_REMOVAL)
      }
  
@@ -1253,7 +1429,7 @@ index 61b8ae19..9ccd3560 100644
      pub fn should_skip_next_enter_frame(&self) -> bool {
          self.contains_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME)
      }
-@@ -1955,8 +1964,10 @@ pub trait TDisplayObject<'gc>:
+@@ -1955,8 +1972,10 @@ pub trait TDisplayObject<'gc>:
      #[no_dynamic]
      fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
          let had_parent = self.parent().is_some();
@@ -1264,7 +1440,7 @@ index 61b8ae19..9ccd3560 100644
          let parent_removed = had_parent && parent.is_none();
  
          if parent_removed {
-@@ -1968,6 +1979,18 @@ pub trait TDisplayObject<'gc>:
+@@ -1968,6 +1987,18 @@ pub trait TDisplayObject<'gc>:
          }
      }
  
@@ -1414,10 +1590,10 @@ index 560f0c77..79f04f96 100644
  /// Broadcast a `frameConstructed` event to all `DisplayObject`s.
 diff --git a/core/src/heap.rs b/core/src/heap.rs
 new file mode 100644
-index 00000000..f72b34d5
+index 00000000..6a9048bc
 --- /dev/null
 +++ b/core/src/heap.rs
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,128 @@
 +//! Counts the bytes currently allocated, so the player can tell when garbage piles up.
 +//!
 +//! The size of the WebAssembly memory is no substitute: it never shrinks, so garbage that refills
@@ -1519,6 +1695,32 @@ index 00000000..f72b34d5
 +/// Approximate bytes used by the textures of bitmaps.
 +pub fn texture_bytes() -> usize {
 +    TEXTURES.load(Ordering::Relaxed)
++}
++
++static CACHES: AtomicUsize = AtomicUsize::new(0);
++
++/// Accounts for the texture that a display object with filters or `cacheAsBitmap` is kept in, for
++/// as long as this value exists.
++#[derive(Debug)]
++pub struct CacheMemory(usize);
++
++impl CacheMemory {
++    pub fn new(width: u32, height: u32) -> Self {
++        let bytes = width as usize * height as usize * 4;
++        CACHES.fetch_add(bytes, Ordering::Relaxed);
++        Self(bytes)
++    }
++}
++
++impl Drop for CacheMemory {
++    fn drop(&mut self) {
++        CACHES.fetch_sub(self.0, Ordering::Relaxed);
++    }
++}
++
++/// Approximate bytes used by the textures that display objects are cached in.
++pub fn cache_bytes() -> usize {
++    CACHES.load(Ordering::Relaxed)
 +}
 diff --git a/core/src/lib.rs b/core/src/lib.rs
 index 25758f83..4f5d781f 100644
@@ -2171,7 +2373,7 @@ index 432b31c3..57573746 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..da45b712 100644
+index 2ff44500..a7985488 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -7,7 +7,8 @@ use crate::avm1::Value;
@@ -2231,7 +2433,7 @@ index 2ff44500..da45b712 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2436,252 @@ impl Player {
+@@ -2422,11 +2436,258 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -2406,36 +2608,31 @@ index 2ff44500..da45b712 100644
 +
 +    /// Whether an object of exactly this class is on the stage, in one of the layers close to it.
 +    pub fn is_on_stage(&mut self, class_name: &str) -> bool {
-+        use crate::avm2::object::TObject as _;
-+
-+        const MAX_DEPTH: usize = 3;
-+
-+        self.mutate_with_update_context(|context| {
-+            let mc = context.gc_context;
-+            let mut pending = vec![(DisplayObject::from(context.stage), 0)];
-+            while let Some((parent, depth)) = pending.pop() {
-+                let Some(container) = parent.as_container() else {
-+                    continue;
-+                };
-+                for child in container.iter_render_list() {
-+                    if child.object2().is_some_and(|object| {
-+                        let class = Avm2Object::from(object).instance_class();
-+                        is_class_named(mc, class, class_name)
-+                    }) {
-+                        return true;
-+                    }
-+                    if depth < MAX_DEPTH {
-+                        pending.push((child, depth + 1));
-+                    }
-+                }
-+            }
-+            false
-+        })
++        self.mutate_with_update_context(|context| find_on_stage(context, class_name).is_some())
 +    }
 +
-+    /// The top and bottom, in stage pixels, of what shows of the tallest visible object whose class
-+    /// derives from `base_class`. Classes implementing the interface `except` are skipped.
-+    pub fn tallest_object(&mut self, base_class: &str, except: &str) -> Option<(f64, f64)> {
++    /// Moves the first child of the object of class `class_name`, if it's on the stage, to `y` pixels
++    /// from its top.
++    pub fn move_first_child(&mut self, class_name: &str, y: f64) {
++        self.mutate_with_update_context(|context| {
++            let child = find_on_stage(context, class_name)
++                .and_then(|object| object.as_container())
++                .and_then(|container| container.child_by_index(0));
++            if let Some(child) = child {
++                child.set_y(Twips::from_pixels(y));
++            }
++        });
++    }
++
++    /// Looks at the visible objects whose class derives from `base_class`: the windows of the content.
++    /// Those of classes implementing the interface `except` are only checked for whether they are
++    /// opening. A window is full-screen if what shows of it is at least `full_width` stage pixels wide.
++    pub fn survey_windows(
++        &mut self,
++        base_class: &str,
++        except: &str,
++        full_width: f64,
++    ) -> WindowSurvey {
 +        use crate::avm2::object::TObject as _;
 +
 +        /// Windows sit in layers close to the stage; don't walk through everything inside them.
@@ -2443,7 +2640,7 @@ index 2ff44500..da45b712 100644
 +
 +        self.mutate_with_update_context(|context| {
 +            let mc = context.gc_context;
-+            let mut tallest: Option<(f64, f64)> = None;
++            let mut survey = WindowSurvey::default();
 +            let mut pending = vec![(DisplayObject::from(context.stage), 0)];
 +            while let Some((parent, depth)) = pending.pop() {
 +                let Some(container) = parent.as_container() else {
@@ -2463,6 +2660,11 @@ index 2ff44500..da45b712 100644
 +                        }
 +                        continue;
 +                    }
++                    survey.opening |= child.as_container().is_some_and(|window| {
++                        let mut parts = window.iter_render_list();
++                        parts
++                            .any(|part| part.base().color_transform().a_multiply < swf::Fixed8::ONE)
++                    });
 +                    if class.is_some_and(|class| {
 +                        let mut interfaces = class.all_interfaces().iter();
 +                        interfaces.any(|class| is_class_named(mc, *class, except))
@@ -2470,22 +2672,28 @@ index 2ff44500..da45b712 100644
 +                        continue;
 +                    }
 +                    let bounds = visible_bounds(child, &child.local_to_global_matrix());
-+                    if bounds.is_valid() {
-+                        let (top, bottom) = (bounds.y_min.to_pixels(), bounds.y_max.to_pixels());
-+                        if tallest.is_none_or(|(y_min, y_max)| bottom - top > y_max - y_min) {
-+                            tallest = Some((top, bottom));
-+                        }
++                    if !bounds.is_valid() {
++                        continue;
++                    }
++                    if bounds.width().to_pixels() >= full_width {
++                        survey.full_screen = true;
++                        continue;
++                    }
++                    let (top, bottom) = (bounds.y_min.to_pixels(), bounds.y_max.to_pixels());
++                    let tallest = survey.tallest;
++                    if tallest.is_none_or(|(y_min, y_max)| bottom - top > y_max - y_min) {
++                        survey.tallest = Some((top, bottom));
 +                    }
 +                }
 +            }
-+            tallest
++            survey
 +        })
 +    }
 +
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3382,15 @@ impl PlayerBuilder {
+@@ -3127,6 +3388,15 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -2501,7 +2709,7 @@ index 2ff44500..da45b712 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3643,619 @@ mod frame_pacing_tests {
+@@ -3379,3 +3649,688 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -2511,6 +2719,47 @@ index 2ff44500..da45b712 100644
 +    // Most classes differ in the last part, so avoid building the whole name for them.
 +    name.ends_with(&*class.local_name().to_utf8_lossy())
 +        && class.to_qualified_name(mc).to_utf8_lossy() == name
++}
++
++/// What [`Player::survey_windows`] found.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct WindowSurvey {
++    /// The top and bottom, in stage pixels, of what shows of the tallest window.
++    pub tallest: Option<(f64, f64)>,
++    /// Whether there is a window that is meant to cover the whole stage. It doesn't count as tall.
++    pub full_screen: bool,
++    /// Whether some window is still fading in or out: its size isn't final yet.
++    pub opening: bool,
++}
++
++/// An object on the stage whose class is `class_name`, in one of the layers closest to it.
++fn find_on_stage<'gc>(
++    context: &mut UpdateContext<'gc>,
++    class_name: &str,
++) -> Option<DisplayObject<'gc>> {
++    use crate::avm2::object::TObject as _;
++
++    const MAX_DEPTH: usize = 3;
++
++    let mc = context.gc_context;
++    let mut pending = vec![(DisplayObject::from(context.stage), 0)];
++    while let Some((parent, depth)) = pending.pop() {
++        let Some(container) = parent.as_container() else {
++            continue;
++        };
++        for child in container.iter_render_list() {
++            if child.object2().is_some_and(|object| {
++                let class = Avm2Object::from(object).instance_class();
++                is_class_named(mc, class, class_name)
++            }) {
++                return Some(child);
++            }
++            if depth < MAX_DEPTH {
++                pending.push((child, depth + 1));
++            }
++        }
++    }
++    None
 +}
 +
 +/// The bounds of an object as seen on screen: unlike `DisplayObject::world_bounds`, whatever is
@@ -2787,7 +3036,12 @@ index 2ff44500..da45b712 100644
 +
 +        let player = PlayerBuilder::new().build();
 +        let mut player = player.lock().unwrap();
-+        assert_eq!(player.tallest_object(WINDOW, EXCEPT), None);
++        let survey = |player: &mut Player, except, full_width| {
++            let survey = player.survey_windows(WINDOW, except, full_width);
++            (survey.tallest, survey.full_screen, survey.opening)
++        };
++        let nothing = (None, false, false);
++        assert_eq!(survey(&mut player, EXCEPT, 20.0), nothing);
 +
 +        player.mutate_with_update_context(|context| {
 +            let domain = context.avm2.stage_domain();
@@ -2813,16 +3067,39 @@ index 2ff44500..da45b712 100644
 +            let mut stage = act.context.stage;
 +            stage.insert_at_index(act.context, layer, 0);
 +        });
-+        assert_eq!(player.tallest_object(WINDOW, "none"), Some((-60.0, 687.0)));
++        let tall = (Some((-60.0, 687.0)), false, false);
++        assert_eq!(survey(&mut player, "none", 20.0), tall);
++        // The window is 10 pixels wide.
++        assert_eq!(survey(&mut player, "none", 10.0), (None, true, false));
 +        assert!(player.is_on_stage(WINDOW));
 +        assert!(!player.is_on_stage("flash.display::Loader"));
-+        assert_eq!(player.tallest_object(WINDOW, EXCEPT), None);
++        assert_eq!(survey(&mut player, EXCEPT, 20.0), nothing);
++
++        // While a part of it is fading in, the window is opening.
++        let fade = |player: &mut Player, alpha| {
++            player.mutate_with_update_context(|context| {
++                let layer = context.stage.child_by_index(0).unwrap();
++                let window = layer.as_container().unwrap().child_by_index(0).unwrap();
++                let list = window.as_container().unwrap().child_by_index(1).unwrap();
++                list.set_alpha(alpha);
++            });
++        };
++        fade(&mut player, 0.5);
++        assert_eq!(survey(&mut player, "none", 20.0), (tall.0, false, true));
++        assert_eq!(survey(&mut player, EXCEPT, 20.0), (None, false, true));
++        fade(&mut player, 1.0);
++        assert_eq!(survey(&mut player, "none", 20.0), tall);
++
++        player.move_first_child(WINDOW, 28.0);
++        assert_eq!(survey(&mut player, "none", 20.0).0, Some((-60.0, 715.0)));
++        player.move_first_child("flash.display::Loader", 90.0);
++        assert_eq!(survey(&mut player, "none", 20.0).0, Some((-60.0, 715.0)));
 +
 +        player.mutate_with_update_context(|context| {
 +            let layer = context.stage.child_by_index(0).unwrap();
 +            layer.set_visible(context, false);
 +        });
-+        assert_eq!(player.tallest_object(WINDOW, "none"), None);
++        assert_eq!(survey(&mut player, "none", 20.0), nothing);
 +    }
 +
 +    mod weak_references {
@@ -3253,10 +3530,48 @@ index 633fc1f0..7e830ea5 100644
                          self.flv_script_tag(context, script_data, tag_needs_preloading);
                      }
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 3846b637..96f28435 100644
+index 3846b637..148237a7 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
-@@ -1270,6 +1270,7 @@ pub struct ActiveFrame {
+@@ -79,6 +79,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
+     viewport_scale_factor: f64,
+     texture_pool: TexturePool,
+     offscreen_texture_pool: TexturePool,
++    frames_since_trim: u32,
+     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
+     chunk_buffers: ChunkBuffers,
+     active_frame: ActiveFrame,
+@@ -276,6 +277,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+             viewport_scale_factor: 1.0,
+             texture_pool: TexturePool::new(),
+             offscreen_texture_pool: TexturePool::new(),
++            frames_since_trim: 0,
+             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
+             chunk_buffers,
+             active_frame,
+@@ -425,6 +427,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+     }
+ }
+ 
++/// Long enough for effects that come and go to keep reusing their textures.
++const FRAMES_PER_TRIM: u32 = 30;
++
+ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
+         // Avoid panics from creating 0-sized framebuffers.
+@@ -670,6 +675,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+         self.active_frame
+             .submit_for_target(&self.descriptors, &self.target, frame_output);
+         self.offscreen_texture_pool = TexturePool::new();
++        self.frames_since_trim += 1;
++        if self.frames_since_trim >= FRAMES_PER_TRIM {
++            self.frames_since_trim = 0;
++            self.texture_pool.trim();
++        }
+         self.profiler
+             .end_frame()
+             .expect("Frame should end successfully");
+@@ -1270,6 +1280,7 @@ pub struct ActiveFrame {
      pub staging_belt: wgpu::util::StagingBelt,
      pub command_encoder: wgpu::CommandEncoder,
      draws_since_flush: u32,
@@ -3264,7 +3579,7 @@ index 3846b637..96f28435 100644
  }
  
  impl ActiveFrame {
-@@ -1282,15 +1283,26 @@ impl ActiveFrame {
+@@ -1282,15 +1293,26 @@ impl ActiveFrame {
                  .create_command_encoder(&Default::default()),
              staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 65536),
              draws_since_flush: 0,
@@ -3291,7 +3606,7 @@ index 3846b637..96f28435 100644
          self.draws_since_flush = 0;
          self.staging_belt.finish();
          let draw_encoder = std::mem::replace(
-@@ -1306,10 +1318,14 @@ impl ActiveFrame {
+@@ -1306,10 +1328,14 @@ impl ActiveFrame {
              frame,
          );
          self.staging_belt.recall();
@@ -3306,7 +3621,7 @@ index 3846b637..96f28435 100644
          self.draws_since_flush = 0;
          self.staging_belt.finish();
          let draw_encoder = std::mem::replace(
-@@ -1320,6 +1336,7 @@ impl ActiveFrame {
+@@ -1320,6 +1346,7 @@ impl ActiveFrame {
          );
          let index = descriptors.queue.submit(Some(draw_encoder.finish()));
          self.staging_belt.recall();
@@ -3314,11 +3629,141 @@ index 3846b637..96f28435 100644
          index
      }
  
+diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
+index 42398450..57462cdd 100644
+--- a/render/wgpu/src/buffer_pool.rs
++++ b/render/wgpu/src/buffer_pool.rs
+@@ -3,14 +3,45 @@ use crate::globals::Globals;
+ use fnv::FnvHashMap;
+ use std::fmt::{Debug, Formatter};
+ use std::ops::Deref;
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, Weak};
+ 
+ type PoolInner<T> = Mutex<Vec<T>>;
+ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> Type>;
+ 
++static POOLED_BYTES: AtomicUsize = AtomicUsize::new(0);
++static POOLED_PEAK: AtomicUsize = AtomicUsize::new(0);
++
++/// The most bytes that pooled textures took since the last call.
++pub fn take_pooled_texture_peak() -> usize {
++    POOLED_PEAK.swap(POOLED_BYTES.load(Ordering::Relaxed), Ordering::Relaxed)
++}
++
++/// Accounts for the memory of a pooled texture for as long as this value exists.
++#[derive(Debug, PartialEq)]
++pub struct PooledMemory(usize);
++
++impl PooledMemory {
++    fn new(size: wgpu::Extent3d, format: wgpu::TextureFormat, sample_count: u32) -> Self {
++        let pixels = size.width as usize * size.height as usize * sample_count as usize;
++        let bytes = pixels * format.block_copy_size(None).unwrap_or(4) as usize;
++        let total = POOLED_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
++        POOLED_PEAK.fetch_max(total, Ordering::Relaxed);
++        Self(bytes)
++    }
++}
++
++impl Drop for PooledMemory {
++    fn drop(&mut self) {
++        POOLED_BYTES.fetch_sub(self.0, Ordering::Relaxed);
++    }
++}
++
++pub type PooledTexture = (wgpu::Texture, wgpu::TextureView, PooledMemory);
++
+ #[derive(Debug, Default)]
+ pub struct TexturePool {
+-    pools: FnvHashMap<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
++    pools: FnvHashMap<TextureKey, BufferPool<PooledTexture, AlwaysCompatible>>,
+     globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
+ }
+ 
+@@ -26,7 +57,7 @@ impl TexturePool {
+         usage: wgpu::TextureUsages,
+         format: wgpu::TextureFormat,
+         sample_count: u32,
+-    ) -> PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible> {
++    ) -> PoolEntry<PooledTexture, AlwaysCompatible> {
+         let key = TextureKey {
+             size,
+             usage,
+@@ -54,12 +85,20 @@ impl TexturePool {
+                     usage,
+                 });
+                 let view = texture.create_view(&Default::default());
+-                (texture, view)
++                (texture, view, PooledMemory::new(size, format, sample_count))
+             }))
+         });
+         pool.take(descriptors, AlwaysCompatible)
+     }
+ 
++    /// Frees the textures that went unused since the last call. Every blend takes a texture of the
++    /// size of the viewport, so a single busy frame would otherwise hold on to a lot of memory.
++    pub fn trim(&mut self) {
++        for pool in self.pools.values() {
++            pool.trim();
++        }
++    }
++
+     pub fn get_globals(
+         &mut self,
+         descriptors: &Descriptors,
+@@ -123,6 +162,9 @@ impl BufferDescription for AlwaysCompatible {
+ pub struct BufferPool<Type, Description: BufferDescription> {
+     available: Arc<PoolInner<(Type, Description)>>,
+     constructor: Constructor<Type, Description>,
++
++    /// The fewest items that were left available at any moment since the last `trim`.
++    spare: AtomicUsize,
+ }
+ 
+ impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Description> {
+@@ -136,9 +178,21 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+         Self {
+             available: Arc::new(Mutex::new(vec![])),
+             constructor,
++            spare: AtomicUsize::new(usize::MAX),
+         }
+     }
+ 
++    /// Drops as many items as were never needed since the last call.
++    pub fn trim(&self) {
++        let mut guard = self
++            .available
++            .lock()
++            .expect("Should not be able to lock recursively");
++        let spare = self.spare.load(Ordering::Relaxed).min(guard.len());
++        guard.drain(..spare);
++        self.spare.store(guard.len(), Ordering::Relaxed);
++    }
++
+     pub fn take(
+         &self,
+         descriptors: &Descriptors,
+@@ -167,6 +221,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+             let item = (self.constructor)(descriptors, &description);
+             (item, description)
+         };
++        self.spare.fetch_min(guard.len(), Ordering::Relaxed);
+         PoolEntry {
+             item: Some(item),
+             description: used_description,
 diff --git a/render/wgpu/src/lib.rs b/render/wgpu/src/lib.rs
-index b6fc744b..cf624579 100644
+index b6fc744b..ec4fdda3 100644
 --- a/render/wgpu/src/lib.rs
 +++ b/render/wgpu/src/lib.rs
-@@ -17,6 +17,7 @@ use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex}
+@@ -3,6 +3,7 @@
+ 
+ use crate::backend::ActiveFrame;
+ use crate::bitmaps::BitmapSamplers;
++pub use crate::buffer_pool::take_pooled_texture_peak;
+ use crate::buffer_pool::{BufferPool, PoolEntry};
+ use crate::mesh::BitmapBinds;
+ use crate::pipelines::Pipelines;
+@@ -17,6 +18,7 @@ use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex}
  use std::any::Any;
  use std::cell::{Cell, OnceCell};
  use std::sync::Arc;
@@ -3326,7 +3771,7 @@ index b6fc744b..cf624579 100644
  use swf::GradientSpread;
  pub use wgpu;
  pub use wgpu_profiler;
-@@ -266,6 +267,30 @@ pub struct Texture {
+@@ -266,6 +268,30 @@ pub struct Texture {
      copy_count: Cell<u8>,
  }
  
@@ -3357,7 +3802,7 @@ index b6fc744b..cf624579 100644
  impl Texture {
      pub fn bind_group(
          &self,
-@@ -276,6 +301,7 @@ impl Texture {
+@@ -276,6 +302,7 @@ impl Texture {
          handle: BitmapHandle,
          samplers: &BitmapSamplers,
      ) -> &BitmapBinds {
@@ -3365,6 +3810,44 @@ index b6fc744b..cf624579 100644
          let bind = match (repeating, smoothed) {
              (true, true) => &self.repeating_linear,
              (true, false) => &self.repeating_nearest,
+diff --git a/render/wgpu/src/surface/target.rs b/render/wgpu/src/surface/target.rs
+index 5082d739..1bd80f02 100644
+--- a/render/wgpu/src/surface/target.rs
++++ b/render/wgpu/src/surface/target.rs
+@@ -1,5 +1,5 @@
+ use crate::backend::RenderTargetMode;
+-use crate::buffer_pool::{AlwaysCompatible, PoolEntry, TexturePool};
++use crate::buffer_pool::{AlwaysCompatible, PoolEntry, PooledTexture, TexturePool};
+ use crate::descriptors::Descriptors;
+ use crate::globals::Globals;
+ use crate::utils::run_copy_pipeline;
+@@ -65,7 +65,7 @@ pub struct FrameBuffer {
+ /// (when rendering to the main screen), or rendering to a non-pooled `Texture`
+ /// (when doing an offscreen render to a BitmapData texture)
+ pub enum PoolOrArcTexture {
+-    Pool(PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>),
++    Pool(PoolEntry<PooledTexture, AlwaysCompatible>),
+     Manual((wgpu::Texture, wgpu::TextureView)),
+ }
+ 
+@@ -136,7 +136,7 @@ impl FrameBuffer {
+ 
+ #[derive(Debug)]
+ pub struct BlendBuffer {
+-    texture: PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>,
++    texture: PoolEntry<PooledTexture, AlwaysCompatible>,
+ }
+ 
+ impl BlendBuffer {
+@@ -163,7 +163,7 @@ impl BlendBuffer {
+ 
+ #[derive(Debug)]
+ pub struct StencilBuffer {
+-    texture: PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>,
++    texture: PoolEntry<PooledTexture, AlwaysCompatible>,
+ }
+ 
+ impl StencilBuffer {
 diff --git a/render/wgpu/src/utils.rs b/render/wgpu/src/utils.rs
 index 52b14a46..75f00d80 100644
 --- a/render/wgpu/src/utils.rs

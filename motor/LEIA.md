@@ -11,7 +11,12 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
   `unloadAndStop` (antes a biblioteca do Ruffle os prendia para sempre);
 - o carregamento de uma imagem é encerrado ao terminar (antes o Ruffle guardava cada imagem carregada por AS3
   para sempre);
-- `Player::tallest_object` mede a maior janela visível, para o app da 2.0 afastar a tela quando ela não cabe;
+- `Player::survey_windows` mede as janelas visíveis, para o app da 2.0 afastar a tela quando uma não cabe, e diz se
+  alguma é de tela cheia (essas são cortadas de propósito) ou ainda está abrindo (o palco não pode mudar nessa hora,
+  ou o jogo a centraliza pela medida errada: era o Ninja Exam fora do lugar depois da luta);
+- `Player::move_first_child` desce o fundo do "Infinite Illusion", que tem o título desenhado nele;
+- `Array.sortOn` põe no fim o que não é objeto, como no Flash: antes dava erro, e a janela de juntar runas, que
+  completa a lista com `""`, não abria direito;
 - `Player::is_on_stage` diz se uma tela do jogo está aberta: na luta o app aproxima a imagem, para tirar as faixas dos lados;
 - os vídeos FLV em H.264 informam o instante de cada quadro ao decodificador, que é o do iPhone
   (`nativo/src/video.rs`), e funcionam mesmo sem os metadados no começo do arquivo;
@@ -28,6 +33,9 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - depois de uma coleta que liberou pouco, a próxima demora mais, a não ser que a memória esteja no fim
   (`full_gc_backoff`);
 - `Player::orphan_classes` diz de que tipo elas são, para o registro do app;
+- as imagens temporárias do desenho são soltas quando sobram (`TexturePool::trim`): cada efeito de luz ou transparência
+  usa uma do tamanho da tela, e o Ruffle guardava todas as de um quadro cheio até a tela mudar de tamanho;
+- `take_pooled_texture_peak` mede essas imagens, e `heap::cache_bytes` as dos objetos com filtro, para o registro do app;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.
 

@@ -3,8 +3,11 @@
 O Ruffle roda dentro do app, sem navegador.
 
 - `nativo/src/arquivos.rs`: publicação do site e arquivos guardados no app (Application Support).
+  "Reparar cliente" confere o sha256 do que está no aparelho e baixa de novo só o que estiver danificado; o jogo
+  só confere ao baixar, porque conferir a cada leitura o deixaria mais lento.
 - `nativo/src/conta.rs`: login e túnel, como o launcher do computador. A senha fica só na memória.
 - `nativo/src/jogo.rs`: o jogo no Ruffle. `nativo/src/lib.rs`: funções que o Swift chama.
+- `nativo/src/nitidez.rs`: com quantos pontos desenhar, conforme a memória livre e a fluidez.
 - `AppNativo/`: telas, toque, teclado, som e medição.
 
 O motor é o Ruffle `nightly-2026-12-17` com `motor/memoria.patch`, em `nativo/ruffle` (fora do git).

@@ -2,6 +2,7 @@
 
 use crate::arquivos::{ORIGEM, Publicacao};
 use crate::conta::{Conexao, Sessao, tunel};
+use crate::nitidez::Nitidez;
 use async_channel::{Receiver, Sender};
 use futures::executor::{LocalPool, LocalSpawner};
 use futures::task::LocalSpawnExt;
@@ -285,6 +286,8 @@ pub struct Jogo {
     /// O app está em segundo plano, onde o iOS não deixa desenhar.
     de_fundo: bool,
     tamanho: Tamanho,
+    /// Quantos pontos desenhar, conforme a memória e a fluidez.
+    nitidez: Nitidez,
     /// Quanto o palco está maior que `tamanho`, para caber uma janela alta, ou menor, na luta.
     afastado: f64,
     pub em_luta: bool,
@@ -292,6 +295,8 @@ pub struct Jogo {
     acumulo: Instant,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
     proposta: f64,
+    /// Desde quando a mudança do palco espera uma janela terminar de abrir.
+    esperando: Option<Instant>,
     voltas: u32,
 }
 
@@ -301,6 +306,14 @@ const TELA_CHEIA: &str = "com.tencent.morefun.naruto.plugin.ui.box::IFullScreenB
 /// A tela de luta, que o jogo não deixa passar desta largura: o que sobra vira faixa dos lados.
 const LUTA: &str = "com.tencent.morefun.naruto.plugin.battle.view::BattleView";
 const LARGURA_DA_LUTA: f64 = 1300.0;
+/// Largura do fundo das janelas de tela cheia do jogo, que têm 900 de altura e são cortadas em cima e
+/// embaixo de propósito: afastar a tela para caberem só criaria faixas dos lados.
+const LARGURA_DE_TELA_CHEIA: f64 = 1400.0;
+const ALTURA_DE_TELA_CHEIA: f64 = 900.0;
+/// A tela "Infinite Illusion", com o título desenhado no fundo, e quanto descer o fundo para o título não
+/// ser cortado. Mais que isso, o botão de desafio cobriria o bônus do dia.
+const ILUSAO: &str = "com.tencent.morefun.naruto.plugin.idol.view::IdolMainView";
+const DESCIDA_DA_ILUSAO: f64 = 28.0;
 /// Altura mínima do palco para o jogo não cortar nada.
 const ALTURA_MINIMA: f64 = 600.0;
 /// A tela de carregamento, que cobre tudo ao trocar de mapa.
@@ -319,6 +332,8 @@ const ALTURA_MAXIMA: f64 = 800.0;
 const FOLGA_MAXIMA: f64 = 80.0;
 /// De quantos em quantos quadros da tela procurar janelas altas.
 const INTERVALO_DAS_JANELAS: u32 = 30;
+/// Uma janela leva menos que isto para abrir; se parece levar mais, é que tem algo sempre transparente.
+const ABERTURA_MAXIMA: Duration = Duration::from_secs(3);
 /// De quanto em quanto tempo conferir se a imagem nítida deixa o jogo lento.
 const INTERVALO_DO_RITMO: Duration = Duration::from_secs(5);
 
@@ -329,10 +344,15 @@ fn altura_para(atual: f64, (topo, fundo): (f64, f64)) -> f64 {
     centralizada.clamp(janela, janela + FOLGA_MAXIMA).min(ALTURA_MAXIMA)
 }
 
-/// Altura do palco na luta: com a mesma proporção da tela, a que dá a maior largura que o jogo aceita.
-fn altura_da_luta(largura: u32, altura: u32) -> f64 {
+/// Altura do palco que, com a mesma proporção da tela, faz a largura não passar de `maxima`.
+fn altura_com_largura(maxima: f64, largura: u32, altura: u32) -> f64 {
     let (largura, altura) = (f64::from(largura), f64::from(altura));
-    (altura * LARGURA_DA_LUTA / largura).max(ALTURA_MINIMA).min(altura)
+    (altura * maxima / largura).max(ALTURA_MINIMA).min(altura)
+}
+
+/// Quanto descer o fundo da `ILUSAO`: só até onde ele sobra em cima.
+fn descida_da_ilusao(altura: f64) -> f64 {
+    DESCIDA_DA_ILUSAO.min((ALTURA_DE_TELA_CHEIA - altura) / 2.0).max(0.0)
 }
 
 /// Quanta memória o iOS ainda deixa o app usar; `None` onde não há esse limite.
@@ -347,6 +367,10 @@ fn memoria_livre() -> Option<usize> {
     }
     #[cfg(not(target_os = "ios"))]
     None
+}
+
+fn livre_agora() -> usize {
+    memoria_livre().unwrap_or(usize::MAX)
 }
 
 /// O jogo tem 30 quadros por segundo. Só conta como lento quando o culpado é o desenho, e não a lógica.
@@ -423,7 +447,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, afastado: 1.0, em_luta: false, carregando: false, acumulo: Instant::now(), proposta: 0.0, voltas: 0 }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, carregando: false, acumulo: Instant::now(), proposta: 0.0, esperando: None, voltas: 0 }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -436,6 +460,9 @@ impl Jogo {
         if !self.de_fundo && self.voltas.is_multiple_of(INTERVALO_DA_LUTA) {
             self.ajustar_a_luta();
             self.limpar_na_troca_de_tela();
+            if self.nitidez.conferir_memoria(livre_agora(), Instant::now()) {
+                self.mudar_nitidez("pouca memória");
+            }
         }
         if !self.de_fundo && self.voltas.is_multiple_of(INTERVALO_DAS_JANELAS) {
             self.enquadrar();
@@ -444,7 +471,7 @@ impl Jogo {
             if self.acumulo.elapsed() >= INTERVALO_DO_ACUMULO {
                 self.anotar_acumulo();
             }
-            let livre = memoria_livre().unwrap_or(usize::MAX);
+            let livre = livre_agora();
             let mut player = self.player.lock().unwrap();
             player.defer_full_collections(livre > RESERVA);
             player.set_memory_is_short(livre < POR_UM_FIO);
@@ -485,12 +512,24 @@ impl Jogo {
         let (inicio, quadros, logica, desenho) = self.ritmo;
         let feitos = (self.quadros - quadros) as u32;
         let (logica, desenho) = (self.logica - logica, self.desenho - desenho);
-        if ficou_lento(inicio.elapsed(), feitos, logica, desenho) && self.tamanho.pontos > self.tamanho.altura {
-            let menos = self.tamanho.pontos * 3 / 4;
-            self.tamanho.pontos = if menos > self.tamanho.altura { menos } else { 0 };
-            self.aplicar_tamanho();
+        if ficou_lento(inicio.elapsed(), feitos, logica, desenho) && self.nitidez.atrasou() {
+            self.mudar_nitidez("desenho lento");
         }
         self.recomecar_ritmo();
+    }
+
+    /// Passa a desenhar com os pontos que `nitidez` escolheu, e anota o porquê no relatório.
+    fn mudar_nitidez(&mut self, motivo: &str) {
+        let (antes, agora) = (self.tamanho.pontos, self.nitidez.pontos());
+        tracing::warn!("Nitidez: de {antes} para {agora} pontos ({motivo}, {} MB livres)", livre_agora() >> 20);
+        self.tamanho.pontos = agora;
+        self.aplicar_tamanho();
+    }
+
+    fn subir_nitidez(&mut self) {
+        if self.nitidez.trocou_de_tela(livre_agora(), Instant::now()) {
+            self.mudar_nitidez("sobra memória");
+        }
     }
 
     /// Altura desenhada agora, em pontos reais; 0 sem a imagem nítida.
@@ -501,6 +540,7 @@ impl Jogo {
     pub fn redimensionar(&mut self, tamanho: Tamanho) {
         let mudou = (tamanho.largura, tamanho.altura) != (self.tamanho.largura, self.tamanho.altura);
         self.tamanho = tamanho;
+        self.nitidez = Nitidez::nova(tamanho.pontos, tamanho.altura);
         if mudou {
             self.afastado = self.altura_normal() / f64::from(tamanho.altura);
         }
@@ -510,7 +550,7 @@ impl Jogo {
     /// Altura do palco sem nenhuma janela alta aberta.
     fn altura_normal(&self) -> f64 {
         if self.em_luta {
-            altura_da_luta(self.tamanho.largura, self.tamanho.altura)
+            altura_com_largura(LARGURA_DA_LUTA, self.tamanho.largura, self.tamanho.altura)
         } else {
             f64::from(self.tamanho.altura)
         }
@@ -519,12 +559,16 @@ impl Jogo {
     /// A luta ocupa a tela toda, sem as faixas dos lados.
     fn ajustar_a_luta(&mut self) {
         let em_luta = self.player.lock().unwrap().is_on_stage(LUTA);
-        if em_luta != self.em_luta {
+        if em_luta != self.em_luta && !self.janela_abrindo() {
             self.em_luta = em_luta;
             self.proposta = 0.0;
             self.afastado = self.altura_normal() / f64::from(self.tamanho.altura);
             self.aplicar_tamanho();
             self.player.lock().unwrap().collect_at_good_moment();
+            // As lutas são o que mais gasta: não é hora de subir ao entrar em uma.
+            if !em_luta {
+                self.subir_nitidez();
+            }
         }
     }
 
@@ -535,6 +579,8 @@ impl Jogo {
         if carregando != self.carregando {
             self.carregando = carregando;
             player.collect_at_good_moment();
+            drop(player);
+            self.subir_nitidez();
         }
     }
 
@@ -556,20 +602,38 @@ impl Jogo {
     fn enquadrar(&mut self) {
         let base = self.altura_normal();
         let atual = f64::from(self.tamanho.altura) * self.afastado;
-        let janela = self.player.lock().unwrap().tallest_object(JANELA, TELA_CHEIA);
-        let altura = match janela {
+        let janelas = self.player.lock().unwrap().survey_windows(JANELA, TELA_CHEIA, LARGURA_DE_TELA_CHEIA - 1.0);
+        let altura = match janelas.tallest {
             Some((topo, fundo)) if fundo - topo > base && fundo > 0.0 && topo < atual => {
                 // Com a janela aberta, o palco só cresce, para a tela não ficar oscilando.
                 altura_para(atual, (topo, fundo)).max(atual)
             }
+            _ if janelas.full_screen => {
+                altura_com_largura(LARGURA_DE_TELA_CHEIA, self.tamanho.largura, self.tamanho.altura).min(base)
+            }
             _ => base,
         };
+        if janelas.full_screen {
+            self.player.lock().unwrap().move_first_child(ILUSAO, descida_da_ilusao(altura));
+        }
         let repetida = (altura - self.proposta).abs() < 1.0;
         self.proposta = altura;
-        if repetida && (altura - atual).abs() >= 1.0 {
+        if repetida && (altura - atual).abs() >= 1.0 && !self.janela_abrindo() {
             self.afastado = altura / f64::from(self.tamanho.altura);
             self.aplicar_tamanho();
         }
+    }
+
+    /// O jogo abre a janela pequena e a faz crescer. Quando o palco muda de tamanho, ele a centraliza pela
+    /// medida do momento: se ainda está crescendo, ela fica fora do lugar. O palco espera ela terminar.
+    fn janela_abrindo(&mut self) -> bool {
+        let janelas = self.player.lock().unwrap().survey_windows(JANELA, TELA_CHEIA, LARGURA_DE_TELA_CHEIA - 1.0);
+        let espera = janelas.opening
+            && self.esperando.get_or_insert_with(Instant::now).elapsed() < ABERTURA_MAXIMA;
+        if !espera {
+            self.esperando = None;
+        }
+        espera
     }
 
     fn aplicar_tamanho(&mut self) {
@@ -650,14 +714,27 @@ mod tests {
     #[test]
     fn luta_ocupa_a_tela_toda() {
         for (largura, altura) in [(1420, 750), (1626, 750), (1334, 750)] {
-            let afastado = altura_da_luta(largura, altura) / f64::from(altura);
+            let afastado = altura_com_largura(LARGURA_DA_LUTA, largura, altura) / f64::from(altura);
             let d = Tamanho { largura, altura, pontos: 1290 }.dimensoes(afastado);
             let palco = (f64::from(d.width) / d.scale_factor, f64::from(d.height) / d.scale_factor);
             assert!((palco.0 - 1300.0).abs() < 1.0 || palco.1 <= 600.5, "{palco:?}");
             assert_eq!(d.height, 1290);
         }
         // Em telas mais quadradas não há faixas, e o palco não muda.
-        assert_eq!(altura_da_luta(1020, 765), 765.0);
+        assert_eq!(altura_com_largura(LARGURA_DA_LUTA, 1020, 765), 765.0);
+    }
+
+    #[test]
+    fn fundo_de_tela_cheia_nao_deixa_faixas() {
+        // No iPhone do relatório sobravam 57 pontos de cada lado, com o palco afastado para 800.
+        let altura = altura_com_largura(LARGURA_DE_TELA_CHEIA, 1420, 750);
+        assert!((altura * 1420.0 / 750.0 - 1400.0).abs() < 0.01);
+        // O título, que começa a 57 do topo do fundo, aparece inteiro.
+        assert!((900.0 - altura) / 2.0 - descida_da_ilusao(altura) < 57.0);
+        // Telas mais estreitas que o fundo ficam como estão, e o fundo nunca descola do topo.
+        assert_eq!(altura_com_largura(LARGURA_DE_TELA_CHEIA, 1334, 750), 750.0);
+        assert_eq!(descida_da_ilusao(890.0), 5.0);
+        assert_eq!(descida_da_ilusao(1000.0), 0.0);
     }
 
     #[test]
