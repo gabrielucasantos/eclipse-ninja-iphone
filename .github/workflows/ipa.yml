@@ -72,7 +72,7 @@ jobs:
         -Xlinker -rpath -Xlinker @executable_path/Frameworks
         -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation
         -framework Security -framework SystemConfiguration -framework Network -framework AVFoundation -lc++ -lobjc
-      # O motor fica em uma biblioteca separada, que ferramentas/trocar_motor.py substitui sem precisar do Mac.
+      # O motor fica em uma biblioteca separada do app.
       BIBLIOTECA: >-
         -dynamiclib -undefined dynamic_lookup -Wl,-all_load -Wl,-dead_strip -Wl,-S -Wl,-x
         -install_name @rpath/libnativo.dylib -Wl,-exported_symbol,_en_*
