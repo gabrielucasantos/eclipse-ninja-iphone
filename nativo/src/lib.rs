@@ -8,6 +8,7 @@ pub mod conta;
 pub mod esquecidos;
 pub mod jogo;
 pub mod nitidez;
+pub mod pedidos;
 pub mod rede;
 pub mod video;
 
@@ -49,6 +50,8 @@ enum Fase {
 enum Comp {
     #[default]
     Pensando,
+    /// Esperando o jogo mandar o que falta, para esta aba.
+    Pedindo(comp::Aba),
     Falhou(String),
     Pronto(comp::Montagem, HashMap<String, Vec<u8>>),
 }
@@ -463,26 +466,41 @@ pub extern "C" fn en_pico_das_temporarias() -> u64 {
     ruffle_render_wgpu::take_pooled_texture_peak() as u64
 }
 
+/// Tudo o que já foi criado de imagens na placa de vídeo, em bytes, contando o que já foi solto.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_imagens_criadas() -> u64 {
+    ruffle_render_wgpu::created_texture_bytes() as u64
+}
+
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
 /// 2 Vontade e 3 PvP. Pedir outra abandona a conta da anterior.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_montar_comp(aba: i32) {
+    let aba = comp::Aba::nova(aba);
+    com_jogo(|jogo| jogo.pedir(aba == comp::Aba::Pvp));
+    let mut comp = app().comp.lock().unwrap();
+    *comp = (comp.0 + 1, Comp::Pedindo(aba));
+}
+
+/// Faz a conta com o que o jogo já mandou.
+fn montar_comp(aba: comp::Aba) {
     let app = app();
     let pedido = {
         let mut comp = app.comp.lock().unwrap();
-        *comp = (comp.0 + 1, Comp::Pensando);
+        comp.1 = Comp::Pensando;
         comp.0
     };
     let Some((conta, publicacao)) = com_jogo(|jogo| (jogo.conta(), jogo.publicacao.clone())) else {
         app.comp.lock().unwrap().1 = Comp::Falhou("O jogo não está aberto.".into());
         return;
     };
-    let comp::Conta { ninjas, talentos, taticas, ajudas } = &conta;
+    let comp::Conta { ninjas, talentos, taticas, ajudas, ranking, em_luta } = &conta;
     tracing::warn!(
-        "Comp: {} ninjas, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}",
+        "Comp: {} ninjas, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; em luta: {em_luta}",
         ninjas.len(),
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
-        ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count()
+        ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count(),
+        ranking.as_ref().map(Vec::len)
     );
     app.rede.spawn(async move {
         let resultado = async {
@@ -494,7 +512,7 @@ pub extern "C" fn en_montar_comp(aba: i32) {
             let conta = tokio::task::spawn_blocking(move || {
                 let fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
                 let desistiu = || app.comp.lock().unwrap().0 != pedido;
-                comp::montar(&fichas, conta, comp::Aba::nova(aba), &desistiu)
+                comp::montar(&fichas, conta, aba, &desistiu)
             });
             let montagem = conta.await.map_err(|e| e.to_string())??;
             // Sem um desenho a tela mostra só o nome.
@@ -523,11 +541,19 @@ pub extern "C" fn en_montar_comp(aba: i32) {
     });
 }
 
-/// Em JSON: `erro` ou `montagem` e `imagens` (os bytes de cada uma), ou nada enquanto a conta não termina. Devolver com `en_liberar`.
+/// Em JSON: `andamento` enquanto o jogo manda o que falta, `erro`, ou `montagem` e `imagens` (os bytes de cada
+/// uma); nada enquanto a conta não termina. Os pedidos ao jogo só andam aqui. Devolver com `en_liberar`.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_comp() -> *mut c_char {
+    let pedindo = if let Comp::Pedindo(aba) = app().comp.lock().unwrap().1 { Some(aba) } else { None };
+    if let Some(aba) = pedindo {
+        if let Some(andamento) = com_jogo(Jogo::andar_pedidos).flatten() {
+            return devolver(serde_json::json!({ "andamento": andamento }).to_string());
+        }
+        montar_comp(aba);
+    }
     match &app().comp.lock().unwrap().1 {
-        Comp::Pensando => std::ptr::null_mut(),
+        Comp::Pensando | Comp::Pedindo(_) => std::ptr::null_mut(),
         Comp::Falhou(erro) => devolver(serde_json::json!({ "erro": erro }).to_string()),
         Comp::Pronto(montagem, imagens) => {
             devolver(serde_json::json!({ "montagem": montagem, "imagens": imagens }).to_string())

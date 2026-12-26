@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 /// Com menos memória livre que isto, desce um degrau. Eram 1500 MB quando os efeitos de um quadro chegavam a
 /// 560 MB na nitidez máxima; em lotes (`draw_in_chunks`), eles gastam uns 400 MB a menos.
 const APERTADA: usize = 1200 << 20;
-/// Com menos que isto não dá para ir aos poucos: desce tudo de uma vez.
+/// Só com menos que isto desce até o tamanho do palco, em que as letras pequenas do jogo ficam ilegíveis. Na
+/// build 17, esse último degrau devolveu só uns 50 MB.
 const ACABANDO: usize = 800 << 20;
+/// A memória oscila até 900 MB de um segundo para o outro: só conta o que dura este tempo.
+const DURA: Duration = Duration::from_secs(2);
 /// Só volta a subir com esta sobra. Depois dos primeiros minutos, o jogo deixa livres de 1900 a 2900 MB.
 const FOLGADA: usize = 2200 << 20;
 /// Tempo para a memória do degrau anterior ser devolvida, antes de descer outro.
@@ -25,11 +28,33 @@ pub struct Nitidez {
     pontos: u32,
     desceu: Option<Instant>,
     espera: Duration,
+    /// Desde quando a memória está abaixo de cada limite, e acima do de subir.
+    apertada: Option<Instant>,
+    acabando: Option<Instant>,
+    folgada: Option<Instant>,
+}
+
+/// Anota desde quando algo acontece; diz se já dura o bastante.
+fn dura(desde: &mut Option<Instant>, acontece: bool, agora: Instant) -> bool {
+    if !acontece {
+        *desde = None;
+        return false;
+    }
+    agora - *desde.get_or_insert(agora) >= DURA
 }
 
 impl Nitidez {
     pub fn nova(pontos: u32, palco: u32) -> Self {
-        Self { palco, teto: pontos, pontos, desceu: None, espera: PRIMEIRA_ESPERA }
+        Self {
+            palco,
+            teto: pontos,
+            pontos,
+            desceu: None,
+            espera: PRIMEIRA_ESPERA,
+            apertada: None,
+            acabando: None,
+            folgada: None,
+        }
     }
 
     /// Altura a desenhar, em pontos reais; 0 desenha no tamanho do palco.
@@ -44,18 +69,21 @@ impl Nitidez {
 
     /// Confere a memória livre; diz se a nitidez mudou.
     pub fn conferir_memoria(&mut self, livre: usize, agora: Instant) -> bool {
-        if livre >= APERTADA || self.pontos <= self.palco {
+        let apertada = dura(&mut self.apertada, livre < APERTADA, agora);
+        let acabando = dura(&mut self.acabando, livre < ACABANDO, agora);
+        dura(&mut self.folgada, livre >= FOLGADA, agora);
+        if !apertada || self.pontos <= self.palco {
             return false;
         }
-        let acabando = livre < ACABANDO;
-        if !acabando && self.desceu.is_some_and(|antes| agora - antes < ENTRE_DEGRAUS) {
+        let abaixo = self.degrau_abaixo(self.pontos);
+        if abaixo == 0 && !acabando || self.desceu.is_some_and(|antes| agora - antes < ENTRE_DEGRAUS) {
             return false;
         }
         // Outro degrau da mesma descida não conta como nova tentativa.
         if self.desceu.is_some_and(|antes| agora - antes >= self.espera) {
             self.espera = (self.espera * 2).min(MAIOR_ESPERA);
         }
-        self.pontos = if acabando { 0 } else { self.degrau_abaixo(self.pontos) };
+        self.pontos = abaixo;
         self.desceu = Some(agora);
         true
     }
@@ -73,7 +101,8 @@ impl Nitidez {
     /// Numa troca de tela a mudança não se nota: sobe um degrau, se sobra memória. Diz se a nitidez mudou.
     pub fn trocou_de_tela(&mut self, livre: usize, agora: Instant) -> bool {
         let esperou = self.desceu.is_none_or(|antes| agora - antes >= self.espera);
-        if self.pontos >= self.teto || livre < FOLGADA || !esperou {
+        let folgada = dura(&mut self.folgada, livre >= FOLGADA, agora);
+        if self.pontos >= self.teto || !folgada || !esperou {
             return false;
         }
         let mut acima = self.teto;
@@ -102,33 +131,51 @@ mod tests {
         assert_eq!(nitidez.pontos(), 1290);
     }
 
-    #[test]
-    fn desce_aos_poucos_quando_aperta() {
-        let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
-        assert!(nitidez.conferir_memoria(1100 * MB, inicio));
-        assert_eq!(nitidez.pontos(), 967);
-        // A memória do primeiro degrau ainda está sendo devolvida.
-        assert!(!nitidez.conferir_memoria(1100 * MB, inicio + segundos(1)));
-        assert!(nitidez.conferir_memoria(1100 * MB, inicio + segundos(4)));
-        assert_eq!(nitidez.pontos(), 0);
-        assert!(!nitidez.conferir_memoria(100 * MB, inicio + segundos(9)));
+    /// Confere a memória 5 vezes por segundo, de `de` até `ate` segundos; diz quantas vezes mudou.
+    fn passar(nitidez: &mut Nitidez, livre: usize, inicio: Instant, de: u64, ate: u64) -> usize {
+        (de * 5..=ate * 5)
+            .filter(|i| nitidez.conferir_memoria(livre * MB, inicio + Duration::from_millis(i * 200)))
+            .count()
     }
 
     #[test]
-    fn desce_tudo_quando_esta_acabando() {
+    fn um_pico_curto_nao_tira_a_nitidez() {
         let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
-        nitidez.conferir_memoria(1100 * MB, inicio);
-        assert!(nitidez.conferir_memoria(700 * MB, inicio + segundos(1)));
+        for segundo in (0..60).step_by(3) {
+            assert_eq!(passar(&mut nitidez, 700, inicio, segundo, segundo + 1), 0);
+            assert_eq!(passar(&mut nitidez, 1700, inicio, segundo + 2, segundo + 2), 0);
+        }
+        assert_eq!(nitidez.pontos(), 1290);
+    }
+
+    #[test]
+    fn com_pouca_memoria_as_letras_continuam_legiveis() {
+        let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
+        assert_eq!(passar(&mut nitidez, 1100, inicio, 0, 1), 0);
+        assert_eq!(passar(&mut nitidez, 1100, inicio, 2, 600), 1);
+        assert_eq!(nitidez.pontos(), 967);
+    }
+
+    #[test]
+    fn desce_tudo_so_quando_esta_acabando() {
+        let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
+        assert_eq!(passar(&mut nitidez, 700, inicio, 0, 4), 1);
+        assert_eq!(nitidez.pontos(), 967);
+        // A memória do primeiro degrau ainda estava sendo devolvida.
+        assert_eq!(passar(&mut nitidez, 700, inicio, 5, 6), 1);
         assert_eq!(nitidez.pontos(), 0);
     }
 
     #[test]
     fn sobe_um_degrau_por_troca_de_tela_e_so_com_folga() {
         let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
-        nitidez.conferir_memoria(700 * MB, inicio);
+        passar(&mut nitidez, 700, inicio, 0, 6);
+        passar(&mut nitidez, 3500, inicio, 50, 60);
         assert!(!nitidez.trocou_de_tela(3500 * MB, inicio + segundos(60)));
-        assert!(!nitidez.trocou_de_tela(2100 * MB, inicio + segundos(130)));
-        assert!(nitidez.trocou_de_tela(3500 * MB, inicio + segundos(130)));
+        passar(&mut nitidez, 2100, inicio, 120, 129);
+        // A folga acabou de aparecer: pode ser só uma oscilação.
+        assert!(!nitidez.trocou_de_tela(3500 * MB, inicio + segundos(130)));
+        assert!(nitidez.trocou_de_tela(3500 * MB, inicio + segundos(132)));
         assert_eq!(nitidez.pontos(), 967);
         assert!(nitidez.trocou_de_tela(3500 * MB, inicio + segundos(140)));
         assert_eq!(nitidez.pontos(), 1290);
@@ -138,9 +185,12 @@ mod tests {
     #[test]
     fn quem_desce_de_novo_espera_mais_para_subir() {
         let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
-        nitidez.conferir_memoria(700 * MB, inicio);
-        nitidez.trocou_de_tela(3500 * MB, inicio + segundos(130));
-        nitidez.conferir_memoria(1100 * MB, inicio + segundos(200));
+        passar(&mut nitidez, 1100, inicio, 0, 2);
+        passar(&mut nitidez, 3500, inicio, 125, 130);
+        assert!(nitidez.trocou_de_tela(3500 * MB, inicio + segundos(130)));
+        passar(&mut nitidez, 1100, inicio, 198, 200);
+        assert_eq!(nitidez.pontos(), 967);
+        passar(&mut nitidez, 3500, inicio, 390, 400);
         assert!(!nitidez.trocou_de_tela(3500 * MB, inicio + segundos(400)));
         assert!(nitidez.trocou_de_tela(3500 * MB, inicio + segundos(441)));
     }

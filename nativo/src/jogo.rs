@@ -5,6 +5,7 @@ use crate::comp::{Conta, Ninja, Talentos, Tatica, principal};
 use crate::conta::{Conexao, Sessao, tunel};
 use crate::esquecidos;
 use crate::nitidez::Nitidez;
+use crate::pedidos::{Dados, Pedidos};
 use async_channel::{Receiver, Sender};
 use futures::executor::{LocalPool, LocalSpawner};
 use futures::task::LocalSpawnExt;
@@ -36,10 +37,11 @@ use ruffle_render::backend::RenderBackend;
 use ruffle_render::quality::StageQuality;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::Handle;
 use url::{ParseError, Url};
 
@@ -328,6 +330,13 @@ pub struct Jogo {
     ajudas_vistas: Instant,
     /// Um por conta, para as próximas partidas.
     arquivo_das_ajudas: PathBuf,
+    /// O que a melhor comp está pedindo ao servidor.
+    pedidos: Option<Pedidos>,
+    /// Os ninjas que vieram sem atributos na lista do jogo, pelo número de cada um na conta, e quando vieram.
+    detalhes: HashMap<u32, Dados>,
+    pedidos_em: Option<Instant>,
+    /// Os times do ranking, com a data do arquivo.
+    arquivo_do_ranking: PathBuf,
     pub em_luta: bool,
     /// Quando a tela de luta apareceu pela última vez, e se ela está lá agora.
     ultima_luta: Instant,
@@ -335,6 +344,8 @@ pub struct Jogo {
     carregando: bool,
     /// Quantas limpezas de memória inteiras já foram conferidas.
     limpezas: u32,
+    /// Por que os arquivos que o jogo guarda continuavam na memória na última conferência.
+    motivos: String,
     acumulo: Instant,
     paradas: Instant,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
@@ -460,9 +471,9 @@ fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Durati
 }
 
 /// Onde o jogo guarda os ninjas do jogador, e o que ler de cada um.
-const MODELO_DOS_NINJAS: &str = "ninja.model::NinjaModel";
-const LISTA_DOS_NINJAS: &str = "instance.model.list";
-const DADOS_DO_NINJA: [&str; 7] = [
+pub const MODELO_DOS_NINJAS: &str = "ninja.model::NinjaModel";
+pub const LISTA_DOS_NINJAS: &str = "instance.model.list";
+pub const DADOS_DO_NINJA: [&str; 7] = [
     "id",
     "level",
     "detail.attack.value",
@@ -471,9 +482,9 @@ const DADOS_DO_NINJA: [&str; 7] = [
     "secondAwakenItemInfos.curSkillId",
     "assistCardSkillIdAry",
 ];
-/// Os talentos do personagem principal: o jogo só os pede quando abre uma tela que os mostra.
-const MODELO_DOS_TALENTOS: &str = "majorRole.model::TalentSkillManager";
-const DADOS_DOS_TALENTOS: [&str; 7] = [
+/// Os talentos do personagem principal.
+pub const MODELO_DOS_TALENTOS: &str = "majorRole.model::TalentSkillManager";
+pub const DADOS_DOS_TALENTOS: [&str; 7] = [
     "talentPageData.specialGroupData.skillDatas.id",
     "talentPageData.specialGroupData.skillDatas.unlockLevel",
     "talentPageData.normalGroupData.skillDatas.id",
@@ -483,20 +494,23 @@ const DADOS_DOS_TALENTOS: [&str; 7] = [
     "beast",
 ];
 
-/// As táticas do jogador; o 0 é a formação comum.
-const MODELO_DAS_TATICAS: &str = "tactic.model::TacticModel";
-const LISTA_DAS_TATICAS: &str = "singleton.getUniqueModel(0).list";
-const DADOS_DA_TATICA: [&str; 4] = ["level", "positions.type", "positions.addition", "positions.additionPercent"];
-/// As telas que mostram a ajuda ninja, e onde cada uma a guarda: o jogo não a deixa em nenhum outro lugar.
+/// As táticas do jogador; o 1 é a formação comum (`NinjaSourceType.NINJA_SOURCE_TYPE_DEFAULT`).
+pub const MODELO_DAS_TATICAS: &str = "tactic.model::TacticModel";
+pub const LISTA_DAS_TATICAS: &str = "singleton.getUniqueModel(1).list";
+pub const DADOS_DA_TATICA: [&str; 4] = ["level", "positions.type", "positions.addition", "positions.additionPercent"];
+/// As telas que mostram a ajuda ninja, e onde cada uma a guarda: assim o app vê o que mudou por elas.
 const TELAS_DA_AJUDA: [(&str, &str); 2] = [
     ("com.tencent.morefun.naruto.plugin.majorRole.view.talent::TalentPanel", "#ninjaAidItemView.#_data.#ninjaList"),
     ("com.tencent.morefun.naruto.plugin.ninjaAid.view::NinjiaAidView", "#aidContent.#_data.#ninjaList"),
 ];
-const DADOS_DA_AJUDA: [&str; 3] = ["ninjaId", "unlockFlag", "skillInfo.lvl"];
+pub const DADOS_DA_AJUDA: [&str; 3] = ["ninjaId", "unlockFlag", "skillInfo.lvl"];
 const INTERVALO_DA_AJUDA: Duration = Duration::from_secs(2);
+/// Por quanto tempo vale o que o app pediu ao servidor sobre o jogador, e sobre o ranking.
+const VALIDADE_DOS_PEDIDOS: Duration = Duration::from_secs(5 * 60);
+const VALIDADE_DO_RANKING: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Os liberados e o nível de cada um; os números vêm na ordem de `DADOS_DA_AJUDA`.
-fn ajudas_liberadas(lista: &[Vec<Vec<f64>>]) -> Vec<(u32, u32)> {
+pub fn ajudas_liberadas(lista: &[Vec<Vec<f64>>]) -> Vec<(u32, u32)> {
     let ler = |dados: &Vec<Vec<f64>>| {
         let numero = |i: usize| dados[i].first().copied().unwrap_or(0.0);
         (numero(1) > 0.0).then(|| (numero(0) as u32, numero(2).max(1.0) as u32))
@@ -528,6 +542,7 @@ impl Jogo {
         let teclado = Rc::new(Teclado::default());
         let conexao = Arc::new(Conexao::default());
         let arquivo_das_ajudas = publicacao.armazem.ao_lado(&format!("ajuda-ninja-{}.json", sessao.apelido()));
+        let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("ranking-{}.json", sessao.apelido()));
         let mixer = AudioMixer::new(2, crate::AMOSTRAS_POR_SEGUNDO);
         let som = mixer.proxy();
         let base = Url::parse(&format!("{}/", publicacao.base(sessao.uin))).map_err(|e| e.to_string())?;
@@ -575,14 +590,23 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, carregando: false, limpezas: 0, acumulo: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now() }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador. Vazio antes de entrar no mundo.
     pub fn conta(&mut self) -> Conta {
         self.guardar_ajudas();
         let mut player = self.player.lock().unwrap();
-        let lista = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &DADOS_DO_NINJA).unwrap_or_default();
+        let mut lista = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &DADOS_DO_NINJA).unwrap_or_default();
+        let numeros = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &["sequence", "detail.attack.value"]);
+        for (dados, numero) in lista.iter_mut().zip(numeros.unwrap_or_default()) {
+            let valor = |i: usize| numero[i].first().copied().unwrap_or(0.0);
+            if valor(1) <= 0.0
+                && let Some(detalhes) = self.detalhes.get(&(valor(0) as u32))
+            {
+                dados.clone_from(detalhes);
+            }
+        }
         let ninjas: Vec<_> = lista.iter().filter_map(|dados| Ninja::do_jogo(dados)).collect();
         let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
         let mut ler = |lista: &str, dados: &[&str]| {
@@ -601,7 +625,44 @@ impl Jogo {
             nomes.into_iter().zip(&dados).filter_map(|(nome, dados)| Tatica::do_jogo(nome, dados)).collect()
         });
         drop(player);
-        Conta { ninjas, talentos, taticas, ajudas: self.ajudas.clone().or_else(|| self.ajudas_guardadas()) }
+        let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
+        Conta { ninjas, talentos, taticas, ajudas, ranking: self.ranking_guardado(), em_luta: self.em_luta }
+    }
+
+    /// Começa a pedir ao servidor o que falta para a melhor comp. Continua em `andar_pedidos`.
+    pub fn pedir(&mut self, com_ranking: bool) {
+        let vale = self.pedidos_em.is_some_and(|quando| quando.elapsed() < VALIDADE_DOS_PEDIDOS);
+        self.pedidos = Some(Pedidos::novo(!vale, com_ranking && self.ranking_guardado().is_none()));
+    }
+
+    /// Nada quando os pedidos acabaram; antes, o que está fazendo. No meio de uma luta não pede nada.
+    pub fn andar_pedidos(&mut self) -> Option<&'static str> {
+        let mut pedidos = self.pedidos.take().filter(|_| !self.em_luta)?;
+        let acabou = pedidos.andar(&mut self.player.lock().unwrap(), Instant::now());
+        if !acabou {
+            let andamento = pedidos.andamento();
+            self.pedidos = Some(pedidos);
+            return Some(andamento);
+        }
+        self.detalhes.extend(std::mem::take(&mut pedidos.detalhes));
+        if let Some(ajudas) = pedidos.ajudas.take() {
+            self.trocar_ajudas(ajudas);
+        }
+        if pedidos.completo {
+            self.pedidos_em = Some(Instant::now());
+        }
+        if let Some(times) = pedidos.times()
+            && let Err(e) = std::fs::write(&self.arquivo_do_ranking, serde_json::json!(times).to_string())
+        {
+            tracing::error!("Não guardou o ranking: {e}");
+        }
+        None
+    }
+
+    fn ranking_guardado(&self) -> Option<Vec<Vec<u32>>> {
+        let data = std::fs::metadata(&self.arquivo_do_ranking).ok()?.modified().ok()?;
+        let vale = SystemTime::now().duration_since(data).is_ok_and(|idade| idade < VALIDADE_DO_RANKING);
+        serde_json::from_slice(&std::fs::read(&self.arquivo_do_ranking).ok().filter(|_| vale)?).ok()
     }
 
     /// Se uma tela mostra a ajuda ninja agora, guarda a lista: vale até nas próximas vezes que o app abrir.
@@ -613,9 +674,12 @@ impl Jogo {
             player.read_list_on_stage(classe, lista, &DADOS_DA_AJUDA).filter(|lista| !lista.is_empty())
         });
         drop(player);
-        let Some(ajudas) = lista.map(|lista| ajudas_liberadas(&lista)) else {
-            return;
-        };
+        if let Some(lista) = lista {
+            self.trocar_ajudas(ajudas_liberadas(&lista));
+        }
+    }
+
+    fn trocar_ajudas(&mut self, ajudas: Vec<(u32, u32)>) {
         if self.ajudas.as_ref() != Some(&ajudas) {
             let texto = serde_json::json!(ajudas).to_string();
             if let Err(e) = std::fs::write(&self.arquivo_das_ajudas, texto) {
@@ -814,6 +878,7 @@ impl Jogo {
         }
         self.limpezas = limpezas;
         let (arquivos, animacoes) = esquecidos::soltar(&mut player);
+        self.motivos = esquecidos::motivos(&arquivos);
         if arquivos.dropped + animacoes.dropped >= 10 {
             tracing::warn!(
                 "Esquecidos: soltou {} de {} arquivos e {} de {} animações (limpeza {limpezas})",
@@ -828,6 +893,7 @@ impl Jogo {
         let classes = self.player.lock().unwrap().orphan_classes(12);
         let lista: Vec<_> = classes.iter().map(|(classe, quantas)| format!("{quantas} {classe}")).collect();
         tracing::warn!("Fora da tela: {}", lista.join("; "));
+        tracing::warn!("Arquivos guardados: {}", self.motivos);
     }
 
     /// Algumas janelas do jogo são mais altas que o palco do iPhone e ficariam cortadas: enquanto

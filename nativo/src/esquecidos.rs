@@ -26,6 +26,28 @@ const ANIMACOES: AssetQueue = AssetQueue {
     uses: "urlRefMap",
 };
 
+/// Por que os arquivos que ficaram não foram soltos, com as pastas de onde vêm os que outra parte do jogo segura.
+pub fn motivos(arquivos: &DroppedAssets) -> String {
+    let mut pastas: Vec<(&str, usize)> = Vec::new();
+    for endereco in &arquivos.held_by_others {
+        let caminho = endereco.split('?').next().unwrap_or_default();
+        let pasta = caminho.rsplit_once('/').map_or("", |(pasta, _)| pasta);
+        match pastas.iter_mut().find(|(nome, _)| *nome == pasta) {
+            Some((_, quantos)) => *quantos += 1,
+            None => pastas.push((pasta, 1)),
+        }
+    }
+    pastas.sort_by_key(|(_, quantos)| std::cmp::Reverse(*quantos));
+    let pastas: Vec<_> = pastas.iter().take(8).map(|(pasta, quantos)| format!("{quantos} {pasta}")).collect();
+    format!(
+        "{} em uso, {} sem uso, {} presos por outra parte do jogo ({})",
+        arquivos.in_use,
+        arquivos.unused,
+        arquivos.held_by_others.len(),
+        pastas.join("; ")
+    )
+}
+
 /// Devolve o que havia de imagens e de animações, e quanto disso foi solto.
 pub fn soltar(player: &mut Player) -> (DroppedAssets, DroppedAssets) {
     let arquivos = player.drop_forgotten_assets(&ARQUIVOS).unwrap_or_default();
@@ -73,6 +95,13 @@ mod tests {
     }
 
     #[test]
+    fn conta_as_pastas_dos_presos() {
+        let enderecos = ["a/x/1.swf?v=2/3", "a/x/2.swf", "b/3.png"].map(String::from).to_vec();
+        let arquivos = DroppedAssets { cached: 9, in_use: 4, unused: 2, held_by_others: enderecos, ..Default::default() };
+        assert_eq!(motivos(&arquivos), "4 em uso, 2 sem uso, 3 presos por outra parte do jogo (2 a/x; 1 b)");
+    }
+
+    #[test]
     fn solta_so_o_que_ninguem_usa() {
         let player = PlayerBuilder::new().with_movie(filme()).with_autoplay(true).build();
         let mut player = player.lock().unwrap();
@@ -90,8 +119,9 @@ mod tests {
         player.request_full_collection();
         limpar(&mut player);
         let (arquivos, animacoes) = soltar(&mut player);
-        assert_eq!(arquivos, DroppedAssets { cached: 9, dropped: 2 });
-        assert_eq!(animacoes, DroppedAssets { cached: 4, dropped: 2 });
+        assert_eq!((arquivos.cached, arquivos.dropped), (9, 2));
+        assert_eq!((arquivos.in_use, arquivos.unused, arquivos.held_by_others.len()), (5, 1, 1), "{arquivos:?}");
+        assert_eq!((animacoes.cached, animacoes.dropped), (4, 2));
         assert_eq!(
             ler(&mut player, "arquivos(0)"),
             "de_dois2,de_outro2,derivada1,devolvida0,efeito1,janela_fechada1,na_tela1"

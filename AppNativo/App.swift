@@ -66,7 +66,8 @@ enum Relatorio {
     }
 
     private static func finais(_ r: Medicao.Resumo) -> String {
-        let nomes = ["segundo", "memória", "motor", "imagens", "livre", "temporárias", "guardadas", "pontos", "placa"]
+        let nomes = ["segundo", "memória", "motor", "imagens", "livre", "temporárias", "guardadas", "pontos", "placa",
+                     "gráficos", "comprimida", "malloc em uso", "malloc reservada", "criadas"]
         return secao("MEMÓRIA NOS SEGUNDOS FINAIS (em MB)", tabela(nomes, r.finais ?? []) ?? "Sem dados.")
     }
 
@@ -284,6 +285,8 @@ final class Medicao {
         var pausas: [[Int]] = []
         /// Os últimos segundos, um por linha: segundo da partida; memória, motor, imagens, livre, temporárias (o
         /// máximo daquele segundo) e guardadas, em MB; a altura desenhada; e tudo o que a placa de vídeo ocupa, em MB.
+        /// Depois, para achar o que não é do motor nem da placa: o que o iOS cobra de gráficos e o que ele comprimiu;
+        /// o que o app pediu ao malloc e o que o malloc segura; e as imagens criadas naquele segundo.
         /// Opcional porque as medições das versões anteriores não têm isto.
         var finais: [[Int]]? = []
         var terminouBem = false
@@ -295,6 +298,7 @@ final class Medicao {
     private let arquivo: URL
     private var ultimo = CACurrentMediaTime()
     private var ativo = 0.0
+    private var criadasAntes = en_imagens_criadas()
     private var proxima = 0.0
     private var segundo = (tempo: 0.0, quadros: UInt64(0))
     private var saiu: Double?
@@ -311,7 +315,9 @@ final class Medicao {
     private static let placa = MTLCreateSystemDefaultDevice()
 
     /// Memória que o iOS cobra do app.
-    private static func emUso() -> UInt64 {
+    private static func emUso() -> UInt64 { contaDoIOS()?.phys_footprint ?? 0 }
+
+    private static func contaDoIOS() -> task_vm_info_data_t? {
         var info = task_vm_info_data_t()
         var tamanho = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
         let certo = withUnsafeMutablePointer(to: &info) {
@@ -319,7 +325,7 @@ final class Medicao {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &tamanho)
             }
         }
-        return certo == KERN_SUCCESS ? info.phys_footprint : 0
+        return certo == KERN_SUCCESS ? info : nil
     }
 
     func quadro() {
@@ -339,7 +345,7 @@ final class Medicao {
         }
         if ativo >= proxima {
             // Perto do limite, o app pode fechar a qualquer momento: o que não foi gravado se perde.
-            proxima = ativo + (mb(UInt64(os_proc_available_memory())) < 1500 ? 2 : 10)
+            proxima = ativo + (mb(UInt64(os_proc_available_memory())) < 1500 ? 1 : 10)
             salvar()
         }
     }
@@ -347,14 +353,21 @@ final class Medicao {
     private func anotarMemoria() {
         let numeros = en_numeros()
         let livre = mb(UInt64(os_proc_available_memory()))
+        let conta = Self.contaDoIOS()
+        var doMalloc = malloc_statistics_t()
+        malloc_zone_statistics(nil, &doMalloc)
+        let criadas = en_imagens_criadas()
         var finais = resumo.finais ?? []
         let temporarias = mb(en_pico_das_temporarias())
         minuto.temporarias = max(minuto.temporarias, temporarias)
         finais.append([
-            Int(ativo), mb(Self.emUso()), mb(numeros.motor), mb(numeros.imagens), livre,
+            Int(ativo), mb(conta?.phys_footprint ?? 0), mb(numeros.motor), mb(numeros.imagens), livre,
             temporarias, mb(numeros.guardadas), Int(numeros.pontos),
             mb(UInt64(Self.placa?.currentAllocatedSize ?? 0)),
+            mb(UInt64(max(0, conta?.ledger_tag_graphics_footprint ?? 0))), mb(UInt64(conta?.compressed ?? 0)),
+            mb(UInt64(doMalloc.size_in_use)), mb(UInt64(doMalloc.size_allocated)), mb(criadas - criadasAntes),
         ])
+        criadasAntes = criadas
         resumo.finais = Array(finais.suffix(60))
         resumo.pico = max(resumo.pico, mb(Self.emUso()))
     }
@@ -765,6 +778,7 @@ final class CompViewController: UIViewController {
             let aviso: String?
             let sugestoes: [Sugestao]
         }
+        let andamento: String?
         let erro: String?
         let montagem: Montagem?
         let imagens: [String: [UInt8]]?
@@ -841,9 +855,17 @@ final class CompViewController: UIViewController {
     }
 
     private func conferir() {
-        guard let json = texto(en_comp()) else { return }
+        guard let json = texto(en_comp()) else {
+            recado.text = "Montando os times com seus ninjas…"
+            return
+        }
+        let resposta = try? JSONDecoder().decode(Resposta.self, from: Data(json.utf8))
+        if let andamento = resposta?.andamento {
+            recado.text = andamento
+            return
+        }
         espera?.invalidate()
-        guard let resposta = try? JSONDecoder().decode(Resposta.self, from: Data(json.utf8)) else {
+        guard let resposta else {
             recado.text = "Não deu para ler a resposta do motor."
             return
         }

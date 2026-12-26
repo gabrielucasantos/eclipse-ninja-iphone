@@ -87,6 +87,13 @@ impl Aba {
     }
 }
 
+/// Antes destes níveis o jogo não tem táticas nem ajuda ninja.
+pub const NIVEL_DAS_TATICAS: u32 = 40;
+pub const NIVEL_DA_AJUDA: u32 = 56;
+/// Quanto a nota sobe no PvP se os três ninjas do time estão em todos os times do ranking.
+const PESO_DO_RANKING: f64 = 0.3;
+/// Quantos dos mais usados mostrar.
+const MAIS_USADOS: usize = 8;
 const TALENTOS_POR_LINHA: usize = 4;
 const SUGESTOES: usize = 3;
 /// A busca divide o trabalho; o jogo continua aberto atrás.
@@ -641,6 +648,10 @@ pub struct Conta {
     pub taticas: Option<Vec<Tatica>>,
     /// Os ninjas da ajuda ninja liberados e o nível de cada um.
     pub ajudas: Option<Vec<(u32, u32)>>,
+    /// Os ninjas de cada time do ranking, sem o personagem principal.
+    pub ranking: Option<Vec<Vec<u32>>>,
+    /// No meio de uma luta o app não pede nada ao servidor.
+    pub em_luta: bool,
 }
 
 /// O nível de cada talento quando o jogo ainda não mandou os do jogador.
@@ -980,6 +991,8 @@ struct Busca<'a> {
     taticas: Vec<Tatica>,
     /// Os da ajuda ninja que servem, e o nível de cada um.
     ajudas: Vec<(u32, &'static Ajuda, usize)>,
+    /// A parte dos times do ranking que tem cada unidade. Vazio fora do PvP e sem o ranking.
+    uso: Vec<f64>,
 }
 
 /// Faz valer um bônus de quem está em `dono`, ou de fora do time.
@@ -1096,8 +1109,13 @@ impl<'a> Busca<'a> {
     fn nota(&self, time: &Time) -> f64 {
         let resultado = self.lutar(time);
         let dano = resultado.dano + self.postar(time, &resultado.forcas).ganho;
-        // No PvP o outro time também bate: quem aguenta o dobro bate por mais tempo.
-        if self.aba == Aba::Pvp { dano * time.ordem.iter().map(|&quem| self.unidades[quem].vida).sum::<f64>() } else { dano }
+        if self.aba != Aba::Pvp {
+            return dano;
+        }
+        // O outro time também bate: quem aguenta o dobro bate por mais tempo.
+        let vida: f64 = time.ordem.iter().map(|&quem| self.unidades[quem].vida).sum();
+        let uso: f64 = time.ordem.iter().filter_map(|&quem| self.uso.get(quem)).sum();
+        dano * vida * (1.0 + PESO_DO_RANKING * uso / (TAMANHO_DO_TIME - 1) as f64)
     }
 
     /// Dois do mesmo personagem não entram juntos.
@@ -1263,8 +1281,28 @@ pub struct Montagem {
     pub sugestoes: Vec<Sugestao>,
 }
 
-const ABRA: &str = "Abra a seção Ninjas uma vez e tente de novo.";
-const ABRA_OS_TALENTOS: &str = "Para incluir a ajuda ninja, abra os Talentos uma vez e tente de novo.";
+const DE_NOVO: &str = "Feche esta tela e tente de novo; se repetir, abra antes a seção Ninjas e os Talentos do jogo.";
+const DEPOIS_DA_LUTA: &str = "Durante a luta o app não pede nada ao jogo: tente de novo quando ela acabar.";
+
+/// Os ninjas mais usados no ranking, em quantos times está cada um, e se o jogador tem.
+fn mais_usados(fichas: &Fichas, ninjas: &[Ninja], times: &[Vec<u32>]) -> String {
+    let mut usos: Vec<(u32, usize)> = Vec::new();
+    for time in times {
+        for (_, id) in time.iter().enumerate().filter(|(i, id)| !time[..*i].contains(id)) {
+            match usos.iter_mut().find(|(outro, _)| outro == id) {
+                Some((_, vezes)) => *vezes += 1,
+                None => usos.push((*id, 1)),
+            }
+        }
+    }
+    usos.sort_by_key(|(_, vezes)| std::cmp::Reverse(*vezes));
+    let lista = usos.iter().filter_map(|(id, vezes)| {
+        let tem = if ninjas.iter().any(|ninja| ninja.id == *id) { "você tem" } else { "falta" };
+        Some(format!("{} {vezes} ({tem})", fichas.ninjas.get(id)?.nome))
+    });
+    let lista: Vec<_> = lista.take(MAIS_USADOS).collect();
+    format!("Mais usados em {} times do ranking: {}.", times.len(), lista.join(", "))
+}
 
 pub fn montar(
     fichas: &Fichas,
@@ -1272,7 +1310,8 @@ pub fn montar(
     aba: Aba,
     desistiu: &(dyn Fn() -> bool + Sync),
 ) -> Result<Montagem, String> {
-    let Conta { ninjas, talentos, taticas, ajudas } = conta;
+    let Conta { ninjas, talentos, taticas, ajudas, ranking, em_luta } = conta;
+    let tente = if em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
     let ninjas = &ninjas[..];
     let escala = Escala::nova(fichas, ninjas);
     let mut unidades: Vec<Unidade> = Vec::new();
@@ -1285,9 +1324,9 @@ pub fn montar(
         }
     }
     let do_principal = unidades.iter().position(|unidade| principal(unidade.id).is_some());
-    let do_principal = do_principal.ok_or_else(|| format!("O jogo ainda não mandou seu personagem. {ABRA}"))?;
+    let do_principal = do_principal.ok_or_else(|| format!("O jogo ainda não mandou seu personagem. {tente}"))?;
     if unidades.len() < TAMANHO_DO_TIME {
-        return Err(format!("O jogo ainda não mandou seus ninjas. {ABRA}"));
+        return Err(format!("O jogo ainda não mandou seus ninjas. {tente}"));
     }
     let id = unidades[do_principal].id;
     let nivel = ninjas.iter().find(|ninja| ninja.id == id).map_or(1, |ninja| ninja.nivel);
@@ -1309,15 +1348,28 @@ pub fn montar(
     if !faltas.is_empty() {
         avisos.push(format!("O jogo ainda não mandou {}: foi estimado.", faltas.join(" e ")));
     }
-    if taticas.is_none() {
+    if taticas.is_none() && nivel >= NIVEL_DAS_TATICAS {
         avisos.push("O jogo ainda não mandou suas táticas: ficaram de fora.".into());
     }
+    if ajudas.is_none() && nivel >= NIVEL_DA_AJUDA {
+        avisos.push("O jogo ainda não mandou sua ajuda ninja: ficou de fora.".into());
+    }
+    let ranking = ranking.filter(|_| aba == Aba::Pvp);
+    if aba == Aba::Pvp && ranking.is_none() {
+        avisos.push("Não deu para ver os times do ranking: vale só a simulação.".into());
+    }
     if !avisos.is_empty() {
-        avisos.push(ABRA.into());
+        avisos.push(tente.into());
     }
-    if ajudas.is_none() {
-        avisos.push(ABRA_OS_TALENTOS.into());
+    let ranking = ranking.unwrap_or_default();
+    if !ranking.is_empty() {
+        avisos.push(mais_usados(fichas, ninjas, &ranking));
     }
+    let uso = |unidade: &Unidade| {
+        let com_ele = ranking.iter().filter(|time| time.contains(&unidade.id)).count();
+        com_ele as f64 / ranking.len() as f64
+    };
+    let uso = if ranking.is_empty() { Vec::new() } else { unidades.iter().map(uso).collect() };
     let aviso = (!avisos.is_empty()).then(|| avisos.join(" "));
     let ajudas = ajudas.into_iter().flatten().filter_map(|(id, nivel)| {
         let nivel = (nivel as usize).clamp(1, NIVEIS_DA_AJUDA) - 1;
@@ -1325,7 +1377,7 @@ pub fn montar(
     });
     let ajudas = ajudas.collect();
     let busca =
-        Busca { aba, fichas, unidades, principal: do_principal, talentos, taticas: taticas.unwrap_or_default(), ajudas };
+        Busca { aba, fichas, unidades, principal: do_principal, talentos, taticas: taticas.unwrap_or_default(), ajudas, uso };
     let melhores = busca.melhores(desistiu);
     let maior = melhores.first().ok_or("Nenhum time com seus ninjas causa dano aqui.")?.1;
     let sugestoes = melhores.iter().map(|(time, nota)| busca.descrever(time, *nota / maior)).collect();
@@ -1454,6 +1506,35 @@ mod tests {
     }
 
     #[test]
+    fn no_pvp_o_ranking_desempata() {
+        let ninjas: [(u32, &str, &[u32]); 5] =
+            [(10_000_101, "", &[]), (20, "A", &[2]), (30, "B", &[2]), (40, "C", &[2]), (50, "D", &[2])];
+        let fichas = fichas(&HABILIDADES, &ninjas, &[1]);
+        let mut minha = conta(meus(&[10_000_101, 20, 30, 40, 50]));
+        minha.ninjas.iter_mut().for_each(|ninja| (ninja.ataque, ninja.vida) = (Some(100.0), Some(100.0)));
+        let time = |conta: &Conta, aba: Aba| {
+            let montagem = montar(&fichas, conta.clone(), aba, &|| false).unwrap();
+            let mut nomes: Vec<_> = montagem.sugestoes[0].ninjas.iter().map(|ninja| ninja.nome.clone()).collect();
+            nomes.sort();
+            (nomes, montagem.aviso.unwrap())
+        };
+        assert!(time(&minha, Aba::Pvp).1.contains("só a simulação"));
+        // Com ninjas iguais, entram os do ranking; o 60 o jogador não tem, e o 70 não tem ficha.
+        for (fora, nome) in [(20, "A"), (30, "B"), (40, "C"), (50, "D")] {
+            let usados: Vec<u32> = [20, 30, 40, 50].into_iter().filter(|id| *id != fora).collect();
+            minha.ranking = Some(vec![usados.clone(), usados, vec![70]]);
+            let (nomes, aviso) = time(&minha, Aba::Pvp);
+            assert!(!nomes.iter().any(|outro| outro == nome), "{nomes:?}");
+            assert!(aviso.contains("em 3 times do ranking") && aviso.contains(" 2 (você tem)"), "{aviso}");
+            assert!(!time(&minha, Aba::Forca).1.contains("ranking"));
+        }
+        // Um ninja muito mais forte continua entrando, mesmo sem ninguém usar.
+        minha.ninjas[1].ataque = Some(1000.0);
+        minha.ranking = Some(vec![vec![30, 40, 50]; 3]);
+        assert!(time(&minha, Aba::Pvp).0.contains(&"A".to_owned()));
+    }
+
+    #[test]
     fn conta_os_golpes() {
         assert_eq!(golpes("causa danos e 4 combo até 3 unidades"), 4);
         assert_eq!(golpes("acionado com pelo menos 30 combo, causa danos e 10 combo"), 10);
@@ -1497,7 +1578,7 @@ mod tests {
     }
 
     fn busca<'a>(fichas: &'a Fichas, unidades: Vec<Unidade<'a>>, principal: usize, talentos: Talentos) -> Busca<'a> {
-        Busca { aba: Aba::Forca, fichas, unidades, principal, talentos, taticas: Vec::new(), ajudas: Vec::new() }
+        Busca { aba: Aba::Forca, fichas, unidades, principal, talentos, taticas: Vec::new(), ajudas: Vec::new(), uso: Vec::new() }
     }
 
     fn na_forca(fichas: &Fichas, conta: Conta) -> Result<Montagem, String> {
@@ -1755,11 +1836,11 @@ mod tests {
         let fichas = fichas(&HABILIDADES, &ninjas, &[1]);
         let montar = |taticas, ajudas| {
             let ninjas = meus(&[10_000_101, 20, 30, 40]);
-            na_forca(&fichas, Conta { ninjas, talentos: None, taticas, ajudas }).unwrap()
+            na_forca(&fichas, Conta { ninjas, taticas, ajudas, ..Conta::default() }).unwrap()
         };
         let sem = montar(None, None);
         let aviso = sem.aviso.unwrap();
-        assert!(aviso.contains("táticas") && aviso.contains("Talentos"), "{aviso}");
+        assert!(aviso.contains("táticas") && aviso.contains("ajuda ninja"), "{aviso}");
         assert_eq!((&sem.sugestoes[0].tatica, &sem.sugestoes[0].ajuda), (&None, &None));
         // Tsunade só cura, e o nível 1 de Kotetsu (4%) rende menos que o 8 de Torune (30%).
         let ajudas = vec![(11_002_301, 8), (11_013_801, 1), (11_007_801, 8)];
@@ -1816,7 +1897,7 @@ mod tests {
     fn avisa_quando_faltam_os_ninjas() {
         let fichas = fichas(&HABILIDADES, &[(10_000_101, "", &[]), (20, "A", &[2])], &[1]);
         let erro = na_forca(&fichas, Conta::default()).unwrap_err();
-        assert!(erro.contains("personagem") && erro.contains("Abra a seção Ninjas"));
+        assert!(erro.contains("personagem") && erro.contains("seção Ninjas"));
         assert!(na_forca(&fichas, conta(meus(&[10_000_101, 20]))).unwrap_err().contains("ninjas"));
         assert!(Fichas::ler([b"x", b"x", b"x", b"x"]).is_err());
     }
