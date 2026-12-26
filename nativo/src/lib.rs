@@ -495,6 +495,7 @@ fn montar_comp(aba: comp::Aba) {
         return;
     };
     let comp::Conta { ninjas, talentos, taticas, ajudas, ranking, em_luta } = &conta;
+    let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
         "Comp: {} ninjas, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; em luta: {em_luta}",
         ninjas.len(),

@@ -1,9 +1,12 @@
 //! Prova no computador: abre o jogo sem janela e grava a tela em PNG. Com EN_USUARIO, EN_SENHA e EN_SERVIDOR
 //! (0 ou 1) no ambiente, entra na conta e só observa; sem eles, abre sem conta.
 //! EN_TAMANHO muda a tela: largura, altura e pontos reais da altura (padrão 1420,750,1290).
+//! Com EN_COMP, depois desse tanto de segundos pede o que a melhor comp precisa, sem abrir tela nenhuma, e grava
+//! as quatro abas em comp.txt.
 //! Com EN_FUNDO, passa 8 segundos em segundo plano no meio.
 //! Uso: prova <pasta dos arquivos> <pasta das imagens> <segundos>
 
+use nativo::comp;
 use nativo::jogo::{Jogo, Tamanho};
 use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::target::TextureTarget;
@@ -12,6 +15,22 @@ use std::any::Any;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
+
+async fn comps(jogo: &mut Jogo) -> Result<String, String> {
+    let conta = jogo.conta();
+    let mut texto = format!("{conta:#?}\n");
+    let mut arquivos = Vec::new();
+    for caminho in comp::ARQUIVOS {
+        arquivos.push(jogo.publicacao.atender(caminho, 0).await?.ok_or("O jogo não publica mais as fichas.")?);
+    }
+    let fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
+    for aba in 0..4 {
+        let antes = Instant::now();
+        let montagem = comp::montar(&fichas, conta.clone(), comp::Aba::nova(aba), &|| false);
+        texto += &format!("== aba {aba} em {:?}\n{montagem:#?}\n", antes.elapsed());
+    }
+    Ok(texto)
+}
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
@@ -51,6 +70,8 @@ fn main() -> Result<(), String> {
     let fim: u64 = segundos.parse().map_err(|_| "segundos inválidos")?;
     let (inicio, mut foto, mut pior) = (Instant::now(), 0, Duration::ZERO);
     let mut estava_de_fundo = false;
+    let mut comp = variavel("EN_COMP").and_then(|s| s.parse::<u64>().ok());
+    let mut pedindo = false;
     let mut volume = 0f32;
     let mut audio = vec![0f32; 1470];
     while inicio.elapsed().as_secs() < fim {
@@ -62,6 +83,20 @@ fn main() -> Result<(), String> {
             foto = foto.max(16);
         }
         jogo.quadro();
+        if comp.is_some_and(|quando| inicio.elapsed().as_secs() >= quando) {
+            if !std::mem::replace(&mut pedindo, true) {
+                jogo.pedir(true);
+            }
+            if let Some(andamento) = jogo.andar_pedidos() {
+                println!("{:3}s {andamento}", inicio.elapsed().as_secs());
+                std::thread::sleep(Duration::from_millis(100));
+            } else {
+                comp = None;
+                let texto = app.rede.block_on(comps(&mut jogo))?;
+                std::fs::write(imagens.join("comp.txt"), texto).map_err(|e| e.to_string())?;
+                println!("{:3}s comp pronta", inicio.elapsed().as_secs());
+            }
+        }
         som.mix::<f32>(&mut audio);
         volume = audio.iter().fold(volume, |maior, a| maior.max(a.abs()));
         pior = pior.max(quadro.elapsed());

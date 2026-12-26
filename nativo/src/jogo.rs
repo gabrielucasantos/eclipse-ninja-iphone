@@ -470,9 +470,11 @@ fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Durati
         && desenho / quadros > Duration::from_millis(15)
 }
 
-/// Onde o jogo guarda os ninjas do jogador, e o que ler de cada um.
-pub const MODELO_DOS_NINJAS: &str = "ninja.model::NinjaModel";
-pub const LISTA_DOS_NINJAS: &str = "instance.model.list";
+/// Onde o jogo guarda os ninjas do jogador (`ModelDef.NINJA_SELF`), e o que ler de cada um. `NinjaModel.instance`
+/// tem os mesmos, mas só existe depois de abrir a seção Ninjas.
+pub const MODELO_DOS_NINJAS: &str = "base::ApplicationData";
+pub const NINJAS_DO_JOGADOR: &str = "singleton.getModel('ninja#0')";
+pub const LISTA_DOS_NINJAS: &str = "singleton.getModel('ninja#0').list";
 pub const DADOS_DO_NINJA: [&str; 7] = [
     "id",
     "level",

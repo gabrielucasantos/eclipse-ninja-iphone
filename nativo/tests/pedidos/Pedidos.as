@@ -47,14 +47,26 @@ package ninja.model.data {
 }
 
 package ninja.model {
+    // Quem cria é o plugin da seção Ninjas, que aqui nunca abre.
     public class NinjaModel {
-        public static var instance:NinjaModel = new NinjaModel();
-        // Um chama os pontos do outro: o jogo guarda o que está no time e o que está no depósito.
-        public var model:Object = {list: [], bag: {available: false}, storage: {available: false}};
-        // Como se o jogador já tivesse aberto a seção Ninjas.
+        public static var instance:NinjaModel;
+    }
+}
+
+package base {
+    import ninja.model.NinjaInfo2;
+    public class ApplicationData {
+        public static var singleton:ApplicationData = new ApplicationData();
+        // O jogo guarda o que está no time e o que está no depósito.
+        private var ninjas:Object = {list: [], bag: {available: false}, storage: {available: false}};
+        public function getModel(nome:String):Object { return nome == "ninja#0" ? ninjas : null; }
+        public static var nivel:int = 60;
+        // Como se o servidor já tivesse avisado de dois ninjas, que também marca a lista como pronta.
         public static function abrir(nivel:int):String {
-            instance.model.bag.available = instance.model.storage.available = true;
-            instance.model.list = [new NinjaInfo2(1, 10000101, nivel, 500).ninja, new NinjaInfo2(2, 20, 30, 400).ninja];
+            ApplicationData.nivel = nivel;
+            var model:Object = singleton.ninjas;
+            model.bag.available = model.storage.available = true;
+            model.list = [new NinjaInfo2(1, 10000101, nivel, 500).ninja, new NinjaInfo2(2, 20, 30, 400).ninja];
             return "";
         }
     }
@@ -72,7 +84,7 @@ package ninja.model {
 
 package ninja.command {
     import com.tencent.morefun.framework.base.Command;
-    import ninja.model.NinjaModel;
+    import base.ApplicationData;
     import ninja.model.data.NinjaInfo;
 
     public class RequestNinjaListCommand extends Command {
@@ -82,9 +94,9 @@ package ninja.command {
         override public function nome():String { return "ninjas:" + type + ":" + pull; }
         // Só o que está no time vem com os atributos.
         override public function responder():void {
-            var model:Object = NinjaModel.instance.model;
+            var model:Object = ApplicationData.singleton.getModel("ninja#0");
             model.bag.available = model.storage.available = true;
-            model.list = [new NinjaInfo(1, 10000101, 60, 500), new NinjaInfo(2, 20, 60, 400)];
+            model.list = [new NinjaInfo(1, 10000101, ApplicationData.nivel, 500), new NinjaInfo(2, 20, 60, 400)];
             for (var i:int = 3; i <= 27; i++) model.list.push(new NinjaInfo(i, 100 + i, 50, 0));
             finish();
         }
@@ -245,6 +257,7 @@ package {
     import flash.display.MovieClip;
     import flash.events.Event;
     import com.tencent.morefun.framework.base.Servidor;
+    import base.ApplicationData;
     import ninja.model.NinjaModel;
     import ninja.command.RequestNinjaListCommand;
     import ninja.command.RequestNinjaDetailCommand;
@@ -255,10 +268,10 @@ package {
     import user.command.GetOtherUserInfoCommand;
 
     public class Principal extends MovieClip {
-        private static var usadas:Array = [RequestNinjaListCommand, RequestNinjaDetailCommand, TacticQueryCommand, QueryNinjaAidCommand, RequestRankDataCommand, RequestRankInfoCommand, GetOtherUserInfoCommand];
+        private static var usadas:Array = [NinjaModel, RequestNinjaListCommand, RequestNinjaDetailCommand, TacticQueryCommand, QueryNinjaAidCommand, RequestRankDataCommand, RequestRankInfoCommand, GetOtherUserInfoCommand];
         public function Principal() { addEventListener(Event.ENTER_FRAME, function(_:Event):void { Servidor.atender(); }); }
         public static function registro(_:int):String { return Servidor.registro(0); }
         public static function calar(quantos:int):String { return Servidor.calar(quantos); }
-        public static function abrir(nivel:int):String { return NinjaModel.abrir(nivel); }
+        public static function abrir(nivel:int):String { return ApplicationData.abrir(nivel); }
     }
 }

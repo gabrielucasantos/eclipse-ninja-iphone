@@ -4,13 +4,13 @@
 use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, principal};
 use crate::jogo::{
     DADOS_DA_AJUDA, DADOS_DO_NINJA, LISTA_DAS_TATICAS, LISTA_DOS_NINJAS, MODELO_DAS_TATICAS, MODELO_DOS_NINJAS,
-    MODELO_DOS_TALENTOS, ajudas_liberadas,
+    MODELO_DOS_TALENTOS, NINJAS_DO_JOGADOR, ajudas_liberadas,
 };
 use ruffle_core::{Argument, HeldObject, Player};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// Quanto esperar por uma resposta, e pelo jogo baixar o plugin do ranking.
+/// Quanto esperar por uma resposta, e quando o jogo antes precisa baixar o plugin (ajuda ninja e ranking).
 const PRAZO: Duration = Duration::from_secs(6);
 const PRAZO_DO_PLUGIN: Duration = Duration::from_secs(20);
 /// Quantos ninjas pedir de uma vez.
@@ -66,8 +66,8 @@ struct Atual {
 pub struct Pedidos {
     fila: VecDeque<Passo>,
     atual: Option<Atual>,
-    /// O nível do personagem principal.
-    nivel: u32,
+    /// O nível do personagem principal; nada enquanto os ninjas não chegam.
+    nivel: Option<u32>,
     pub detalhes: HashMap<u32, Dados>,
     pub ajudas: Option<Vec<(u32, u32)>>,
     /// Os ninjas de cada time do ranking, sem o personagem principal.
@@ -88,7 +88,7 @@ impl Pedidos {
         Self {
             fila,
             atual: None,
-            nivel: 0,
+            nivel: None,
             detalhes: HashMap::new(),
             ajudas: None,
             times: Vec::new(),
@@ -115,7 +115,8 @@ impl Pedidos {
                 Some(true) => self.guardar(player, &atual),
                 Some(false) => self.falhou(&atual.passo, "o jogo recusou"),
                 None => {
-                    let prazo = if atual.passo == Passo::PluginDoRanking { PRAZO_DO_PLUGIN } else { PRAZO };
+                    let baixa = matches!(atual.passo, Passo::PluginDoRanking | Passo::Ajuda);
+                    let prazo = if baixa { PRAZO_DO_PLUGIN } else { PRAZO };
                     if agora.duration_since(atual.desde) < prazo {
                         self.atual = Some(atual);
                         return false;
@@ -147,6 +148,11 @@ impl Pedidos {
         true
     }
 
+    /// Sem saber o nível, pede mesmo assim: a falta de um dado não pode esconder os outros.
+    fn abaixo(&self, nivel: u32) -> bool {
+        self.nivel.is_some_and(|meu| meu < nivel)
+    }
+
     fn falhou(&mut self, passo: &Passo, motivo: &str) {
         // A identificação de outro jogador não vai para o relatório.
         let qual = if let Passo::Time(_) = passo { "Time".into() } else { format!("{passo:?}") };
@@ -158,14 +164,11 @@ impl Pedidos {
         let numero = Argument::Number;
         match passo {
             Passo::Ninjas => {
-                let Some(prontos) = prontos(player) else {
+                if !no_mundo(player) {
                     return Inicio::Falhou;
-                };
-                if prontos {
-                    self.ver_ninjas(player);
-                    return Inicio::Pulou;
                 }
-                // Todos (`NinjaListTypeDef.ALL`), do servidor.
+                // Mesmo se o jogo diz que já tem: um aviso do servidor sobre um ninja só também marca a lista
+                // como pronta. Todos (`NinjaListTypeDef.ALL`), do servidor.
                 let todos = [numero(1.0), Argument::Bool(true)];
                 pedir(player, "ninja.command::RequestNinjaListCommand", &todos)
             }
@@ -177,7 +180,7 @@ impl Pedidos {
                     let taticas = player.read_list(MODELO_DAS_TATICAS, LISTA_DAS_TATICAS, &["level"]);
                     taticas.is_some_and(|taticas| !taticas.is_empty())
                 };
-                if self.nivel < NIVEL_DAS_TATICAS || tem(player) {
+                if self.abaixo(NIVEL_DAS_TATICAS) || tem(player) {
                     return Inicio::Pulou;
                 }
                 pedir(player, "tactic.command::TacticQueryCommand", &[numero(1.0)])
@@ -187,7 +190,7 @@ impl Pedidos {
                 Some(_) => Inicio::Pediu(None),
                 None => Inicio::Falhou,
             },
-            Passo::Ajuda if self.nivel < NIVEL_DA_AJUDA => Inicio::Pulou,
+            Passo::Ajuda if self.abaixo(NIVEL_DA_AJUDA) => Inicio::Pulou,
             Passo::Ajuda => pedir(player, "ninjaAid.commands::QueryNinjaAidCommand", &[numero(1.0)]),
             Passo::PluginDoRanking => {
                 if tem_o_plugin(player) {
@@ -259,7 +262,7 @@ impl Pedidos {
         for dados in lista.unwrap_or_default() {
             let numero = |i: usize| dados[i].first().copied().unwrap_or(0.0);
             if principal(numero(0) as u32).is_some() {
-                self.nivel = numero(1) as u32;
+                self.nivel = Some(numero(1) as u32);
             }
             if numero(2) > 0.0 && numero(3) <= 0.0 {
                 faltam.push(numero(2));
@@ -276,11 +279,9 @@ fn pedir(player: &mut Player, classe: &str, argumentos: &[Argument]) -> Inicio {
     pedido.map_or(Inicio::Falhou, |pedido| Inicio::Pediu(Some(pedido)))
 }
 
-/// Se o jogo já recebeu os ninjas do time e do depósito. Nada antes de entrar no mundo.
-fn prontos(player: &mut Player) -> Option<bool> {
-    let lidos = player.read_list(MODELO_DOS_NINJAS, "instance.model", &["bag.available", "storage.available"])?;
-    let dados = lidos.first()?;
-    Some(dados.iter().all(|valor| valor.first() == Some(&1.0)))
+/// Se o jogo já criou a lista de ninjas do jogador, mesmo vazia.
+fn no_mundo(player: &mut Player) -> bool {
+    player.read_list(MODELO_DOS_NINJAS, NINJAS_DO_JOGADOR, &[]).is_some_and(|lidos| !lidos.is_empty())
 }
 
 fn tem_os_talentos(player: &mut Player) -> bool {
@@ -396,13 +397,14 @@ mod tests {
     fn nao_pede_o_que_o_jogo_ja_tem_nem_o_que_o_nivel_nao_libera() {
         let player = jogo();
         let mut player = player.lock().unwrap();
+        // Já há dois ninjas e a lista se diz pronta, mas faltam os outros.
         chamar(&mut player, "abrir(39)");
         let mut pedidos = Pedidos::novo(true, false);
         tudo(&mut pedidos, &mut player, RAPIDO);
-        assert_eq!(chamar(&mut player, "registro(0)"), "talentos");
-        assert!(pedidos.completo && pedidos.ajudas.is_none());
+        assert_eq!(chamar(&mut player, "registro(0)"), "ninjas:1:true detalhes:20 detalhes:5 talentos");
+        assert!(pedidos.completo && pedidos.ajudas.is_none() && pedidos.detalhes.len() == 25);
         tudo(&mut Pedidos::novo(true, false), &mut player, RAPIDO);
-        assert_eq!(chamar(&mut player, "registro(0)"), "talentos");
+        assert!(chamar(&mut player, "registro(0)").ends_with("detalhes:5 talentos ninjas:1:true detalhes:20 detalhes:5"));
     }
 
     #[test]
@@ -422,7 +424,7 @@ mod tests {
         let mut player = player.lock().unwrap();
         chamar(&mut player, "calar(0)");
         let mut pedidos = Pedidos::novo(true, false);
-        assert!(tudo(&mut pedidos, &mut player, RAPIDO) < PRAZO * 5);
+        assert!(tudo(&mut pedidos, &mut player, RAPIDO) < PRAZO * 4 + PRAZO_DO_PLUGIN);
         assert!(!pedidos.completo);
     }
 }

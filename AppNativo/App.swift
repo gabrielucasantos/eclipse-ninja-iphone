@@ -769,8 +769,18 @@ final class CompViewController: UIViewController {
         let ninjas: [Membro]
         let talentos: [Item]
         let tatica: String?
+        /// O bônus da tática em cada casa; vazio sem tática.
+        let casas: [String]
+        let sobreATatica: String
         let ajuda: Item?
+        let sobreAAjuda: String
         let corrente: [Elo]
+
+        enum CodingKeys: String, CodingKey {
+            case nota, resumo, ninjas, talentos, tatica, casas, ajuda, corrente
+            case sobreATatica = "sobre_a_tatica"
+            case sobreAAjuda = "sobre_a_ajuda"
+        }
     }
     private struct Resposta: Decodable {
         struct Montagem: Decodable {
@@ -949,7 +959,7 @@ final class CompViewController: UIViewController {
         let talento = #"{"nome": "Jutsu Multiclones das Sombras", "icone": ""}"#
         let json = #"{"nota": 100, "resumo": "Dano: 9% esotérica, 88% perseguição e 3% ataque padrão. 6,5 perseguições por rodada, em média.", "ninjas": [\#(ninjas.joined(separator: ","))], "#
             + #""talentos": [\#(Array(repeating: talento, count: 5).joined(separator: ","))], "#
-            + #""tatica": "Formação do Lobo", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#
+            + #""tatica": "Formação do Lobo", "casas": ["", "", "", "+1270 ataque", "+1270 ataque", "+1270 ataque", "", "", "+40 ninjutsu"], "sobre_a_tatica": "+12% de ataque, em média, em 4 casas", "sobre_a_ajuda": "Nível 8", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#
             + #""corrente": [\#(Array(repeating: elo, count: 7).joined(separator: ","))]}"#
         guard let sugestao = try? JSONDecoder().decode(Sugestao.self, from: Data(json.utf8)) else { return }
         try? png("Ilusão Infinita · Força (perseguição)", sugestao, [:]).write(to: pasta.appendingPathComponent("comp.png"))
@@ -975,12 +985,19 @@ private final class FolhaDaComp: UIView {
             coluna(sugestao.corrente.enumerated().map { elo($0 + 1, $1) }, 4),
             letra("\(sugestao.resumo) Estimativa pelas fichas do jogo.", 11, cor: Self.cinza),
         ], 7)
-        var partes: [UIView] = [self.titulo("FORMAÇÃO (o número é a ordem de ação; a direita é a frente)"), grade(sugestao.ninjas)]
-        if let tatica = sugestao.tatica {
-            partes += [self.titulo("TÁTICA"), letra(tatica, 13, peso: .semibold)]
+        var partes: [UIView] = [self.titulo("FORMAÇÃO (o número é a ordem de ação; a direita é a frente)"), grade(sugestao.ninjas, sugestao.casas)]
+        // Quando não há, a folha diz por quê.
+        if sugestao.tatica != nil || !sugestao.sobreATatica.isEmpty {
+            partes.append(self.titulo("TÁTICA"))
+            if let tatica = sugestao.tatica { partes.append(letra(tatica, 13, peso: .semibold)) }
+            partes.append(letra(sugestao.sobreATatica, 11, cor: Self.cinza))
         }
-        if let ajuda = sugestao.ajuda {
-            partes += [self.titulo("AJUDA NINJA"), linha([icone(ajuda, 32), letra(ajuda.nome, 13, peso: .semibold), UIView()])]
+        if sugestao.ajuda != nil || !sugestao.sobreAAjuda.isEmpty {
+            partes.append(self.titulo("AJUDA NINJA"))
+            if let ajuda = sugestao.ajuda {
+                partes.append(linha([icone(ajuda, 32), letra(ajuda.nome, 13, peso: .semibold), UIView()]))
+            }
+            partes.append(letra(sugestao.sobreAAjuda, 11, cor: Self.cinza))
         }
         let esquerda = coluna(partes + esotericas(sugestao.ninjas), 7)
         let nome = letra(titulo, 18, peso: .bold)
@@ -1036,11 +1053,12 @@ private final class FolhaDaComp: UIView {
         return imagem
     }
 
-    private func grade(_ ninjas: [CompViewController.Sugestao.Membro]) -> UIView {
+    private func grade(_ ninjas: [CompViewController.Sugestao.Membro], _ bonus: [String]) -> UIView {
         let fileiras = (0..<3).map { fileira in
             let casas = (0..<3).map { lugar in
-                let i = ninjas.firstIndex { $0.casa == fileira * 3 + lugar }
-                return casa(i.map { ($0 + 1, ninjas[$0]) })
+                let numero = fileira * 3 + lugar
+                let i = ninjas.firstIndex { $0.casa == numero }
+                return casa(i.map { ($0 + 1, ninjas[$0]) }, bonus.indices.contains(numero) ? bonus[numero] : "")
             }
             let pilha = UIStackView(arrangedSubviews: casas)
             pilha.spacing = 6
@@ -1050,12 +1068,29 @@ private final class FolhaDaComp: UIView {
         return coluna(fileiras, 6)
     }
 
-    private func casa(_ ocupante: (Int, CompViewController.Sugestao.Membro)?) -> UIView {
+    private func casa(_ ocupante: (Int, CompViewController.Sugestao.Membro)?, _ bonus: String) -> UIView {
         let quadro = UIView()
         quadro.backgroundColor = Self.fundo
         quadro.layer.cornerRadius = 9
         quadro.clipsToBounds = true
         quadro.heightAnchor.constraint(equalTo: quadro.widthAnchor, multiplier: 0.82).isActive = true
+        // O bônus da tática fica por cima do retrato.
+        defer {
+            if !bonus.isEmpty {
+                let rotulo = letra(bonus, 9.5, peso: .semibold, cor: Self.laranja)
+                rotulo.textAlignment = .right
+                rotulo.numberOfLines = 2
+                rotulo.shadowColor = .black
+                rotulo.shadowOffset = CGSize(width: 0.5, height: 0.5)
+                rotulo.translatesAutoresizingMaskIntoConstraints = false
+                quadro.addSubview(rotulo)
+                NSLayoutConstraint.activate([
+                    rotulo.topAnchor.constraint(equalTo: quadro.topAnchor, constant: 5),
+                    rotulo.trailingAnchor.constraint(equalTo: quadro.trailingAnchor, constant: -5),
+                    rotulo.leadingAnchor.constraint(greaterThanOrEqualTo: quadro.leadingAnchor, constant: 26),
+                ])
+            }
+        }
         guard let (ordem, ninja) = ocupante else { return quadro }
         quadro.layer.borderWidth = 1.5
         quadro.layer.borderColor = Self.laranja.cgColor

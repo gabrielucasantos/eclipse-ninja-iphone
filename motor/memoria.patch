@@ -3266,7 +3266,7 @@ index 432b31c3..57573746 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..2d77e34f 100644
+index 2ff44500..b9ed26ae 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -1,3 +1,6 @@
@@ -3307,7 +3307,7 @@ index 2ff44500..2d77e34f 100644
  use std::sync::{Arc, Mutex, Weak};
  use std::time::Duration;
  use swf::{Color, Point, Rectangle, Twips};
-@@ -339,6 +344,20 @@ pub struct Player {
+@@ -339,6 +344,21 @@ pub struct Player {
  
      run_state: RunState,
      needs_render: bool,
@@ -3319,6 +3319,7 @@ index 2ff44500..2d77e34f 100644
 +    full_gc_count: u32,
 +    live_after_full_gc: usize,
 +    textures_after_full_gc: usize,
++    caches_after_full_gc: usize,
 +    orphans_after_full_gc: u64,
 +    defer_full_gc: bool,
 +
@@ -3328,7 +3329,7 @@ index 2ff44500..2d77e34f 100644
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2332,6 +2351,7 @@ impl Player {
+@@ -2332,6 +2352,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -3336,7 +3337,7 @@ index 2ff44500..2d77e34f 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2442,518 @@ impl Player {
+@@ -2422,11 +2443,533 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -3360,7 +3361,8 @@ index 2ff44500..2d77e34f 100644
 +        const GROWTH: usize = 48 * 1024 * 1024;
 +        const TEXTURE_GROWTH: usize = 192 * 1024 * 1024;
 +
-+        if self.defer_full_gc {
++        let piled_up = self.caches_piled_up(crate::heap::cache_bytes());
++        if self.defer_full_gc && !piled_up {
 +            return;
 +        }
 +
@@ -3370,7 +3372,7 @@ index 2ff44500..2d77e34f 100644
 +        let interval = self
 +            .full_gc_backoff(INTERVAL)
 +            .max(self.full_gc_duration * 30);
-+        let grew = self.memory_grew(growth, TEXTURE_GROWTH);
++        let grew = piled_up || self.memory_grew(growth, TEXTURE_GROWTH);
 +        let requested = self.needs_gc
 +            && self
 +                .last_full_gc
@@ -3382,7 +3384,19 @@ index 2ff44500..2d77e34f 100644
 +        self.start_full_collection();
 +    }
 +
-+    /// While on, full collections only happen when `collect_at_good_moment` is called.
++    /// Whether the textures that display objects are cached in take much more than after the last full
++    /// collection. Effects that come and go during a fight leave theirs behind until they are collected,
++    /// and those can use up the memory before there is a good moment.
++    fn caches_piled_up(&mut self, bytes: usize) -> bool {
++        const GROWTH: usize = 256 * 1024 * 1024;
++
++        // They also go away without a collection, such as when the size of the stage changes.
++        self.caches_after_full_gc = self.caches_after_full_gc.min(bytes);
++        bytes - self.caches_after_full_gc >= GROWTH
++    }
++
++    /// While on, full collections only happen when `collect_at_good_moment` is called, or when
++    /// `caches_piled_up`.
 +    pub fn defer_full_collections(&mut self, defer: bool) {
 +        self.defer_full_gc = defer;
 +    }
@@ -3432,6 +3446,7 @@ index 2ff44500..2d77e34f 100644
 +        crate::heap::live_bytes().saturating_sub(self.live_after_full_gc) >= bytes
 +            || crate::heap::texture_bytes().saturating_sub(self.textures_after_full_gc)
 +                >= texture_bytes
++            || crate::heap::cache_bytes().saturating_sub(self.caches_after_full_gc) >= texture_bytes
 +    }
 +
 +    /// Starts a full collection, which `continue_full_collection` does a bit at a time. It also frees
@@ -3550,6 +3565,7 @@ index 2ff44500..2d77e34f 100644
 +        self.full_gc_paid_off = gc.in_use_before.saturating_sub(memory_in_use()) >= WORTHWHILE;
 +        self.live_after_full_gc = crate::heap::live_bytes();
 +        self.textures_after_full_gc = crate::heap::texture_bytes();
++        self.caches_after_full_gc = crate::heap::cache_bytes();
 +        self.orphans_after_full_gc = self.mutate_with_update_context(|context| {
 +            context.orphan_manager.alive(context.gc()).count() as u64
 +        });
@@ -3856,7 +3872,7 @@ index 2ff44500..2d77e34f 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3654,17 @@ impl PlayerBuilder {
+@@ -3127,6 +3670,18 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -3867,6 +3883,7 @@ index 2ff44500..2d77e34f 100644
 +                full_gc_count: 0,
 +                live_after_full_gc: 0,
 +                textures_after_full_gc: 0,
++                caches_after_full_gc: 0,
 +                orphans_after_full_gc: 0,
 +                defer_full_gc: false,
 +                full_gc_paid_off: true,
@@ -3874,7 +3891,7 @@ index 2ff44500..2d77e34f 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3917,1002 @@ mod frame_pacing_tests {
+@@ -3379,3 +3934,1017 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -3993,6 +4010,7 @@ index 2ff44500..2d77e34f 100644
 +            .map(|argument| match argument {
 +                "null" => Avm2Value::Null,
 +                "true" | "false" => (argument == "true").into(),
++                text if text.starts_with('\'') => name(activation, text.trim_matches('\'')).into(),
 +                number => number.parse::<i32>().unwrap_or_default().into(),
 +            })
 +            .collect();
@@ -4036,7 +4054,7 @@ index 2ff44500..2d77e34f 100644
 +}
 +
 +fn memory_in_use() -> usize {
-+    crate::heap::live_bytes() + crate::heap::texture_bytes()
++    crate::heap::live_bytes() + crate::heap::texture_bytes() + crate::heap::cache_bytes()
 +}
 +
 +/// What [`Player::survey_windows`] found.
@@ -4377,6 +4395,20 @@ index 2ff44500..2d77e34f 100644
 +            }
 +            assert_eq!(context.orphan_manager.count_asleep(), 0);
 +        });
++    }
++
++    #[test]
++    fn piled_up_caches_do_not_wait() {
++        const MB: usize = 1024 * 1024;
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++        player.caches_after_full_gc = 300 * MB;
++        assert!(!player.caches_piled_up(500 * MB));
++        assert!(player.caches_piled_up(600 * MB));
++        // Another size of stage lets go of them all, and then they pile up again.
++        assert!(!player.caches_piled_up(20 * MB));
++        assert!(!player.caches_piled_up(200 * MB));
++        assert!(player.caches_piled_up(300 * MB));
 +    }
 +
 +    #[test]
