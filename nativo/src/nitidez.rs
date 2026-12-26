@@ -4,12 +4,13 @@
 
 use std::time::{Duration, Instant};
 
-/// Com menos memória livre que isto, desce um degrau. Numa luta, ela já caiu mais de 1000 MB em um segundo.
-const APERTADA: usize = 1500 << 20;
+/// Com menos memória livre que isto, desce um degrau. Eram 1500 MB quando os efeitos de um quadro chegavam a
+/// 560 MB na nitidez máxima; em lotes (`draw_in_chunks`), eles gastam uns 400 MB a menos.
+const APERTADA: usize = 1200 << 20;
 /// Com menos que isto não dá para ir aos poucos: desce tudo de uma vez.
 const ACABANDO: usize = 800 << 20;
-/// Só volta a subir com esta sobra.
-const FOLGADA: usize = 3000 << 20;
+/// Só volta a subir com esta sobra. Depois dos primeiros minutos, o jogo deixa livres de 1900 a 2900 MB.
+const FOLGADA: usize = 2200 << 20;
 /// Tempo para a memória do degrau anterior ser devolvida, antes de descer outro.
 const ENTRE_DEGRAUS: Duration = Duration::from_secs(3);
 /// Quanto esperar para subir depois de descer. Dobra a cada nova descida, para a imagem não ficar mudando.
@@ -97,18 +98,18 @@ mod tests {
     #[test]
     fn com_memoria_fica_nitida() {
         let mut nitidez = Nitidez::nova(1290, 750);
-        assert!(!nitidez.conferir_memoria(1600 * MB, Instant::now()));
+        assert!(!nitidez.conferir_memoria(1300 * MB, Instant::now()));
         assert_eq!(nitidez.pontos(), 1290);
     }
 
     #[test]
     fn desce_aos_poucos_quando_aperta() {
         let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
-        assert!(nitidez.conferir_memoria(1400 * MB, inicio));
+        assert!(nitidez.conferir_memoria(1100 * MB, inicio));
         assert_eq!(nitidez.pontos(), 967);
         // A memória do primeiro degrau ainda está sendo devolvida.
-        assert!(!nitidez.conferir_memoria(1400 * MB, inicio + segundos(1)));
-        assert!(nitidez.conferir_memoria(1400 * MB, inicio + segundos(4)));
+        assert!(!nitidez.conferir_memoria(1100 * MB, inicio + segundos(1)));
+        assert!(nitidez.conferir_memoria(1100 * MB, inicio + segundos(4)));
         assert_eq!(nitidez.pontos(), 0);
         assert!(!nitidez.conferir_memoria(100 * MB, inicio + segundos(9)));
     }
@@ -116,7 +117,7 @@ mod tests {
     #[test]
     fn desce_tudo_quando_esta_acabando() {
         let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
-        nitidez.conferir_memoria(1400 * MB, inicio);
+        nitidez.conferir_memoria(1100 * MB, inicio);
         assert!(nitidez.conferir_memoria(700 * MB, inicio + segundos(1)));
         assert_eq!(nitidez.pontos(), 0);
     }
@@ -126,7 +127,7 @@ mod tests {
         let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
         nitidez.conferir_memoria(700 * MB, inicio);
         assert!(!nitidez.trocou_de_tela(3500 * MB, inicio + segundos(60)));
-        assert!(!nitidez.trocou_de_tela(2500 * MB, inicio + segundos(130)));
+        assert!(!nitidez.trocou_de_tela(2100 * MB, inicio + segundos(130)));
         assert!(nitidez.trocou_de_tela(3500 * MB, inicio + segundos(130)));
         assert_eq!(nitidez.pontos(), 967);
         assert!(nitidez.trocou_de_tela(3500 * MB, inicio + segundos(140)));
@@ -139,7 +140,7 @@ mod tests {
         let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
         nitidez.conferir_memoria(700 * MB, inicio);
         nitidez.trocou_de_tela(3500 * MB, inicio + segundos(130));
-        nitidez.conferir_memoria(1400 * MB, inicio + segundos(200));
+        nitidez.conferir_memoria(1100 * MB, inicio + segundos(200));
         assert!(!nitidez.trocou_de_tela(3500 * MB, inicio + segundos(400)));
         assert!(nitidez.trocou_de_tela(3500 * MB, inicio + segundos(441)));
     }

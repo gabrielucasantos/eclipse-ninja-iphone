@@ -103,6 +103,11 @@ async fn pedir_codigo(
 }
 
 impl Sessao {
+    /// Um nome de arquivo só desta conta neste servidor.
+    pub fn apelido(&self) -> String {
+        format!("{}-{}", self.servidor.deslocamento, self.uin)
+    }
+
     /// Confere a conta e descobre o personagem.
     pub async fn entrar(
         cliente: reqwest::Client,

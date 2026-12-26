@@ -6,7 +6,11 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
   valendo enquanto o jogo guardar o ApplicationDomain (apagá-las na hora quebrava a troca de cena na guilda);
 - `System.gc` funciona (antes era vazio);
 - coleta completa quando a memória em uso cresce 48 MB (ou um oitavo, se for mais) ou as texturas crescem 192 MB;
-  ela para o jogo por mais tempo quanto mais memória há em uso, então fica mais rara junto;
+  fica mais rara quanto mais memória há em uso. Ela é feita em fatias de poucos milissegundos por quadro
+  (`FullCollection` em `player.rs`), e o jogo continua entre uma e outra: antes parava tudo por até 0,8 s;
+- `Player::drop_forgotten_assets` solta os arquivos que o jogo carregou e esqueceu no cache dele: quem os usava sumiu
+  sem avisar, e a contagem de uso nunca voltava a zero (`player/forgotten_assets.rs`; os nomes das classes do jogo
+  ficam em `nativo/src/esquecidos.rs`);
 - essa coleta também libera os SWF, as imagens e os sons que nada no jogo alcança mais, mesmo sem
   `unloadAndStop` (antes a biblioteca do Ruffle os prendia para sempre);
 - o carregamento de uma imagem é encerrado ao terminar (antes o Ruffle guardava cada imagem carregada por AS3
@@ -35,6 +39,8 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - `Player::orphan_classes` diz de que tipo elas são, para o registro do app;
 - as imagens temporárias do desenho são soltas quando sobram (`TexturePool::trim`): cada efeito de luz ou transparência
   usa uma do tamanho da tela, e o Ruffle guardava todas as de um quadro cheio até a tela mudar de tamanho;
+- os efeitos de um mesmo quadro são desenhados em lotes de 6 (`draw_in_chunks` em `surface.rs`), e cada lote devolve
+  as imagens temporárias antes do seguinte: antes cada efeito segurava uma do tamanho da tela até o fim do quadro;
 - o desenho espera a placa de vídeo quando ela ainda segura mais de 128 MB de imagens de quadros anteriores
   (`ActiveFrame::submitted`): elas só são devolvidas quando a placa termina, e nas lutas se acumulavam até o iOS
   fechar o app (`nativo/tests/em_voo.rs`);
@@ -43,7 +49,13 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - `Player::remove_forgotten_listeners` tira de uma lista global do jogo os objetos que ele esqueceu lá: cada luta
   deixava um `MotionPlayer` preso no `KeyboardManager`;
 - `Player::read_list` lê números de uma lista do jogo sem mudar nada: é como o app conhece os ninjas do jogador para
-  sugerir times (`nativo/src/comp.rs`);
+  sugerir times (`nativo/src/comp.rs`); `read_texts` lê os nomes das táticas, e `read_list_on_stage` a ajuda ninja,
+  que só existe dentro da tela que a mostra;
+- `scale9Grid` funciona (antes era ignorado): os cantos dos balões e das janelas esticadas mantêm o tamanho
+  (`display_object/nine_slice.rs`). Só imagens com contorno curvo esticam por inteiro, como antes;
+- `Player::is_over_focused_input` diz se o toque foi no campo de texto com o cursor: só assim o app abre o teclado;
+- `Player::has_picture_in_layer` acha a foto que o jogo põe no lugar da luta enquanto carrega a seguinte: o app mantém
+  a imagem aproximada até lá;
 - `take_pooled_texture_peak` mede essas imagens, e `heap::cache_bytes` as dos objetos com filtro, para o registro do app;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.

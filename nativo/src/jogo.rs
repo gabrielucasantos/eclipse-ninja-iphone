@@ -1,8 +1,9 @@
 //! O jogo rodando no Ruffle: arquivos vindos do armazém do app, conexões pelo túnel, som e teclado.
 
 use crate::arquivos::{ORIGEM, Publicacao};
-use crate::comp::{Ninja, Talentos, principal};
+use crate::comp::{Conta, Ninja, Talentos, Tatica, principal};
 use crate::conta::{Conexao, Sessao, tunel};
+use crate::esquecidos;
 use crate::nitidez::Nitidez;
 use async_channel::{Receiver, Sender};
 use futures::executor::{LocalPool, LocalSpawner};
@@ -35,6 +36,7 @@ use ruffle_render::backend::RenderBackend;
 use ruffle_render::quality::StageQuality;
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -179,8 +181,38 @@ impl AudioBackend for Som {
     fn pause(&mut self) {}
 }
 
+/// Se o teclado do iPhone deve estar aberto. O jogo põe o cursor no campo de texto sozinho em várias telas,
+/// como no chat da guilda: só um toque no campo abre o teclado.
+#[derive(Default)]
+struct Teclado {
+    aberto: Cell<bool>,
+    /// Quando o jogo tirou o cursor do campo em que o jogador escrevia.
+    largou: Cell<Option<Instant>>,
+}
+
+/// Ao enviar uma mensagem o cursor sai do campo e volta quando o servidor responde: o teclado volta junto.
+const VOLTA_DO_CURSOR: Duration = Duration::from_secs(2);
+
+impl Teclado {
+    fn tocou_no_campo(&self) {
+        self.aberto.set(true);
+    }
+
+    fn cursor_entrou(&self, agora: Instant) {
+        if self.largou.take().is_some_and(|quando| agora - quando < VOLTA_DO_CURSOR) {
+            self.aberto.set(true);
+        }
+    }
+
+    fn cursor_saiu(&self, agora: Instant) {
+        if self.aberto.replace(false) {
+            self.largou.set(Some(agora));
+        }
+    }
+}
+
 struct Tela {
-    teclado: Rc<Cell<bool>>,
+    teclado: Rc<Teclado>,
     copiado: String,
 }
 
@@ -214,11 +246,11 @@ impl UiBackend for Tela {
     }
 
     fn open_virtual_keyboard(&self) {
-        self.teclado.set(true);
+        self.teclado.cursor_entrou(Instant::now());
     }
 
     fn close_virtual_keyboard(&self) {
-        self.teclado.set(false);
+        self.teclado.cursor_saiu(Instant::now());
     }
 
     fn language(&self) -> LanguageIdentifier {
@@ -274,7 +306,7 @@ pub struct Jogo {
     pub player: Arc<Mutex<Player>>,
     tarefas: LocalPool,
     antes: Instant,
-    teclado: Rc<Cell<bool>>,
+    teclado: Rc<Teclado>,
     pub conexao: Arc<Conexao>,
     pub publicacao: Arc<Publicacao>,
     /// Quadros desenhados, para medir a fluidez.
@@ -291,8 +323,18 @@ pub struct Jogo {
     nitidez: Nitidez,
     /// Quanto o palco está maior que `tamanho`, para caber uma janela alta, ou menor, na luta.
     afastado: f64,
+    /// Os ninjas da ajuda ninja vistos nesta partida, e quando procurou por eles.
+    ajudas: Option<Vec<(u32, u32)>>,
+    ajudas_vistas: Instant,
+    /// Um por conta, para as próximas partidas.
+    arquivo_das_ajudas: PathBuf,
     pub em_luta: bool,
+    /// Quando a tela de luta apareceu pela última vez, e se ela está lá agora.
+    ultima_luta: Instant,
+    luta_aberta: bool,
     carregando: bool,
+    /// Quantas limpezas de memória inteiras já foram conferidas.
+    limpezas: u32,
     acumulo: Instant,
     paradas: Instant,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
@@ -310,6 +352,10 @@ const TELA_CHEIA: &str = "com.tencent.morefun.naruto.plugin.ui.box::IFullScreenB
 /// A tela de luta, que o jogo não deixa passar desta largura: o que sobra vira faixa dos lados.
 const LUTA: &str = "com.tencent.morefun.naruto.plugin.battle.view::BattleView";
 const LARGURA_DA_LUTA: f64 = 1300.0;
+/// Entre uma luta e a seguinte, o jogo desmonta a tela e deixa nesta camada uma foto dela, com a mesma largura.
+const CAMADA_DA_FOTO: &str = "fightUI";
+/// Se a próxima luta não vem, a foto não prende o palco.
+const ESPERA_DA_PROXIMA_LUTA: Duration = Duration::from_secs(60);
 /// Largura do fundo das janelas de tela cheia do jogo, que têm 900 de altura e são cortadas em cima e
 /// embaixo de propósito.
 const LARGURA_DE_TELA_CHEIA: f64 = 1400.0;
@@ -416,11 +462,12 @@ fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Durati
 /// Onde o jogo guarda os ninjas do jogador, e o que ler de cada um.
 const MODELO_DOS_NINJAS: &str = "ninja.model::NinjaModel";
 const LISTA_DOS_NINJAS: &str = "instance.model.list";
-const DADOS_DO_NINJA: [&str; 6] = [
+const DADOS_DO_NINJA: [&str; 7] = [
     "id",
     "level",
     "detail.attack.value",
     "detail.ninjutsu.value",
+    "detail.lifeMax.value",
     "secondAwakenItemInfos.curSkillId",
     "assistCardSkillIdAry",
 ];
@@ -435,6 +482,27 @@ const DADOS_DOS_TALENTOS: [&str; 7] = [
     "talentPageData.skillGroupDatas.skillDatas.unlockLevel",
     "beast",
 ];
+
+/// As táticas do jogador; o 0 é a formação comum.
+const MODELO_DAS_TATICAS: &str = "tactic.model::TacticModel";
+const LISTA_DAS_TATICAS: &str = "singleton.getUniqueModel(0).list";
+const DADOS_DA_TATICA: [&str; 4] = ["level", "positions.type", "positions.addition", "positions.additionPercent"];
+/// As telas que mostram a ajuda ninja, e onde cada uma a guarda: o jogo não a deixa em nenhum outro lugar.
+const TELAS_DA_AJUDA: [(&str, &str); 2] = [
+    ("com.tencent.morefun.naruto.plugin.majorRole.view.talent::TalentPanel", "#ninjaAidItemView.#_data.#ninjaList"),
+    ("com.tencent.morefun.naruto.plugin.ninjaAid.view::NinjiaAidView", "#aidContent.#_data.#ninjaList"),
+];
+const DADOS_DA_AJUDA: [&str; 3] = ["ninjaId", "unlockFlag", "skillInfo.lvl"];
+const INTERVALO_DA_AJUDA: Duration = Duration::from_secs(2);
+
+/// Os liberados e o nível de cada um; os números vêm na ordem de `DADOS_DA_AJUDA`.
+fn ajudas_liberadas(lista: &[Vec<Vec<f64>>]) -> Vec<(u32, u32)> {
+    let ler = |dados: &Vec<Vec<f64>>| {
+        let numero = |i: usize| dados[i].first().copied().unwrap_or(0.0);
+        (numero(1) > 0.0).then(|| (numero(0) as u32, numero(2).max(1.0) as u32))
+    };
+    lista.iter().filter_map(ler).collect()
+}
 
 fn esquecer_lutas(player: &mut Player) {
     player.remove_forgotten_listeners(LUTA_ESQUECIDA, ATALHOS, "removeKeyboardListener", &ATALHOS_DA_LUTA);
@@ -457,8 +525,9 @@ impl Jogo {
     ) -> Result<(Self, AudioMixerProxy), String> {
         let dimensoes = tamanho.dimensoes(1.0);
         let tarefas = LocalPool::new();
-        let teclado = Rc::new(Cell::new(false));
+        let teclado = Rc::new(Teclado::default());
         let conexao = Arc::new(Conexao::default());
+        let arquivo_das_ajudas = publicacao.armazem.ao_lado(&format!("ajuda-ninja-{}.json", sessao.apelido()));
         let mixer = AudioMixer::new(2, crate::AMOSTRAS_POR_SEGUNDO);
         let som = mixer.proxy();
         let base = Url::parse(&format!("{}/", publicacao.base(sessao.uin))).map_err(|e| e.to_string())?;
@@ -506,11 +575,12 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, carregando: false, acumulo: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, carregando: false, limpezas: 0, acumulo: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now() }, som))
     }
 
-    /// Os ninjas do jogador e os talentos dele, como o jogo os recebeu do servidor. Vazio antes de entrar no mundo.
-    pub fn ninjas(&mut self) -> (Vec<Ninja>, Option<Talentos>) {
+    /// O que o jogo já recebeu do servidor sobre o jogador. Vazio antes de entrar no mundo.
+    pub fn conta(&mut self) -> Conta {
+        self.guardar_ajudas();
         let mut player = self.player.lock().unwrap();
         let lista = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &DADOS_DO_NINJA).unwrap_or_default();
         let ninjas: Vec<_> = lista.iter().filter_map(|dados| Ninja::do_jogo(dados)).collect();
@@ -522,7 +592,41 @@ impl Jogo {
         let pagina = ler("instance", &["currentTalentPage"]);
         let pagina = pagina.and_then(|dados| dados[0].first().copied()).unwrap_or(0.0).max(0.0);
         let talentos = ler(&format!("instance.talentDict.{pagina}"), &DADOS_DOS_TALENTOS);
-        (ninjas, talentos.and_then(|dados| Talentos::do_jogo(&dados, nivel)))
+        let talentos = talentos.and_then(|dados| Talentos::do_jogo(&dados, nivel));
+        let taticas = player.read_list(MODELO_DAS_TATICAS, LISTA_DAS_TATICAS, &DADOS_DA_TATICA);
+        let nomes = player.read_texts(MODELO_DAS_TATICAS, &format!("{LISTA_DAS_TATICAS}.name"));
+        // Antes de o servidor mandar, a lista existe vazia.
+        let taticas = taticas.zip(nomes).filter(|(dados, nomes)| !dados.is_empty() && dados.len() == nomes.len());
+        let taticas = taticas.map(|(dados, nomes)| {
+            nomes.into_iter().zip(&dados).filter_map(|(nome, dados)| Tatica::do_jogo(nome, dados)).collect()
+        });
+        drop(player);
+        Conta { ninjas, talentos, taticas, ajudas: self.ajudas.clone().or_else(|| self.ajudas_guardadas()) }
+    }
+
+    /// Se uma tela mostra a ajuda ninja agora, guarda a lista: vale até nas próximas vezes que o app abrir.
+    fn guardar_ajudas(&mut self) {
+        self.ajudas_vistas = Instant::now();
+        let mut player = self.player.lock().unwrap();
+        let mut telas = TELAS_DA_AJUDA.iter();
+        let lista = telas.find_map(|(classe, lista)| {
+            player.read_list_on_stage(classe, lista, &DADOS_DA_AJUDA).filter(|lista| !lista.is_empty())
+        });
+        drop(player);
+        let Some(ajudas) = lista.map(|lista| ajudas_liberadas(&lista)) else {
+            return;
+        };
+        if self.ajudas.as_ref() != Some(&ajudas) {
+            let texto = serde_json::json!(ajudas).to_string();
+            if let Err(e) = std::fs::write(&self.arquivo_das_ajudas, texto) {
+                tracing::error!("Não guardou a ajuda ninja: {e}");
+            }
+            self.ajudas = Some(ajudas);
+        }
+    }
+
+    fn ajudas_guardadas(&self) -> Option<Vec<(u32, u32)>> {
+        serde_json::from_slice(&std::fs::read(&self.arquivo_das_ajudas).ok()?).ok()
     }
 
     pub fn quadro(&mut self) {
@@ -547,8 +651,12 @@ impl Jogo {
         }
         if !self.de_fundo && ver_janelas {
             self.enquadrar();
+            if self.ajudas_vistas.elapsed() >= INTERVALO_DA_AJUDA {
+                self.guardar_ajudas();
+            }
         }
         if ver_janelas {
+            self.soltar_esquecidos();
             if self.acumulo.elapsed() >= INTERVALO_DO_ACUMULO {
                 self.anotar_acumulo();
             }
@@ -646,7 +754,23 @@ impl Jogo {
 
     /// A luta ocupa a tela toda, sem as faixas dos lados.
     fn ajustar_a_luta(&mut self) {
-        let em_luta = self.player.lock().unwrap().is_on_stage(LUTA);
+        let mut player = self.player.lock().unwrap();
+        let aberta = player.is_on_stage(LUTA);
+        if aberta {
+            self.ultima_luta = Instant::now();
+        }
+        let entre_lutas = self.em_luta
+            && !aberta
+            && self.ultima_luta.elapsed() < ESPERA_DA_PROXIMA_LUTA
+            && player.has_picture_in_layer(CAMADA_DA_FOTO);
+        if self.luta_aberta && entre_lutas {
+            // O palco não muda, mas a luta que acabou já pode sair da memória.
+            esquecer_lutas(&mut player);
+            player.collect_at_good_moment();
+        }
+        self.luta_aberta = aberta;
+        drop(player);
+        let em_luta = aberta || entre_lutas;
         if em_luta != self.em_luta && !self.janela_abrindo() {
             self.em_luta = em_luta;
             self.proposta = 0.0;
@@ -663,7 +787,7 @@ impl Jogo {
         }
     }
 
-    /// A limpeza de memória para o jogo por um instante, que não se nota enquanto ele troca de mapa.
+    /// A limpeza de memória gasta um pouco de cada quadro, o que não se nota enquanto o jogo troca de mapa.
     fn limpar_na_troca_de_tela(&mut self) {
         let mut player = self.player.lock().unwrap();
         let carregando = player.is_on_stage(CARREGANDO);
@@ -679,6 +803,23 @@ impl Jogo {
     /// O iOS avisou que falta memória: limpa sem esperar a troca de tela, a não ser que tenha acabado de limpar à toa.
     pub fn limpar(&mut self) {
         self.player.lock().unwrap().collect_at_good_moment();
+    }
+
+    /// Logo depois de uma limpeza dá para saber quais arquivos ninguém mais usa: saem da memória na próxima.
+    fn soltar_esquecidos(&mut self) {
+        let mut player = self.player.lock().unwrap();
+        let limpezas = player.full_collections();
+        if limpezas == self.limpezas {
+            return;
+        }
+        self.limpezas = limpezas;
+        let (arquivos, animacoes) = esquecidos::soltar(&mut player);
+        if arquivos.dropped + animacoes.dropped >= 10 {
+            tracing::warn!(
+                "Esquecidos: soltou {} de {} arquivos e {} de {} animações (limpeza {limpezas})",
+                arquivos.dropped, arquivos.cached, animacoes.dropped, animacoes.cached
+            );
+        }
     }
 
     /// As animações que o jogo guarda fora da tela só aumentam durante a partida: anota de que tipo são.
@@ -731,19 +872,22 @@ impl Jogo {
         player.set_mouse_in_stage(true);
         player.handle_event(PlayerEvent::MouseMove { x, y });
         let button = MouseButton::Left;
-        match toque {
+        match &toque {
             Toque::Comecou => player.handle_event(PlayerEvent::MouseDown { x, y, button, index: None }),
             Toque::Terminou => player.handle_event(PlayerEvent::MouseUp { x, y, button }),
             Toque::Moveu => false,
         };
+        if matches!(toque, Toque::Comecou) && player.is_over_focused_input() {
+            self.teclado.tocou_no_campo();
+        }
     }
 
     pub fn quer_teclado(&self) -> bool {
-        self.teclado.get()
+        self.teclado.aberto.get()
     }
 
     pub fn fechar_teclado(&self) {
-        self.teclado.set(false);
+        self.teclado.aberto.set(false);
     }
 
     pub fn escrever(&mut self, texto: &str) {
@@ -792,6 +936,34 @@ mod tests {
         assert_eq!(medidas(1290, 800.0 / 750.0), (2442, 1290, 161.0));
         assert_eq!(medidas(0, 1.0), (1420, 750, 100.0));
         assert_eq!(medidas(0, 800.0 / 750.0), (1515, 800, 100.0));
+    }
+
+    #[test]
+    fn o_teclado_so_abre_com_um_toque_no_campo() {
+        let (teclado, agora) = (Teclado::default(), Instant::now());
+        let depois = |segundos| agora + Duration::from_secs(segundos);
+        // O chat da guilda abre com o cursor no campo.
+        teclado.cursor_entrou(agora);
+        assert!(!teclado.aberto.get());
+        teclado.tocou_no_campo();
+        assert!(teclado.aberto.get());
+        // Depois de enviar, o cursor volta e o teclado também.
+        teclado.cursor_saiu(depois(10));
+        assert!(!teclado.aberto.get());
+        teclado.cursor_entrou(depois(11));
+        assert!(teclado.aberto.get());
+        // Muito depois já é outra tela.
+        teclado.cursor_saiu(depois(20));
+        teclado.cursor_saiu(depois(23));
+        teclado.cursor_entrou(depois(23));
+        assert!(!teclado.aberto.get());
+    }
+
+    #[test]
+    fn so_conta_a_ajuda_ninja_liberada() {
+        let ninja = |id: f64, liberado: f64, nivel: &[f64]| vec![vec![id], vec![liberado], nivel.to_vec()];
+        let lista = [ninja(1.0, 1.0, &[3.0]), ninja(2.0, 0.0, &[]), ninja(3.0, 1.0, &[])];
+        assert_eq!(ajudas_liberadas(&lista), [(1, 3), (3, 1)]);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 pub mod arquivos;
 pub mod comp;
 pub mod conta;
+pub mod esquecidos;
 pub mod jogo;
 pub mod nitidez;
 pub mod rede;
@@ -462,21 +463,23 @@ pub extern "C" fn en_pico_das_temporarias() -> u64 {
     ruffle_render_wgpu::take_pooled_texture_peak() as u64
 }
 
-/// Começa a montar o melhor time para a ilusão de perseguição com os ninjas do jogador; sai em `en_comp`.
+/// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
+/// 2 Vontade e 3 PvP. Pedir outra abandona a conta da anterior.
 #[unsafe(no_mangle)]
-pub extern "C" fn en_montar_comp() {
+pub extern "C" fn en_montar_comp(aba: i32) {
     let app = app();
     let pedido = {
         let mut comp = app.comp.lock().unwrap();
         *comp = (comp.0 + 1, Comp::Pensando);
         comp.0
     };
-    let Some(((ninjas, talentos), publicacao)) = com_jogo(|jogo| (jogo.ninjas(), jogo.publicacao.clone())) else {
+    let Some((conta, publicacao)) = com_jogo(|jogo| (jogo.conta(), jogo.publicacao.clone())) else {
         app.comp.lock().unwrap().1 = Comp::Falhou("O jogo não está aberto.".into());
         return;
     };
+    let comp::Conta { ninjas, talentos, taticas, ajudas } = &conta;
     tracing::warn!(
-        "Comp: {} ninjas, {} com atributos, {} despertos; talentos: {talentos:?}",
+        "Comp: {} ninjas, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}",
         ninjas.len(),
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
         ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count()
@@ -487,10 +490,11 @@ pub extern "C" fn en_montar_comp() {
             for caminho in comp::ARQUIVOS {
                 arquivos.push(publicacao.atender(caminho, 0).await?.ok_or("O jogo não publica mais as fichas.")?);
             }
-            // A conta leva perto de um segundo: fora das threads da rede.
+            // A conta demora: fora das threads da rede.
             let conta = tokio::task::spawn_blocking(move || {
                 let fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
-                comp::montar(&fichas, &ninjas, talentos)
+                let desistiu = || app.comp.lock().unwrap().0 != pedido;
+                comp::montar(&fichas, conta, comp::Aba::nova(aba), &desistiu)
             });
             let montagem = conta.await.map_err(|e| e.to_string())??;
             // Sem um desenho a tela mostra só o nome.

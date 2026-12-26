@@ -26,6 +26,9 @@ private func enviarRelatorio(de tela: UIViewController) {
     tela.present(envio, animated: true)
 }
 
+/// Vai no nome dos arquivos que o app gera, para saber de que versão são.
+private let numeroDaBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+
 // MARK: - Relatório
 
 /// Quando esta execução do app começou.
@@ -34,14 +37,14 @@ private var aberturaDoApp = Date()
 /// Junta em um texto só a medição da última partida e os erros. Nada disso tem a senha.
 enum Relatorio {
     static func escrever(em pasta: URL) throws -> URL {
-        let arquivo = pasta.appendingPathComponent("relatorio-eclipse.txt")
+        let arquivo = pasta.appendingPathComponent("relatorio-eclipse-build\(numeroDaBuild).txt")
         try montar().write(to: arquivo, atomically: true, encoding: .utf8)
         return arquivo
     }
 
     private static func montar() -> String {
         let app = Bundle.main.infoDictionary ?? [:]
-        let versao = "\(app["CFBundleShortVersionString"] ?? "?") (build \(app["CFBundleVersion"] ?? "?"))"
+        let versao = "\(app["CFBundleShortVersionString"] ?? "?") (build \(numeroDaBuild))"
         var partes = ["""
         RELATÓRIO DO ECLIPSE NINJA
         Gerado em \(data(Date()))
@@ -423,10 +426,6 @@ final class Medicao {
         // A prova automática guarda o relatório, para conferir como ele sai.
         if ProcessInfo.processInfo.environment["EN_PROVA"] != nil { _ = try? Relatorio.escrever(em: pastaDoJogo) }
     }
-
-    static func descrever(_ r: Resumo) -> String {
-        "Última partida: \(Int(r.minutos)) min · \(Int(r.quadrosPorSegundo.rounded())) quadros por segundo · \(r.memoria) MB"
-    }
 }
 
 // MARK: - Som
@@ -708,7 +707,7 @@ final class JogoViewController: UIViewController {
         medicao.salvar()
         let menu = UIAlertController(title: "Eclipse Ninja", message: nil, preferredStyle: .alert)
         menu.addAction(UIAlertAction(title: "Continuar", style: .cancel))
-        menu.addAction(UIAlertAction(title: "Melhor comp: ilusão de perseguição", style: .default) { [weak self] _ in
+        menu.addAction(UIAlertAction(title: "Melhor comp", style: .default) { [weak self] _ in
             let comp = CompViewController()
             comp.modalPresentationStyle = .overFullScreen
             self?.present(comp, animated: true)
@@ -753,13 +752,16 @@ final class CompViewController: UIViewController {
             let depois: String
         }
         let nota: Int
-        let perseguicoes_por_rodada: Double
+        let resumo: String
         let ninjas: [Membro]
         let talentos: [Item]
+        let tatica: String?
+        let ajuda: Item?
         let corrente: [Elo]
     }
     private struct Resposta: Decodable {
         struct Montagem: Decodable {
+            let titulo: String
             let aviso: String?
             let sugestoes: [Sugestao]
         }
@@ -768,13 +770,19 @@ final class CompViewController: UIViewController {
         let imagens: [String: [UInt8]]?
     }
 
+    /// Na ordem que `en_montar_comp` espera, com o nome que entra no arquivo.
+    private static let abas = [("Força", "forca"), ("Coração", "coracao"), ("Vontade", "vontade"), ("PvP", "pvp")]
     private let recado = UILabel()
+    private let aba = UISegmentedControl(items: CompViewController.abas.map { $0.0 })
     private let escolha = UISegmentedControl()
     private let rolagem = UIScrollView()
     private lazy var salvar = UIButton(configuration: .plain(), primaryAction: UIAction(title: "Salvar PNG") { [weak self] _ in
         self?.compartilhar()
     })
+    private var titulo = ""
     private var sugestoes: [Sugestao] = []
+    /// As abas já montadas, para voltar a elas sem esperar.
+    private var prontas: [Int: Resposta] = [:]
     private var imagens: [String: UIImage] = [:]
     private var folha: UIView?
     private var espera: Timer?
@@ -789,15 +797,14 @@ final class CompViewController: UIViewController {
             self?.dismiss(animated: true)
         })
         escolha.addAction(UIAction { [weak self] _ in self?.mostrar() }, for: .valueChanged)
-        escolha.isHidden = true
-        salvar.isHidden = true
-        let topo = UIStackView(arrangedSubviews: [escolha, UIView(), salvar, fechar])
+        aba.addAction(UIAction { [weak self] _ in self?.montar() }, for: .valueChanged)
+        aba.selectedSegmentIndex = 0
+        let topo = UIStackView(arrangedSubviews: [aba, escolha, UIView(), salvar, fechar])
         topo.spacing = 8
         topo.alignment = .center
         recado.numberOfLines = 0
         recado.font = .preferredFont(forTextStyle: .footnote)
         recado.textColor = .secondaryLabel
-        recado.text = "Montando os times com seus ninjas…"
         let tudo = UIStackView(arrangedSubviews: [topo, recado, rolagem])
         tudo.axis = .vertical
         tudo.spacing = 6
@@ -810,7 +817,20 @@ final class CompViewController: UIViewController {
             tudo.trailingAnchor.constraint(equalTo: area.trailingAnchor, constant: -8),
             tudo.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
-        en_montar_comp()
+        montar()
+    }
+
+    private func montar() {
+        espera?.invalidate()
+        folha?.removeFromSuperview()
+        folha = nil
+        escolha.removeAllSegments()
+        escolha.isHidden = true
+        salvar.isHidden = true
+        recado.isHidden = false
+        if let pronta = prontas[aba.selectedSegmentIndex] { return abrir(pronta) }
+        recado.text = "Montando os times com seus ninjas…"
+        en_montar_comp(Int32(aba.selectedSegmentIndex))
         espera = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.conferir() }
     }
 
@@ -827,10 +847,16 @@ final class CompViewController: UIViewController {
             recado.text = "Não deu para ler a resposta do motor."
             return
         }
+        abrir(resposta)
+    }
+
+    private func abrir(_ resposta: Resposta) {
         guard let montagem = resposta.montagem, !montagem.sugestoes.isEmpty else {
             recado.text = resposta.erro ?? "Não deu para montar os times."
             return
         }
+        prontas[aba.selectedSegmentIndex] = resposta
+        titulo = montagem.titulo
         imagens = (resposta.imagens ?? [:]).compactMapValues { UIImage(data: Data($0)) }
         sugestoes = montagem.sugestoes
         recado.text = montagem.aviso
@@ -846,7 +872,7 @@ final class CompViewController: UIViewController {
 
     private func mostrar() {
         folha?.removeFromSuperview()
-        let nova = FolhaDaComp(sugestoes[escolha.selectedSegmentIndex], imagens: imagens)
+        let nova = FolhaDaComp(titulo, sugestoes[escolha.selectedSegmentIndex], imagens: imagens)
         nova.translatesAutoresizingMaskIntoConstraints = false
         rolagem.addSubview(nova)
         let conteudo = rolagem.contentLayoutGuide
@@ -862,8 +888,8 @@ final class CompViewController: UIViewController {
     }
 
     /// O PNG sai inteiro, com o mesmo tamanho em qualquer aparelho, mesmo que na tela precise rolar.
-    private static func png(_ sugestao: Sugestao, _ imagens: [String: UIImage]) -> Data {
-        let desenho = FolhaDaComp(sugestao, imagens: imagens)
+    private static func png(_ titulo: String, _ sugestao: Sugestao, _ imagens: [String: UIImage]) -> Data {
+        let desenho = FolhaDaComp(titulo, sugestao, imagens: imagens)
         let largura: CGFloat = 800
         desenho.overrideUserInterfaceStyle = .dark
         desenho.frame = CGRect(x: 0, y: 0, width: largura, height: 2000)
@@ -883,8 +909,9 @@ final class CompViewController: UIViewController {
 
     private func compartilhar() {
         let numero = escolha.selectedSegmentIndex
-        let arquivo = FileManager.default.temporaryDirectory.appendingPathComponent("comp-forca-\(numero + 1).png")
-        guard (try? Self.png(sugestoes[numero], imagens).write(to: arquivo)) != nil else { return }
+        let nome = "comp-\(Self.abas[aba.selectedSegmentIndex].1)-\(numero + 1)-build\(numeroDaBuild).png"
+        let arquivo = FileManager.default.temporaryDirectory.appendingPathComponent(nome)
+        guard (try? Self.png(titulo, sugestoes[numero], imagens).write(to: arquivo)) != nil else { return }
         let envio = UIActivityViewController(activityItems: [arquivo], applicationActivities: nil)
         envio.popoverPresentationController?.sourceView = salvar
         present(envio, animated: true)
@@ -898,11 +925,12 @@ final class CompViewController: UIViewController {
             #"{"nome": "\#($0)", "casa": \#($1), "retrato": "", "esoterica": "Estilo de Partículas - Jutsu Desmantelamento Atômico"}"#
         }
         let talento = #"{"nome": "Jutsu Multiclones das Sombras", "icone": ""}"#
-        let json = #"{"nota": 100, "perseguicoes_por_rodada": 6.5, "ninjas": [\#(ninjas.joined(separator: ","))], "#
+        let json = #"{"nota": 100, "resumo": "Dano: 9% esotérica, 88% perseguição e 3% ataque padrão. 6,5 perseguições por rodada, em média.", "ninjas": [\#(ninjas.joined(separator: ","))], "#
             + #""talentos": [\#(Array(repeating: talento, count: 5).joined(separator: ","))], "#
+            + #""tatica": "Formação do Lobo", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#
             + #""corrente": [\#(Array(repeating: elo, count: 7).joined(separator: ","))]}"#
         guard let sugestao = try? JSONDecoder().decode(Sugestao.self, from: Data(json.utf8)) else { return }
-        try? png(sugestao, [:]).write(to: pasta.appendingPathComponent("comp.png"))
+        try? png("Ilusão Infinita · Força (perseguição)", sugestao, [:]).write(to: pasta.appendingPathComponent("comp.png"))
     }
     #endif
 }
@@ -914,21 +942,26 @@ private final class FolhaDaComp: UIView {
     private static let cinza = UIColor(white: 0.6, alpha: 1)
     private static let fundo = UIColor(white: 0.11, alpha: 1)
 
-    init(_ sugestao: CompViewController.Sugestao, imagens: [String: UIImage]) {
+    init(_ titulo: String, _ sugestao: CompViewController.Sugestao, imagens: [String: UIImage]) {
         self.imagens = imagens
         super.init(frame: .zero)
         backgroundColor = .black
-        let media = String(format: "%.1f", sugestao.perseguicoes_por_rodada).replacingOccurrences(of: ".", with: ",")
         let direita = coluna([
-            titulo("TALENTOS DO SEU PERSONAGEM"),
+            self.titulo("TALENTOS DO SEU PERSONAGEM"),
             coluna(sugestao.talentos.map { linha([icone($0, 24), letra($0.nome, 13), UIView()]) }, 3),
-            titulo("MAIOR CORRENTE"),
+            self.titulo("MAIOR CORRENTE"),
             coluna(sugestao.corrente.enumerated().map { elo($0 + 1, $1) }, 4),
-            letra("\(media) perseguições por rodada, em média. Estimativa pelas fichas do jogo.", 11, cor: Self.cinza),
+            letra("\(sugestao.resumo) Estimativa pelas fichas do jogo.", 11, cor: Self.cinza),
         ], 7)
-        let esquerda = coluna([titulo("FORMAÇÃO (o número é a ordem de ação; a direita é a frente)"), grade(sugestao.ninjas)]
-            + esotericas(sugestao.ninjas), 7)
-        let nome = letra("Ilusão Infinita · Força (perseguição)", 18, peso: .bold)
+        var partes: [UIView] = [self.titulo("FORMAÇÃO (o número é a ordem de ação; a direita é a frente)"), grade(sugestao.ninjas)]
+        if let tatica = sugestao.tatica {
+            partes += [self.titulo("TÁTICA"), letra(tatica, 13, peso: .semibold)]
+        }
+        if let ajuda = sugestao.ajuda {
+            partes += [self.titulo("AJUDA NINJA"), linha([icone(ajuda, 32), letra(ajuda.nome, 13, peso: .semibold), UIView()])]
+        }
+        let esquerda = coluna(partes + esotericas(sugestao.ninjas), 7)
+        let nome = letra(titulo, 18, peso: .bold)
         let lados = UIStackView(arrangedSubviews: [esquerda, direita])
         lados.spacing = 18
         lados.alignment = .top
@@ -1184,8 +1217,8 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
         baixar.addTarget(self, action: #selector(tocouBaixar), for: .touchUpInside)
         darTitulo(reparar, "Reparar cliente")
         reparar.addTarget(self, action: #selector(tocouReparar), for: .touchUpInside)
-        let configurar = atalho("Configurar", .white) { $0.abrirConfiguracoes() }
-        let atalhos = UIStackView(arrangedSubviews: [baixar, reparar, configurar])
+        let relatorio = atalho("Baixar relatório", .white) { enviarRelatorio(de: $0) }
+        let atalhos = UIStackView(arrangedSubviews: [baixar, reparar, relatorio])
         atalhos.distribution = .equalSpacing
 
         aviso.textColor = .systemOrange
@@ -1289,16 +1322,6 @@ final class EntradaViewController: UIViewController, UITextFieldDelegate {
         grupo.axis = .vertical
         grupo.spacing = 3
         return grupo
-    }
-
-    private func abrirConfiguracoes() {
-        let ultima = Medicao.anterior(arquivoDaMedicao).map(Medicao.descrever)
-        let menu = UIAlertController(title: "Configurar", message: ultima, preferredStyle: .alert)
-        menu.addAction(UIAlertAction(title: "Enviar relatório", style: .default) { [weak self] _ in
-            if let self { enviarRelatorio(de: self) }
-        })
-        menu.addAction(UIAlertAction(title: "Fechar", style: .cancel))
-        present(menu, animated: true)
     }
 
     func textFieldShouldReturn(_ campo: UITextField) -> Bool {

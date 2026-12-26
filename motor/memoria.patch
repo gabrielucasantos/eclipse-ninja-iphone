@@ -1558,7 +1558,7 @@ index 8b02cb56..935256a1 100644
      pub root_swf: &'gc mut SwfMovie<'gc>,
  
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index 61b8ae19..e0b57e7a 100644
+index 61b8ae19..2d585502 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
 @@ -8,6 +8,7 @@ use crate::avm2::{
@@ -1577,7 +1577,15 @@ index 61b8ae19..e0b57e7a 100644
  use swf::{CharacterId, Color, ColorTransform, Fixed8, Point, Rectangle, Twips};
  
  mod avm1_button;
-@@ -110,6 +112,9 @@ pub struct BitmapCache {
+@@ -37,6 +39,7 @@ mod interactive;
+ mod loader_display;
+ mod morph_shape;
+ mod movie_clip;
++mod nine_slice;
+ mod stage;
+ mod text;
+ mod text_line;
+@@ -110,6 +113,9 @@ pub struct BitmapCache {
      /// The current contents of the cache, if any. Values are post-filters.
      bitmap: Option<BitmapInfo>,
  
@@ -1587,7 +1595,7 @@ index 61b8ae19..e0b57e7a 100644
      /// Whether we warned that this bitmap was too large to be cached
      warned_for_oversize: bool,
  }
-@@ -177,8 +182,11 @@ impl BitmapCache {
+@@ -177,8 +183,11 @@ impl BitmapCache {
                  height: actual_height.get(),
                  handle,
              });
@@ -1600,7 +1608,7 @@ index 61b8ae19..e0b57e7a 100644
          }
      }
  
-@@ -187,6 +195,7 @@ impl BitmapCache {
+@@ -187,6 +196,7 @@ impl BitmapCache {
      /// temporarily disabled.
      fn clear(&mut self) {
          self.bitmap = None;
@@ -1608,7 +1616,7 @@ index 61b8ae19..e0b57e7a 100644
      }
  
      fn bitmap(&self) -> Option<BitmapInfo> {
-@@ -318,6 +327,9 @@ pub struct DisplayObjectBase<'gc> {
+@@ -318,6 +328,9 @@ pub struct DisplayObjectBase<'gc> {
  
      /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
      scaling_grid: Cell<Rectangle<Twips>>,
@@ -1618,7 +1626,7 @@ index 61b8ae19..e0b57e7a 100644
  }
  
  #[derive(Clone)]
-@@ -362,6 +374,7 @@ impl Default for DisplayObjectBase<'_> {
+@@ -362,6 +375,7 @@ impl Default for DisplayObjectBase<'_> {
              flags: Cell::new(DisplayObjectFlags::VISIBLE),
              scroll_rect: Cell::new(None),
              next_scroll_rect: Default::default(),
@@ -1626,7 +1634,7 @@ index 61b8ae19..e0b57e7a 100644
              scaling_grid: Default::default(),
          }
      }
-@@ -690,6 +703,10 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -690,6 +704,10 @@ impl<'gc> DisplayObjectBase<'gc> {
          self.contains_flag(DisplayObjectFlags::AVM1_PENDING_REMOVAL)
      }
  
@@ -1637,7 +1645,7 @@ index 61b8ae19..e0b57e7a 100644
      pub fn should_skip_next_enter_frame(&self) -> bool {
          self.contains_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME)
      }
-@@ -1955,8 +1972,10 @@ pub trait TDisplayObject<'gc>:
+@@ -1955,8 +1973,10 @@ pub trait TDisplayObject<'gc>:
      #[no_dynamic]
      fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
          let had_parent = self.parent().is_some();
@@ -1648,7 +1656,7 @@ index 61b8ae19..e0b57e7a 100644
          let parent_removed = had_parent && parent.is_none();
  
          if parent_removed {
-@@ -1968,6 +1987,18 @@ pub trait TDisplayObject<'gc>:
+@@ -1968,6 +1988,18 @@ pub trait TDisplayObject<'gc>:
          }
      }
  
@@ -1686,6 +1694,115 @@ index 02f3cce0..382bf697 100644
      fn all_state_children(
          &self,
          weird_order: bool,
+diff --git a/core/src/display_object/graphic.rs b/core/src/display_object/graphic.rs
+index 63694f87..d4ec6be4 100644
+--- a/core/src/display_object/graphic.rs
++++ b/core/src/display_object/graphic.rs
+@@ -4,6 +4,7 @@ use crate::avm2::{
+     StageObject as Avm2StageObject,
+ };
+ use crate::context::{RenderContext, UpdateContext};
++use crate::display_object::nine_slice::NineSlice;
+ use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
+ use crate::drawing::Drawing;
+ use crate::library::MovieLibrarySource;
+@@ -17,7 +18,9 @@ use gc_arena::{Collect, Gc, Mutation};
+ use ruffle_common::utils::HasPrefixField;
+ use ruffle_render::backend::ShapeHandle;
+ use ruffle_render::commands::CommandHandler;
++use ruffle_render::matrix::Matrix;
+ use std::cell::{OnceCell, RefCell, RefMut};
++use std::collections::VecDeque;
+ use swf::{CharacterId, Point, Rectangle, Twips};
+ 
+ #[derive(Clone, Collect, Copy)]
+@@ -59,6 +62,7 @@ impl<'gc> Graphic<'gc> {
+             shape: swf_shape,
+             movie,
+             scaled_handle: RefCell::new(TessellationCache::new()),
++            sliced_handles: Default::default(),
+         };
+ 
+         Graphic(Gc::new(
+@@ -93,6 +97,7 @@ impl<'gc> Graphic<'gc> {
+             },
+             movie: *context.root_swf,
+             scaled_handle: RefCell::new(TessellationCache::new()),
++            sliced_handles: Default::default(),
+         };
+ 
+         Graphic(Gc::new(
+@@ -168,6 +173,49 @@ impl<'gc> Graphic<'gc> {
+ 
+         new_handle
+     }
++
++    /// The handle of the shape divided for the `scale9Grid` of its parent, if it has one.
++    fn sliced_handle(
++        self,
++        context: &mut RenderContext<'_, 'gc>,
++        current_scale: f32,
++    ) -> Option<ShapeHandle> {
++        /// How many sizes to keep. The windows of the same content share the shape.
++        const MAX_SIZES: usize = 16;
++
++        let parent = self.parent()?;
++        let grid = parent.scaling_grid();
++        if grid == Default::default() || !grid.is_valid() {
++            return None;
++        }
++        let bounds = parent.bounds_with_transform(&Matrix::IDENTITY, BoundsMode::Engine);
++        let slice = NineSlice::new(&parent.base().matrix(), bounds, grid, &self.base().matrix())?;
++
++        let shared = self.0.shared.get();
++        let mut handles = shared.sliced_handles.borrow_mut();
++        if let Some(i) = handles.iter().position(|(known, _)| *known == slice) {
++            let known = handles.remove(i)?;
++            let handle = known.1.clone();
++            handles.push_back(known);
++            return handle;
++        }
++        let library = context
++            .library
++            .library_for_movie(shared.movie)
++            .expect("Graphic's movie has a library");
++        let handle = slice.apply((&shared.shape).into()).map(|shape| {
++            context.renderer.register_shape_with_scale(
++                shape,
++                &MovieLibrarySource { library },
++                current_scale,
++            )
++        });
++        if handles.len() == MAX_SIZES {
++            handles.pop_front();
++        }
++        handles.push_back((slice, handle.clone()));
++        handle
++    }
+ }
+ 
+ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+@@ -258,7 +306,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+             let scale_y = f32::abs(matrix.b + matrix.d);
+             let current_scale = ((scale_x * scale_x + scale_y * scale_y) / 2.0).sqrt();
+ 
+-            let handle = self.get_or_retessellate_handle(context, current_scale);
++            let handle = self
++                .sliced_handle(context, current_scale)
++                .unwrap_or_else(|| self.get_or_retessellate_handle(context, current_scale));
+ 
+             context.commands.render_shape(handle, transform)
+         }
+@@ -343,4 +393,9 @@ struct GraphicShared<'gc> {
+ 
+     #[collect(require_static)]
+     scaled_handle: RefCell<TessellationCache>,
++
++    /// The shape divided for the `scale9Grid` of its parents, at each size it was last drawn with.
++    /// There is no handle if it can't be divided.
++    #[collect(require_static)]
++    sliced_handles: RefCell<VecDeque<(NineSlice, Option<ShapeHandle>)>>,
+ }
 diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
 index 87da280c..7a88826b 100644
 --- a/core/src/display_object/movie_clip.rs
@@ -1758,6 +1875,557 @@ index 87da280c..7a88826b 100644
      fn check_has_pending_script(self) {
          let has_pending_script = self.has_frame_script(self.0.current_frame.get());
          self.set_has_pending_script(has_pending_script);
+diff --git a/core/src/display_object/nine_slice.rs b/core/src/display_object/nine_slice.rs
+new file mode 100644
+index 00000000..d5c3f1fe
+--- /dev/null
++++ b/core/src/display_object/nine_slice.rs
+@@ -0,0 +1,545 @@
++//! `scale9Grid`: the corners of a scaled movie clip keep their size, and only what is between them
++//! stretches.
++
++use ruffle_render::matrix::Matrix;
++use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath};
++use std::borrow::Cow;
++use swf::{Fixed16, Point, Rectangle, Twips};
++
++/// How one axis stretches. All values are in twips, in the coordinates of the movie clip.
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct Axis {
++    /// The start of the clip, the two lines of the grid, and the end of the clip.
++    from: [f64; 4],
++    /// Where each of those goes, before the scale of the clip applies.
++    to: [f64; 4],
++}
++
++impl Axis {
++    fn new(bounds: (Twips, Twips), grid: (Twips, Twips), scale: f32) -> Option<Self> {
++        let twips = |value: Twips| f64::from(value.get());
++        let scale = f64::from(scale);
++        let from = [
++            twips(bounds.0),
++            twips(grid.0),
++            twips(grid.1),
++            twips(bounds.1),
++        ];
++        if scale <= 0.0 || !from.is_sorted() || from[1] == from[2] {
++            return None;
++        }
++        let (start, end) = (from[1] - from[0], from[3] - from[2]);
++        // Smaller than its corners: nothing is left between them, and they share the space.
++        let corners = (start + end) / scale;
++        let fit = ((from[3] - from[0]) / corners.max(f64::MIN_POSITIVE)).min(1.0);
++        let to = [
++            from[0],
++            from[0] + start / scale * fit,
++            from[3] - end / scale * fit,
++            from[3],
++        ];
++        Some(Self { from, to })
++    }
++
++    /// The factor and offset of a region: 0, 1 or 2.
++    fn region(&self, region: usize) -> (f64, f64) {
++        let size = self.from[region + 1] - self.from[region];
++        let factor = if size > 0.0 {
++            (self.to[region + 1] - self.to[region]) / size
++        } else {
++            1.0
++        };
++        (factor, self.to[region] - self.from[region] * factor)
++    }
++
++    fn map(&self, value: f64) -> f64 {
++        let region = match value {
++            _ if value < self.from[1] => 0,
++            _ if value <= self.from[2] => 1,
++            _ => 2,
++        };
++        let (factor, offset) = self.region(region);
++        value * factor + offset
++    }
++
++    /// The same, but in the coordinates of a child with this scale and position.
++    fn for_child(self, scale: f32, position: Twips) -> Self {
++        let convert = |value| (value - f64::from(position.get())) / f64::from(scale);
++        Self {
++            from: self.from.map(convert),
++            to: self.to.map(convert),
++        }
++    }
++
++    /// The start and end of each region that shows, with its factor and offset. What is outside of
++    /// the clip goes with the region next to it.
++    fn regions(&self) -> impl Iterator<Item = (f64, f64, (f64, f64))> {
++        (0..3).filter_map(|region| {
++            let start = if region == 0 {
++                f64::MIN
++            } else {
++                self.from[region]
++            };
++            let end = if region == 2 {
++                f64::MAX
++            } else {
++                self.from[region + 1]
++            };
++            let stretch = self.region(region);
++            (start < end && stretch.0 > 1e-6).then_some((start, end, stretch))
++        })
++    }
++}
++
++/// How the shapes of a movie clip stretch.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct NineSlice {
++    x: Axis,
++    y: Axis,
++}
++
++impl NineSlice {
++    /// `bounds` and `grid` are in the coordinates of the clip, and `child` places the shape in it.
++    /// Returns nothing if the shape has to stretch as a whole.
++    pub fn new(
++        clip: &Matrix,
++        bounds: Rectangle<Twips>,
++        grid: Rectangle<Twips>,
++        child: &Matrix,
++    ) -> Option<Self> {
++        let turned = |matrix: &Matrix| matrix.b != 0.0 || matrix.c != 0.0;
++        if !grid.is_valid()
++            || !bounds.is_valid()
++            || turned(clip)
++            || turned(child)
++            || (clip.a == 1.0 && clip.d == 1.0)
++            || child.a <= 0.0
++            || child.d <= 0.0
++        {
++            return None;
++        }
++        let x = Axis::new(
++            (bounds.x_min, bounds.x_max),
++            (grid.x_min, grid.x_max),
++            clip.a,
++        )?;
++        let y = Axis::new(
++            (bounds.y_min, bounds.y_max),
++            (grid.y_min, grid.y_max),
++            clip.d,
++        )?;
++        Some(Self {
++            x: x.for_child(child.a, child.tx),
++            y: y.for_child(child.d, child.ty),
++        })
++    }
++
++    fn map(&self, point: Point<Twips>) -> Point<Twips> {
++        Point::new(
++            twips(self.x.map(f64::from(point.x.get()))),
++            twips(self.y.map(f64::from(point.y.get()))),
++        )
++    }
++
++    /// Returns nothing if there is something in the shape that can't be divided.
++    pub fn apply(&self, shape: DistilledShape<'_>) -> Option<DistilledShape<'static>> {
++        let mut paths = Vec::new();
++        for path in shape.paths {
++            match path {
++                DrawPath::Stroke {
++                    style,
++                    is_closed,
++                    commands,
++                } => paths.push(DrawPath::Stroke {
++                    style: Cow::Owned(style.into_owned()),
++                    is_closed,
++                    commands: self.map_commands(&commands),
++                }),
++                DrawPath::Fill {
++                    style,
++                    commands,
++                    winding_rule,
++                } if matches!(*style, swf::FillStyle::Color(_)) => paths.push(DrawPath::Fill {
++                    style: Cow::Owned(style.into_owned()),
++                    commands: self.map_commands(&commands),
++                    winding_rule,
++                }),
++                DrawPath::Fill {
++                    style,
++                    commands,
++                    winding_rule,
++                } => {
++                    let polygons = polygons(&commands)?;
++                    for (top, bottom, y) in self.y.regions() {
++                        for (left, right, x) in self.x.regions() {
++                            let mut commands = Vec::new();
++                            for polygon in &polygons {
++                                let part = clip(polygon, 0, left, right);
++                                let part = clip(&part, 1, top, bottom);
++                                let mut points = part.iter().chain(part.first()).map(|[px, py]| {
++                                    Point::new(twips(px * x.0 + x.1), twips(py * y.0 + y.1))
++                                });
++                                commands.extend(points.next().map(DrawCommand::MoveTo));
++                                commands.extend(points.map(DrawCommand::LineTo));
++                            }
++                            if !commands.is_empty() {
++                                paths.push(DrawPath::Fill {
++                                    style: Cow::Owned(stretch_fill(&style, x, y)),
++                                    commands,
++                                    winding_rule,
++                                });
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        Some(DistilledShape {
++            paths,
++            shape_bounds: shape.shape_bounds,
++            edge_bounds: shape.edge_bounds,
++            id: shape.id,
++        })
++    }
++
++    fn map_commands(&self, commands: &[DrawCommand]) -> Vec<DrawCommand> {
++        let map = |command: &DrawCommand| match command {
++            DrawCommand::MoveTo(point) => DrawCommand::MoveTo(self.map(*point)),
++            DrawCommand::LineTo(point) => DrawCommand::LineTo(self.map(*point)),
++            DrawCommand::QuadraticCurveTo { control, anchor } => DrawCommand::QuadraticCurveTo {
++                control: self.map(*control),
++                anchor: self.map(*anchor),
++            },
++            DrawCommand::CubicCurveTo {
++                control_a,
++                control_b,
++                anchor,
++            } => DrawCommand::CubicCurveTo {
++                control_a: self.map(*control_a),
++                control_b: self.map(*control_b),
++                anchor: self.map(*anchor),
++            },
++        };
++        commands.iter().map(map).collect()
++    }
++}
++
++fn twips(value: f64) -> Twips {
++    Twips::new(value.round() as i32)
++}
++
++/// The outlines of a path, if it only has straight edges.
++fn polygons(commands: &[DrawCommand]) -> Option<Vec<Vec<[f64; 2]>>> {
++    let mut polygons: Vec<Vec<[f64; 2]>> = Vec::new();
++    for command in commands {
++        let (point, starts) = match command {
++            DrawCommand::MoveTo(point) => (point, true),
++            DrawCommand::LineTo(point) => (point, false),
++            _ => return None,
++        };
++        if starts {
++            polygons.push(Vec::new());
++        }
++        let point = [f64::from(point.x.get()), f64::from(point.y.get())];
++        polygons.last_mut()?.push(point);
++    }
++    for polygon in &mut polygons {
++        if polygon.first() == polygon.last() {
++            polygon.pop();
++        }
++    }
++    Some(polygons)
++}
++
++/// The part of a polygon between two lines across an axis (0 or 1). Empty if there is no area.
++fn clip(polygon: &[[f64; 2]], axis: usize, start: f64, end: f64) -> Vec<[f64; 2]> {
++    let mut polygon = polygon.to_vec();
++    for (limit, side) in [(start, 1.0), (end, -1.0)] {
++        // How far inside of the limit a point is.
++        let inside = |point: &[f64; 2]| (point[axis] - limit) * side;
++        let mut clipped = Vec::with_capacity(polygon.len() + 2);
++        for (i, point) in polygon.iter().enumerate() {
++            let previous = &polygon[(i + polygon.len() - 1) % polygon.len()];
++            let (before, now) = (inside(previous), inside(point));
++            if (before > 0.0 && now < 0.0) || (before < 0.0 && now > 0.0) {
++                let part = before / (before - now);
++                let mut crossing = [0, 1].map(|i| previous[i] + (point[i] - previous[i]) * part);
++                crossing[axis] = limit;
++                clipped.push(crossing);
++            }
++            if now >= 0.0 {
++                clipped.push(*point);
++            }
++        }
++        // Only touching the limit doesn't count.
++        if clipped.iter().all(|point| inside(point) == 0.0) {
++            return Vec::new();
++        }
++        polygon = clipped;
++    }
++    polygon
++}
++
++/// The fill as it stretches with a region.
++fn stretch_fill(style: &swf::FillStyle, x: (f64, f64), y: (f64, f64)) -> swf::FillStyle {
++    let stretch = |matrix: &mut swf::Matrix| {
++        let scale = |value: Fixed16, factor: f64| Fixed16::from_f64(value.to_f64() * factor);
++        matrix.a = scale(matrix.a, x.0);
++        matrix.c = scale(matrix.c, x.0);
++        matrix.b = scale(matrix.b, y.0);
++        matrix.d = scale(matrix.d, y.0);
++        matrix.tx = twips(f64::from(matrix.tx.get()) * x.0 + x.1);
++        matrix.ty = twips(f64::from(matrix.ty.get()) * y.0 + y.1);
++    };
++    let mut style = style.clone();
++    match &mut style {
++        swf::FillStyle::Color(_) => {}
++        swf::FillStyle::LinearGradient(gradient)
++        | swf::FillStyle::RadialGradient(gradient)
++        | swf::FillStyle::FocalGradient { gradient, .. } => stretch(&mut gradient.matrix),
++        swf::FillStyle::Bitmap { matrix, .. } => stretch(matrix),
++    }
++    style
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use ruffle_render::shape_utils::FillRule;
++
++    fn pixels(x_min: f64, x_max: f64, y_min: f64, y_max: f64) -> Rectangle<Twips> {
++        Rectangle {
++            x_min: Twips::from_pixels(x_min),
++            x_max: Twips::from_pixels(x_max),
++            y_min: Twips::from_pixels(y_min),
++            y_max: Twips::from_pixels(y_max),
++        }
++    }
++
++    fn scale(a: f32, d: f32) -> Matrix {
++        Matrix {
++            a,
++            d,
++            ..Matrix::IDENTITY
++        }
++    }
++
++    fn path(points: &[(f64, f64)]) -> Vec<DrawCommand> {
++        let points = points.iter().map(|(x, y)| Point::from_pixels(*x, *y));
++        let commands = points.enumerate().map(|(i, point)| match i {
++            0 => DrawCommand::MoveTo(point),
++            _ => DrawCommand::LineTo(point),
++        });
++        commands.collect()
++    }
++
++    /// The top left and bottom right corners.
++    fn extent(commands: &[DrawCommand]) -> ((f64, f64), (f64, f64)) {
++        let points = polygons(commands).unwrap().concat();
++        let edge = |axis: usize, side: f64| {
++            let values = points.iter().map(|point| point[axis] * side);
++            values.fold(f64::MIN, f64::max) * side
++        };
++        ((edge(0, -1.0), edge(1, -1.0)), (edge(0, 1.0), edge(1, 1.0)))
++    }
++
++    fn bitmap(commands: Vec<DrawCommand>) -> DistilledShape<'static> {
++        let matrix = swf::Matrix {
++            a: Fixed16::from_f64(20.0),
++            d: Fixed16::from_f64(20.0),
++            ..swf::Matrix::IDENTITY
++        };
++        DistilledShape {
++            paths: vec![DrawPath::Fill {
++                style: Cow::Owned(swf::FillStyle::Bitmap {
++                    id: 1,
++                    matrix,
++                    is_smoothed: true,
++                    is_repeating: false,
++                }),
++                commands,
++                winding_rule: FillRule::EvenOdd,
++            }],
++            shape_bounds: pixels(0.0, 105.0, 0.0, 34.0),
++            edge_bounds: pixels(0.0, 105.0, 0.0, 34.0),
++            id: 2,
++        }
++    }
++
++    /// A chat bubble: the tail and the corners keep their size.
++    #[test]
++    fn corners_keep_their_size() {
++        let (bounds, grid) = (
++            pixels(0.0, 105.0, 0.0, 34.0),
++            pixels(28.0, 76.0, 16.0, 17.0),
++        );
++        let slice = NineSlice::new(&scale(3.0, 2.0), bounds, grid, &Matrix::IDENTITY).unwrap();
++        let bubble = path(&[
++            (0.0, 0.0),
++            (105.0, 0.0),
++            (105.0, 34.0),
++            (0.0, 34.0),
++            (0.0, 0.0),
++        ]);
++        let sliced = slice.apply(bitmap(bubble)).unwrap();
++        assert_eq!(sliced.paths.len(), 9);
++        let on_screen = |path: &DrawPath<'_>| {
++            let DrawPath::Fill {
++                style, commands, ..
++            } = path
++            else {
++                panic!();
++            };
++            let swf::FillStyle::Bitmap { matrix, .. } = &**style else {
++                panic!();
++            };
++            let (start, end) = extent(commands);
++            let round = |value: f64| value.round() as i32;
++            // The rectangle and the part of the picture in it.
++            let (a, d) = (matrix.a.to_f64(), matrix.d.to_f64());
++            let texel = |x: f64, y: f64| {
++                let (tx, ty) = (f64::from(matrix.tx.get()), f64::from(matrix.ty.get()));
++                (round((x - tx) / a), round((y - ty) / d))
++            };
++            (
++                (round(start.0 * 3.0 / 20.0), round(start.1 * 2.0 / 20.0)),
++                (round(end.0 * 3.0 / 20.0), round(end.1 * 2.0 / 20.0)),
++                texel(start.0, start.1),
++                texel(end.0, end.1),
++            )
++        };
++        assert_eq!(
++            on_screen(&sliced.paths[0]),
++            ((0, 0), (28, 16), (0, 0), (28, 16))
++        );
++        assert_eq!(
++            on_screen(&sliced.paths[4]),
++            ((28, 16), (286, 51), (28, 16), (76, 17))
++        );
++        assert_eq!(
++            on_screen(&sliced.paths[8]),
++            ((286, 51), (315, 68), (76, 17), (105, 34))
++        );
++    }
++
++    #[test]
++    fn plain_shapes_stretch_as_a_whole() {
++        let (bounds, grid) = (
++            pixels(0.0, 100.0, 0.0, 100.0),
++            pixels(20.0, 80.0, 20.0, 80.0),
++        );
++        let new =
++            |clip: Matrix, grid| NineSlice::new(&clip, bounds.clone(), grid, &Matrix::IDENTITY);
++        assert_eq!(new(scale(1.0, 1.0), grid.clone()), None);
++        assert_eq!(new(scale(2.0, 1.0), Default::default()), None);
++        assert_eq!(new(scale(-2.0, 1.0), grid.clone()), None);
++        let turned = Matrix {
++            b: 0.5,
++            ..Matrix::IDENTITY
++        };
++        assert_eq!(new(turned, grid.clone()), None);
++        // Curves aren't divided.
++        let slice = new(scale(2.0, 1.0), grid).unwrap();
++        let mut curved = path(&[(0.0, 0.0), (100.0, 0.0)]);
++        curved.push(DrawCommand::QuadraticCurveTo {
++            control: Point::from_pixels(100.0, 100.0),
++            anchor: Point::ZERO,
++        });
++        assert!(slice.apply(bitmap(curved)).is_none());
++    }
++
++    /// A short message: 28 and 29 pixels of corners in 42.
++    #[test]
++    fn corners_share_a_small_space() {
++        let (bounds, grid) = (
++            pixels(0.0, 105.0, 0.0, 34.0),
++            pixels(28.0, 76.0, 16.0, 17.0),
++        );
++        let slice = NineSlice::new(&scale(0.4, 1.0), bounds, grid, &Matrix::IDENTITY).unwrap();
++        let on_screen = |x: f64| slice.map(Point::from_pixels(x, 0.0)).x.to_pixels() * 0.4;
++        assert!((on_screen(28.0) - 42.0 * 28.0 / 57.0).abs() < 0.1);
++        assert!((on_screen(76.0) - on_screen(28.0)).abs() < 0.1);
++        assert!((on_screen(105.0) - 42.0).abs() < 0.1);
++        let bubble = path(&[
++            (0.0, 0.0),
++            (105.0, 0.0),
++            (105.0, 34.0),
++            (0.0, 34.0),
++            (0.0, 0.0),
++        ]);
++        // Only the corners and the sides.
++        assert_eq!(slice.apply(bitmap(bubble)).unwrap().paths.len(), 6);
++    }
++
++    /// The tail of a message in the chat box: a corner that isn't a rectangle.
++    #[test]
++    fn divides_other_forms() {
++        let (bounds, grid) = (pixels(0.0, 50.0, 0.0, 30.0), pixels(20.0, 40.0, 10.0, 20.0));
++        let slice = NineSlice::new(&scale(3.0, 1.0), bounds, grid, &Matrix::IDENTITY).unwrap();
++        let tail = path(&[
++            (10.0, 0.0),
++            (30.0, 0.0),
++            (30.0, 30.0),
++            (10.0, 30.0),
++            (10.0, 18.0),
++            (0.0, 15.0),
++            (10.0, 12.0),
++            (10.0, 0.0),
++        ]);
++        let sliced = slice.apply(bitmap(tail)).unwrap();
++        // Two columns of three: it doesn't reach the last one.
++        assert_eq!(sliced.paths.len(), 6);
++        let on_screen = |path: &DrawPath<'_>| {
++            let DrawPath::Fill { commands, .. } = path else {
++                panic!();
++            };
++            let (start, end) = extent(commands);
++            [start.0 * 3.0, start.1, end.0 * 3.0, end.1].map(|value| (value / 20.0).round())
++        };
++        assert_eq!(on_screen(&sliced.paths[0]), [10.0, 0.0, 20.0, 10.0]);
++        assert_eq!(on_screen(&sliced.paths[2]), [0.0, 10.0, 20.0, 20.0]);
++        assert_eq!(on_screen(&sliced.paths[3]), [20.0, 10.0, 80.0, 20.0]);
++    }
++
++    #[test]
++    fn clips_polygons() {
++        let triangle = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]];
++        let area = |polygon: &[[f64; 2]]| {
++            let next = polygon.iter().cycle().skip(1);
++            let sum: f64 = polygon
++                .iter()
++                .zip(next)
++                .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
++                .sum();
++            sum.abs() / 2.0
++        };
++        let parts = [(f64::MIN, 4.0), (4.0, 6.0), (6.0, f64::MAX)];
++        let parts = parts.map(|(start, end)| area(&clip(&triangle, 0, start, end)));
++        assert_eq!(parts, [32.0, 10.0, 8.0]);
++        assert!(clip(&triangle, 0, 10.0, 20.0).is_empty());
++        assert!(clip(&triangle, 1, -5.0, 0.0).is_empty());
++    }
++
++    /// The shape is moved and scaled inside of the clip.
++    #[test]
++    fn follows_the_place_of_the_shape() {
++        let (bounds, grid) = (
++            pixels(10.0, 110.0, 0.0, 100.0),
++            pixels(30.0, 90.0, 20.0, 80.0),
++        );
++        let child = Matrix {
++            tx: Twips::from_pixels(10.0),
++            ..scale(0.5, 0.5)
++        };
++        let slice = NineSlice::new(&scale(2.0, 1.0), bounds, grid, &child).unwrap();
++        let on_screen = |x: f64| {
++            let point = slice.map(Point::from_pixels(x, 0.0));
++            (point.x.to_pixels() * 0.5 + 10.0) * 2.0
++        };
++        assert_eq!(on_screen(0.0), 20.0);
++        // 20 pixels of corner: 40 of the shape.
++        assert_eq!(on_screen(40.0), 40.0);
++        assert_eq!(on_screen(160.0), 200.0);
++        assert_eq!(on_screen(200.0), 220.0);
++    }
++}
 diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
 index 560f0c77..79f04f96 100644
 --- a/core/src/frame_lifecycle.rs
@@ -1798,10 +2466,10 @@ index 560f0c77..79f04f96 100644
  /// Broadcast a `frameConstructed` event to all `DisplayObject`s.
 diff --git a/core/src/heap.rs b/core/src/heap.rs
 new file mode 100644
-index 00000000..c09d3a48
+index 00000000..1a39a6af
 --- /dev/null
 +++ b/core/src/heap.rs
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,133 @@
 +//! Counts the bytes currently allocated, so the player can tell when garbage piles up.
 +//!
 +//! The size of the WebAssembly memory is no substitute: it never shrinks, so garbage that refills
@@ -1866,16 +2534,17 @@ index 00000000..c09d3a48
 +    return 0;
 +}
 +
++/// In microseconds.
 +static COLLECTING: AtomicUsize = AtomicUsize::new(0);
 +
-+/// Accounts for the time of a full garbage collection, during which the content stands still.
++/// Accounts for time spent on a full garbage collection, during which the content stands still.
 +pub fn add_collection_time(time: std::time::Duration) {
-+    COLLECTING.fetch_add(time.as_millis() as usize, Ordering::Relaxed);
++    COLLECTING.fetch_add(time.as_micros() as usize, Ordering::Relaxed);
 +}
 +
 +/// Total milliseconds spent on full garbage collections.
 +pub fn collection_millis() -> usize {
-+    COLLECTING.load(Ordering::Relaxed)
++    COLLECTING.load(Ordering::Relaxed) / 1000
 +}
 +
 +static TEXTURES: AtomicUsize = AtomicUsize::new(0);
@@ -1935,7 +2604,7 @@ index 00000000..c09d3a48
 +    CACHES.load(Ordering::Relaxed)
 +}
 diff --git a/core/src/lib.rs b/core/src/lib.rs
-index 25758f83..4f5d781f 100644
+index 25758f83..2dc95640 100644
 --- a/core/src/lib.rs
 +++ b/core/src/lib.rs
 @@ -28,6 +28,7 @@ pub mod focus_tracker;
@@ -1954,8 +2623,16 @@ index 25758f83..4f5d781f 100644
  mod streams;
  pub mod string;
  mod system_properties;
+@@ -62,6 +64,7 @@ pub use context_menu::ContextMenuItem;
+ pub use events::PlayerEvent;
+ pub use indexmap;
+ pub use loader::LoadBehavior;
++pub use player::forgotten_assets::{AssetCache, AssetQueue, AssetUser, DroppedAssets};
+ pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack, TickMode};
+ pub use ruffle_common::duration::FloatDuration;
+ pub use ruffle_render::backend::ViewportDimensions;
 diff --git a/core/src/library.rs b/core/src/library.rs
-index 8954fb23..545dae6e 100644
+index 8954fb23..42fa9f9e 100644
 --- a/core/src/library.rs
 +++ b/core/src/library.rs
 @@ -1,4 +1,5 @@
@@ -1983,7 +2660,7 @@ index 8954fb23..545dae6e 100644
 +
 +/// A map whose entries keep their value alive only while something else keeps their key alive.
 +///
-+/// This only holds for collections done through `Player::collect_unreachable_movies`, as it takes
++/// This only holds for collections done through `Player::start_full_collection`, as it takes
 +/// several marking passes; any other collection treats every entry as reachable.
 +struct EphemeronMap<K, V>(HashMap<K, Ephemeron<V>>);
 +
@@ -1994,7 +2671,7 @@ index 8954fb23..545dae6e 100644
 +}
 +
 +// SAFETY: Every entry is traced, except for those with `reachable` unset. The flag is only unset
-+// during `Player::collect_unreachable_movies`, which removes these entries before sweeping.
++// during `Player::start_full_collection`, which removes these entries before sweeping.
 +unsafe impl<'gc, K: Collect<'gc>, V: Collect<'gc>> Collect<'gc> for EphemeronMap<K, V> {
 +    fn trace<T: gc_arena::collect::Trace<'gc>>(&self, cc: &mut T) {
 +        for (key, entry) in &self.0 {
@@ -2165,7 +2842,7 @@ index 8954fb23..545dae6e 100644
          }
      }
  
-@@ -458,6 +548,58 @@ impl<'gc> Library<'gc> {
+@@ -458,6 +548,60 @@ impl<'gc> Library<'gc> {
          self.movie_libraries.known_movies()
      }
  
@@ -2176,7 +2853,9 @@ index 8954fb23..545dae6e 100644
 +    /// Stops keeping movies alive, until the end of the current collection.
 +    ///
 +    /// The collector must be asleep, and has to run `continue_collection` whenever it's done
-+    /// marking, until that returns `Some`. Nothing else may use the arena in between.
++    /// marking, until that returns `Some`. It must not start sweeping before that.
++    ///
++    /// Content may run in between: whatever it uses gets marked, and new movies count as in use.
 +    pub fn begin_collection(&mut self) {
 +        self.movie_libraries.0.begin_collection();
 +        self.avm2_class_registry.class_map.begin_collection();
@@ -2585,20 +3264,26 @@ index 432b31c3..57573746 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..d6db0b59 100644
+index 2ff44500..318a6b20 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
-@@ -7,7 +7,8 @@ use crate::avm1::Value;
+@@ -1,3 +1,5 @@
++pub mod forgotten_assets;
++
+ use crate::DEFAULT_PLAYER_VERSION;
+ use crate::avm_rng::AvmRng;
+ use crate::avm1::Attribute;
+@@ -7,7 +9,8 @@ use crate::avm1::Value;
  use crate::avm1::{Activation, ActivationIdentifier};
  use crate::avm2::object::EventObject as Avm2EventObject;
  use crate::avm2::{
 -    Activation as Avm2Activation, Avm2, CallStack, OptimizerSettings, SharedObjectObject,
-+    Activation as Avm2Activation, Avm2, CallStack, Class as Avm2Class, Object as Avm2Object,
-+    OptimizerSettings, SharedObjectObject, Value as Avm2Value,
++    Activation as Avm2Activation, Avm2, CallStack, Class as Avm2Class, FunctionArgs, Multiname,
++    Object as Avm2Object, OptimizerSettings, SharedObjectObject, Value as Avm2Value,
  };
  use crate::backend::navigator::ErrorResponse;
  use crate::backend::navigator::FetchReason;
-@@ -31,9 +32,9 @@ use crate::context_menu::{
+@@ -31,9 +34,9 @@ use crate::context_menu::{
  };
  use crate::display_object::Avm2MousePick;
  use crate::display_object::{
@@ -2611,7 +3296,7 @@ index 2ff44500..d6db0b59 100644
  };
  use crate::events::GamepadButton;
  use crate::events::PlayerNotification;
-@@ -78,6 +79,7 @@ use std::fmt;
+@@ -78,6 +81,7 @@ use std::fmt;
  use std::ops::{Deref, DerefMut};
  use std::rc::{Rc, Weak as RcWeak};
  use std::str::FromStr;
@@ -2619,13 +3304,16 @@ index 2ff44500..d6db0b59 100644
  use std::sync::{Arc, Mutex, Weak};
  use std::time::Duration;
  use swf::{Color, Point, Rectangle, Twips};
-@@ -339,6 +341,17 @@ pub struct Player {
+@@ -339,6 +343,20 @@ pub struct Player {
  
      run_state: RunState,
      needs_render: bool,
 +    needs_gc: bool,
++    /// The full collection in progress, if any. No other kind may run meanwhile.
++    full_gc: Option<FullCollection>,
 +    last_full_gc: Option<Instant>,
 +    full_gc_duration: Duration,
++    full_gc_count: u32,
 +    live_after_full_gc: usize,
 +    textures_after_full_gc: usize,
 +    orphans_after_full_gc: u64,
@@ -2637,7 +3325,7 @@ index 2ff44500..d6db0b59 100644
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2332,6 +2345,7 @@ impl Player {
+@@ -2332,6 +2350,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -2645,13 +3333,16 @@ index 2ff44500..d6db0b59 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2436,349 @@ impl Player {
+@@ -2422,11 +2441,517 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
 -        self.gc_arena.borrow_mut().collect_debt();
-+        crate::stats::INCREMENTAL_GC.measure(|| self.gc_arena.borrow_mut().collect_debt());
-+        self.collect_large_memory();
++        if self.full_gc.is_none() {
++            crate::stats::INCREMENTAL_GC.measure(|| self.gc_arena.borrow_mut().collect_debt());
++            self.collect_large_memory();
++        }
++        self.continue_full_collection();
  
          rval
      }
@@ -2660,8 +3351,8 @@ index 2ff44500..d6db0b59 100644
 +    /// a few dead objects can wait indefinitely. Run a full collection when the content asks for
 +    /// one, or when the memory in use has grown noticeably since the last one.
 +    ///
-+    /// The content stands still meanwhile, for longer the more memory is in use. So with more in
-+    /// use, collections get rarer, and the app may ask to choose the moment itself.
++    /// It takes longer the more memory is in use. So with more in use, collections get rarer, and
++    /// the app may ask to choose the moment itself.
 +    fn collect_large_memory(&mut self) {
 +        const GROWTH: usize = 48 * 1024 * 1024;
 +        const TEXTURE_GROWTH: usize = 192 * 1024 * 1024;
@@ -2685,7 +3376,7 @@ index 2ff44500..d6db0b59 100644
 +            return;
 +        }
 +
-+        self.run_full_collection();
++        self.start_full_collection();
 +    }
 +
 +    /// While on, full collections only happen when `collect_at_good_moment` is called.
@@ -2709,8 +3400,8 @@ index 2ff44500..d6db0b59 100644
 +        }
 +    }
 +
-+    /// Runs a full collection if there may be something worth freeing. To be called when a pause
-+    /// goes unnoticed, such as during a change of scene.
++    /// Starts a full collection if there may be something worth freeing. To be called when slower
++    /// frames go unnoticed, such as during a change of scene.
 +    pub fn collect_at_good_moment(&mut self) -> bool {
 +        const GROWTH: usize = 32 * 1024 * 1024;
 +        /// A change of scene may go through several of these moments.
@@ -2728,7 +3419,7 @@ index 2ff44500..d6db0b59 100644
 +                || self.memory_grew(GROWTH, GROWTH)
 +                || orphans >= self.orphans_after_full_gc + ORPHANS);
 +        if worth {
-+            self.run_full_collection();
++            self.start_full_collection();
 +        }
 +        worth
 +    }
@@ -2740,55 +3431,145 @@ index 2ff44500..d6db0b59 100644
 +                >= texture_bytes
 +    }
 +
-+    fn run_full_collection(&mut self) {
++    /// Starts a full collection, which `continue_full_collection` does a bit at a time. It also frees
++    /// the movies, images and sounds that only the library refers to: content often drops a `Loader`
++    /// without calling `unloadAndStop`.
++    fn start_full_collection(&mut self) {
++        self.needs_gc = false;
++        if self.full_gc.is_none() {
++            self.full_gc = Some(FullCollection {
++                stage: CollectionStage::Settling,
++                in_use_before: memory_in_use(),
++                spent: Duration::ZERO,
++                last_step: None,
++            });
++        }
++    }
++
++    /// Spends a few milliseconds of every frame on the full collection in progress, if there is one.
++    fn continue_full_collection(&mut self) {
++        const BUDGET: Duration = Duration::from_millis(4);
++        const BUDGET_IF_SHORT: Duration = Duration::from_millis(15);
++        /// Every event from the user is an update as well, and there may be many in a frame.
++        const PAUSE: Duration = Duration::from_millis(10);
++
++        let last_step = self.full_gc.as_ref().and_then(|gc| gc.last_step);
++        if last_step.is_none_or(|instant| instant.elapsed() >= PAUSE) {
++            self.step_full_collection(if self.memory_is_short {
++                BUDGET_IF_SHORT
++            } else {
++                BUDGET
++            });
++        }
++    }
++
++    /// Works on the full collection in progress for about as long as `budget`.
++    fn step_full_collection(&mut self, budget: Duration) {
++        /// How much work to do between looks at the clock, in the units of the collector's debt: some
++        /// two objects each.
++        const SLICE: f64 = 500.0;
++
++        let Some(mut gc) = self.full_gc.take() else {
++            return;
++        };
++        let start = Instant::now();
++        let mut done = false;
++        while !done && start.elapsed() < budget {
++            done = self.advance_full_collection(&mut gc.stage, SLICE);
++        }
++        let elapsed = start.elapsed();
++        crate::heap::add_collection_time(elapsed);
++        gc.spent += elapsed;
++        gc.last_step = Some(Instant::now());
++        if done {
++            self.finish_full_collection(&gc);
++        } else {
++            self.full_gc = Some(gc);
++        }
++    }
++
++    /// Returns whether the collection is over.
++    fn advance_full_collection(&mut self, stage: &mut CollectionStage, work: f64) -> bool {
++        use gc_arena::arena::CollectionPhase;
++
++        let mut arena = self.gc_arena.borrow_mut();
++        // The collector stops when its debt is paid. Whatever was owed before could take too long.
++        let owed = arena.metrics().allocation_debt();
++        arena.metrics().adjust_debt(work - owed);
++        match stage {
++            // A cycle in progress may have marked objects that died since; finish it and start over.
++            CollectionStage::Settling => {
++                if arena.collection_phase() != CollectionPhase::Sleeping {
++                    arena.cycle_debt();
++                }
++                if arena.collection_phase() == CollectionPhase::Sleeping {
++                    arena.mutate(|mc, root| root.data.borrow_mut(mc).library.begin_collection());
++                    *stage = CollectionStage::Marking;
++                }
++            }
++            CollectionStage::Marking => {
++                let Some(marked) = arena.mark_debt() else {
++                    return false;
++                };
++                // Borrowing the root data mutably also makes the next pass trace the library again.
++                let unused_sounds = marked
++                    .finalize(|fc, root| root.data.borrow_mut(fc).library.continue_collection(fc));
++                let Some(unused_sounds) = unused_sounds else {
++                    return false;
++                };
++                // Objects without a library must not run again. While sweeping, weak references to
++                // them can't be used anymore, so get there before anything else happens.
++                arena
++                    .finish_marking()
++                    .expect("The arena can't be sweeping yet")
++                    .start_sweeping();
++                *stage = CollectionStage::Sweeping;
++                drop(arena);
++                for sound in unused_sounds {
++                    self.audio.unregister_sound(sound);
++                }
++                self.mutate_with_update_context(|context| {
++                    context.avm2.clean_weak_dictionaries(context.gc());
++                });
++            }
++            CollectionStage::Sweeping => {
++                arena.cycle_debt();
++                return arena.collection_phase() == CollectionPhase::Sleeping;
++            }
++        }
++        false
++    }
++
++    fn finish_full_collection(&mut self, gc: &FullCollection) {
 +        const WORTHWHILE: usize = 64 * 1024 * 1024;
 +
-+        self.needs_gc = false;
-+        let in_use = || crate::heap::live_bytes() + crate::heap::texture_bytes();
-+        let before = in_use();
-+        let start = Instant::now();
-+        self.collect_unreachable_movies();
-+        self.full_gc_duration = start.elapsed();
-+        crate::heap::add_collection_time(self.full_gc_duration);
-+        self.mutate_with_update_context(|context| {
-+            context.avm2.clean_weak_dictionaries(context.gc());
-+        });
-+        self.full_gc_paid_off = before.saturating_sub(in_use()) >= WORTHWHILE;
++        self.full_gc_duration = gc.spent;
++        self.full_gc_paid_off = gc.in_use_before.saturating_sub(memory_in_use()) >= WORTHWHILE;
 +        self.live_after_full_gc = crate::heap::live_bytes();
 +        self.textures_after_full_gc = crate::heap::texture_bytes();
 +        self.orphans_after_full_gc = self.mutate_with_update_context(|context| {
 +            context.orphan_manager.alive(context.gc()).count() as u64
 +        });
 +        self.last_full_gc = Some(Instant::now());
++        self.full_gc_count += 1;
 +    }
 +
-+    /// Runs a full collection that also frees the movies, images and sounds that only the library
-+    /// refers to. Content often drops a `Loader` without calling `unloadAndStop`.
-+    fn collect_unreachable_movies(&mut self) {
-+        let mut arena = self.gc_arena.borrow_mut();
-+        // A cycle in progress may have marked objects that died since; finish it and start over.
-+        if arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
-+            arena.finish_cycle();
-+        }
++    /// Makes a full collection worth it the next time there may be one, like `System.gc()` does.
++    pub fn request_full_collection(&mut self) {
++        self.needs_gc = true;
++    }
 +
-+        arena.mutate(|mc, root| root.data.borrow_mut(mc).library.begin_collection());
-+        let unused_sounds = loop {
-+            let marked = arena
-+                .finish_marking()
-+                .expect("The arena can't be sweeping, since it was asleep");
-+            // Borrowing the root data mutably also makes the next pass trace the library again.
-+            if let Some(sounds) =
-+                marked.finalize(|fc, root| root.data.borrow_mut(fc).library.continue_collection(fc))
-+            {
-+                break sounds;
-+            }
-+        };
-+        arena.finish_cycle();
-+        drop(arena);
++    /// How many full collections there have been.
++    pub fn full_collections(&self) -> u32 {
++        self.full_gc_count
++    }
 +
-+        for sound in unused_sounds {
-+            self.audio.unregister_sound(sound);
-+        }
++    /// Runs a full collection from start to end.
++    #[cfg(test)]
++    fn run_full_collection(&mut self) {
++        self.start_full_collection();
++        self.step_full_collection(Duration::MAX);
++        assert!(self.full_gc.is_none());
 +    }
 +
 +    /// The most common classes among the display objects without a parent, and how many of each.
@@ -2864,9 +3645,11 @@ index 2ff44500..d6db0b59 100644
 +
 +    /// Reads numbers from the objects of a list that the content keeps, without changing anything.
 +    ///
-+    /// `list` is the path of public properties from the class `class_name` to the list, and each of the
++    /// `list` is the path of properties from the class `class_name` to the list, and each of the
 +    /// `fields` one from an item to a number, all separated by dots. A list in the middle of a path
 +    /// stands for all of its items, so that each field can have any amount of numbers; `null` has none.
++    /// Booleans are read as 0 or 1. `name(1)` calls a method with that number, and `#name` also finds
++    /// properties that aren't public.
 +    /// Returns, for each item, the numbers of each field; or nothing if the content isn't at that point.
 +    pub fn read_list(
 +        &mut self,
@@ -2874,6 +3657,54 @@ index 2ff44500..d6db0b59 100644
 +        list: &str,
 +        fields: &[&str],
 +    ) -> Option<Vec<Vec<Vec<f64>>>> {
++        self.read_from_class(class_name, |activation, class| {
++            read_items(activation, class, list, fields)
++        })
++    }
++
++    /// Like [`Player::read_list`], but reads a text at the end of `path`.
++    pub fn read_texts(&mut self, class_name: &str, path: &str) -> Option<Vec<String>> {
++        self.read_from_class(class_name, |activation, class| {
++            let values = follow_path(activation, class, path)?;
++            let texts = values.iter().map(|value| {
++                let text = value.coerce_to_string(activation)?;
++                Ok(text.to_utf8_lossy().into_owned())
++            });
++            texts.collect()
++        })
++    }
++
++    /// Like [`Player::read_list`], but starts at an object of the class `class_name` that is on the
++    /// stage. Unlike the others, it looks for the object in all layers.
++    pub fn read_list_on_stage(
++        &mut self,
++        class_name: &str,
++        list: &str,
++        fields: &[&str],
++    ) -> Option<Vec<Vec<Vec<f64>>>> {
++        self.mutate_with_update_context(|context| {
++            let object = find_on_stage(context, class_name, usize::MAX)?.object2()?;
++            let object = Avm2Object::from(object);
++            let domain = context.avm2.stage_domain();
++            let mut activation = Avm2Activation::from_domain(context, domain);
++            match read_items(&mut activation, object.into(), list, fields) {
++                Ok(items) => Some(items),
++                Err(e) => {
++                    tracing::error!("Couldn't read {class_name}: {e:?}");
++                    None
++                }
++            }
++        })
++    }
++
++    fn read_from_class<T>(
++        &mut self,
++        class_name: &str,
++        read: impl for<'gc> FnOnce(
++            &mut Avm2Activation<'_, 'gc>,
++            Avm2Value<'gc>,
++        ) -> Result<T, crate::avm2::Error<'gc>>,
++    ) -> Option<T> {
 +        use crate::avm2::QName;
 +
 +        self.mutate_with_update_context(|context| {
@@ -2885,40 +3716,65 @@ index 2ff44500..d6db0b59 100644
 +                .filter_map(|movie| context.library.library_for_movie(movie)?.try_avm2_domain())
 +                .find(|domain| domain.has_definition(name))?;
 +            let mut activation = Avm2Activation::from_domain(context, domain);
-+            let mut read = || {
-+                let class = domain.get_defined_value(&mut activation, name)?;
-+                let mut items = Vec::new();
-+                for item in follow_path(&mut activation, class, list)? {
-+                    let mut numbers = Vec::with_capacity(fields.len());
-+                    for field in fields {
-+                        let values = follow_path(&mut activation, item, field)?;
-+                        let values = values.iter().filter(|value| value.is_number());
-+                        numbers.push(values.map(|value| value.as_f64()).collect());
-+                    }
-+                    items.push(numbers);
-+                }
-+                Ok::<_, crate::avm2::Error<'_>>(items)
-+            };
-+            match read() {
-+                Ok(items) => Some(items),
++            let class = domain.get_defined_value(&mut activation, name);
++            match class.and_then(|class| read(&mut activation, class)) {
++                Ok(read) => Some(read),
 +                Err(e) => {
-+                    tracing::error!("Couldn't read {class_name}.{list}: {e:?}");
++                    tracing::error!("Couldn't read {class_name}: {e:?}");
 +                    None
 +                }
 +            }
 +        })
 +    }
 +
++    /// Whether the mouse is over the text field with the focus, and it can be edited.
++    pub fn is_over_focused_input(&mut self) -> bool {
++        self.mutate_with_update_context(|context| {
++            context
++                .focus_tracker
++                .get_as_edit_text()
++                .is_some_and(|text| {
++                    text.is_editable()
++                        && text
++                            .world_bounds(BoundsMode::Engine)
++                            .contains(*context.mouse_position)
++                })
++        })
++    }
++
++    /// Whether the content is showing a picture directly in the layer called `layer`.
++    pub fn has_picture_in_layer(&mut self, layer: &str) -> bool {
++        self.mutate_with_update_context(|context| {
++            let pictures = |layer: DisplayObject<'_>| {
++                let children = layer.as_container();
++                children.is_some_and(|layer| {
++                    layer
++                        .iter_render_list()
++                        .any(|child| child.as_bitmap().is_some())
++                })
++            };
++            let is_layer = |object: DisplayObject<'_>| {
++                object
++                    .name()
++                    .is_some_and(|name| name.to_utf8_lossy() == layer)
++                    && pictures(object)
++            };
++            search_stage(context, MAX_LAYER_DEPTH, is_layer).is_some()
++        })
++    }
++
 +    /// Whether an object of exactly this class is on the stage, in one of the layers close to it.
 +    pub fn is_on_stage(&mut self, class_name: &str) -> bool {
-+        self.mutate_with_update_context(|context| find_on_stage(context, class_name).is_some())
++        self.mutate_with_update_context(|context| {
++            find_on_stage(context, class_name, MAX_LAYER_DEPTH).is_some()
++        })
 +    }
 +
 +    /// Moves the first child of the object of class `class_name`, if it's on the stage, to `y` pixels
 +    /// from its top.
 +    pub fn move_first_child(&mut self, class_name: &str, y: f64) {
 +        self.mutate_with_update_context(|context| {
-+            let child = find_on_stage(context, class_name)
++            let child = find_on_stage(context, class_name, MAX_LAYER_DEPTH)
 +                .and_then(|object| object.as_container())
 +                .and_then(|container| container.child_by_index(0));
 +            if let Some(child) = child {
@@ -2996,13 +3852,15 @@ index 2ff44500..d6db0b59 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3479,15 @@ impl PlayerBuilder {
+@@ -3127,6 +3652,17 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
 +                needs_gc: false,
++                full_gc: None,
 +                last_full_gc: None,
 +                full_gc_duration: Duration::ZERO,
++                full_gc_count: 0,
 +                live_after_full_gc: 0,
 +                textures_after_full_gc: 0,
 +                orphans_after_full_gc: 0,
@@ -3012,7 +3870,7 @@ index 2ff44500..d6db0b59 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3740,783 @@ mod frame_pacing_tests {
+@@ -3379,3 +3915,990 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -3065,6 +3923,29 @@ index 2ff44500..d6db0b59 100644
 +}
 +
 +/// See [`Player::read_list`].
++fn read_items<'gc>(
++    activation: &mut Avm2Activation<'_, 'gc>,
++    start: Avm2Value<'gc>,
++    list: &str,
++    fields: &[&str],
++) -> Result<Vec<Vec<Vec<f64>>>, crate::avm2::Error<'gc>> {
++    let mut items = Vec::new();
++    for item in follow_path(activation, start, list)? {
++        let mut numbers = Vec::with_capacity(fields.len());
++        for field in fields {
++            let values = follow_path(activation, item, field)?;
++            let values = values.iter().filter_map(|value| match value {
++                Avm2Value::Bool(value) => Some(f64::from(u8::from(*value))),
++                value => value.is_number().then(|| value.as_f64()),
++            });
++            numbers.push(values.collect());
++        }
++        items.push(numbers);
++    }
++    Ok(items)
++}
++
++/// See [`Player::read_list`].
 +fn follow_path<'gc>(
 +    activation: &mut Avm2Activation<'_, 'gc>,
 +    start: Avm2Value<'gc>,
@@ -3074,8 +3955,7 @@ index 2ff44500..d6db0b59 100644
 +    for part in path.split('.') {
 +        let mut next = Vec::new();
 +        for value in values {
-+            let name = AvmString::new_utf8(activation.gc(), part);
-+            let value = value.get_public_property(name, activation)?;
++            let value = follow_part(activation, value, part)?;
 +            if let Some(object) = value.as_object() {
 +                if let Some(vector) = object.as_vector_storage() {
 +                    next.extend(vector.iter());
@@ -3094,6 +3974,55 @@ index 2ff44500..d6db0b59 100644
 +    Ok(values)
 +}
 +
++fn follow_part<'gc>(
++    activation: &mut Avm2Activation<'_, 'gc>,
++    value: Avm2Value<'gc>,
++    part: &str,
++) -> Result<Avm2Value<'gc>, crate::avm2::Error<'gc>> {
++    let name = |activation: &mut Avm2Activation<'_, 'gc>, name: &str| {
++        AvmString::new_utf8(activation.gc(), name)
++    };
++    if let Some((method, argument)) = part.strip_suffix(')').and_then(|part| part.split_once('(')) {
++        let argument = [Avm2Value::from(argument.parse::<i32>().unwrap_or_default())];
++        let method = name(activation, method);
++        return value.call_public_property(method, FunctionArgs::from_slice(&argument), activation);
++    }
++    let Some(hidden) = part.strip_prefix('#') else {
++        let name = name(activation, part);
++        return value.get_public_property(name, activation);
++    };
++    let hidden = name(activation, hidden);
++    let vtable = value.vtable(activation);
++    let namespace = vtable
++        .resolved_traits()
++        .iter()
++        .find(|(name, _, _)| *name == hidden)
++        .map(|(_, namespace, _)| namespace);
++    match namespace {
++        Some(namespace) => value.get_property(&Multiname::new(namespace, hidden), activation),
++        None => value.get_public_property(hidden, activation),
++    }
++}
++
++/// See [`Player::start_full_collection`].
++struct FullCollection {
++    stage: CollectionStage,
++    in_use_before: usize,
++    spent: Duration,
++    last_step: Option<Instant>,
++}
++
++enum CollectionStage {
++    /// Finishing the cycle that was in progress.
++    Settling,
++    Marking,
++    Sweeping,
++}
++
++fn memory_in_use() -> usize {
++    crate::heap::live_bytes() + crate::heap::texture_bytes()
++}
++
 +/// What [`Player::survey_windows`] found.
 +#[derive(Clone, Copy, Debug, Default, PartialEq)]
 +pub struct WindowSurvey {
@@ -3105,29 +4034,41 @@ index 2ff44500..d6db0b59 100644
 +    pub opening: bool,
 +}
 +
-+/// An object on the stage whose class is `class_name`, in one of the layers closest to it.
++/// How far from the stage the layers of the content are.
++const MAX_LAYER_DEPTH: usize = 3;
++
++/// An object on the stage whose class is `class_name`, at most `max_depth` levels below its children.
 +fn find_on_stage<'gc>(
 +    context: &mut UpdateContext<'gc>,
 +    class_name: &str,
++    max_depth: usize,
 +) -> Option<DisplayObject<'gc>> {
 +    use crate::avm2::object::TObject as _;
 +
-+    const MAX_DEPTH: usize = 3;
-+
 +    let mc = context.gc_context;
++    search_stage(context, max_depth, |child| {
++        child.object2().is_some_and(|object| {
++            let class = Avm2Object::from(object).instance_class();
++            is_class_named(mc, class, class_name)
++        })
++    })
++}
++
++fn search_stage<'gc>(
++    context: &mut UpdateContext<'gc>,
++    max_depth: usize,
++    is_wanted: impl Fn(DisplayObject<'gc>) -> bool,
++) -> Option<DisplayObject<'gc>> {
 +    let mut pending = vec![(DisplayObject::from(context.stage), 0)];
 +    while let Some((parent, depth)) = pending.pop() {
 +        let Some(container) = parent.as_container() else {
 +            continue;
 +        };
 +        for child in container.iter_render_list() {
-+            if child.object2().is_some_and(|object| {
-+                let class = Avm2Object::from(object).instance_class();
-+                is_class_named(mc, class, class_name)
-+            }) {
++            if is_wanted(child) {
 +                return Some(child);
 +            }
-+            if depth < MAX_DEPTH {
++            if depth < max_depth {
 +                pending.push((child, depth + 1));
 +            }
 +        }
@@ -3219,17 +4160,70 @@ index 2ff44500..d6db0b59 100644
 +        player.gc_arena.borrow_mut().finish_cycle();
 +        assert_eq!(movies(&mut player), before);
 +
-+        player.collect_unreachable_movies();
++        player.run_full_collection();
 +        assert_eq!(movies(&mut player), before - 1);
 +        assert!(player.audio.get_sound_duration(dropped).is_none());
 +        assert!(player.audio.get_sound_duration(kept).is_some());
 +        assert!(player.audio.get_sound_duration(nested).is_some());
 +
 +        player.mutate_with_update_context(|context| context.post_frame_callbacks.clear());
-+        player.collect_unreachable_movies();
++        player.run_full_collection();
 +        assert_eq!(movies(&mut player), before - 3);
 +        assert!(player.audio.get_sound_duration(kept).is_none());
 +        assert!(player.audio.get_sound_duration(nested).is_none());
++    }
++
++    #[test]
++    fn content_runs_during_a_full_collection() {
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++        let (dropped, adopted) = player.mutate_with_update_context(|context| {
++            let (_, dropped) = add_movie(context);
++            (dropped, add_movie(context).1)
++        });
++        let before = player.mutate_with_update_context(|c| c.library.known_movies().count());
++
++        player.start_full_collection();
++        let mut stage = CollectionStage::Settling;
++        let mut steps = 0;
++        let mut added = None;
++        let mut has_adopted = false;
++        while !player.advance_full_collection(&mut stage, 5.0) {
++            steps += 1;
++            player.mutate_with_update_context(|context| {
++                if !matches!(stage, CollectionStage::Marking) {
++                    return;
++                }
++                // Nothing refers to this movie yet, so it would have been freed.
++                added.get_or_insert_with(|| add_movie(context).1);
++                if steps % 10 == 0 && !has_adopted {
++                    has_adopted = true;
++                    let mut movies = context.library.known_movies();
++                    let movie = movies.find(|movie| {
++                        let library = context.library.library_for_movie(*movie).unwrap();
++                        matches!(library.character_by_id(1), Some(Character::Sound(sound)) if sound == adopted)
++                    });
++                    let clip = MovieClip::new(movie.unwrap(), context.gc());
++                    context.post_frame_callbacks.push(PostFrameCallback {
++                        callback: Box::new(|_, _| {}),
++                        data: clip.into(),
++                    });
++                }
++            });
++        }
++        player.full_gc = None;
++        assert!(steps > 100 && has_adopted, "{steps}");
++
++        let duration = |player: &mut Player, sound| player.audio.get_sound_duration(sound);
++        assert!(duration(&mut player, dropped).is_none());
++        assert!(duration(&mut player, adopted).is_some());
++        assert!(duration(&mut player, added.unwrap()).is_some());
++        let movies = player.mutate_with_update_context(|c| c.library.known_movies().count());
++        assert_eq!(movies, before);
++
++        player.run_full_collection();
++        assert!(duration(&mut player, adopted).is_some());
++        assert!(duration(&mut player, added.unwrap()).is_none());
 +    }
 +
 +    #[test]
@@ -3381,13 +4375,15 @@ index 2ff44500..d6db0b59 100644
 +        player.collect_large_memory();
 +        assert!(player.needs_gc && player.last_full_gc.is_none());
 +        assert!(player.collect_at_good_moment());
-+        assert!(!player.needs_gc && player.last_full_gc.is_some());
++        assert!(!player.needs_gc && player.full_gc.is_some());
++        player.step_full_collection(Duration::MAX);
++        assert!(player.full_gc.is_none() && player.last_full_gc.is_some());
 +
 +        player.defer_full_collections(false);
 +        player.last_full_gc = None;
 +        player.needs_gc = true;
 +        player.collect_large_memory();
-+        assert!(!player.needs_gc && player.last_full_gc.is_some());
++        assert!(!player.needs_gc && player.full_gc.is_some());
 +    }
 +
 +    #[test]
@@ -3411,8 +4407,47 @@ index 2ff44500..d6db0b59 100644
 +            Some(transform)
 +        );
 +        assert_eq!(player.read_list(mixer, "missing", &fields), Some(vec![]));
-+        assert_eq!(player.read_list(mixer, "soundTransform", &["missing"]), None);
++        assert_eq!(
++            player.read_list(mixer, "soundTransform", &["missing"]),
++            None
++        );
 +        assert_eq!(player.read_list("Missing", "soundTransform", &fields), None);
++
++        let system = "flash.system::Capabilities";
++        assert_eq!(
++            player.read_list(system, "hasAudio", &["constructor"]),
++            Some(vec![vec![vec![]]])
++        );
++        let rounded = player.read_texts(mixer, "soundTransform.volume.toFixed(2)");
++        assert_eq!(rounded, Some(vec!["1.00".to_owned()]));
++        assert_eq!(player.read_texts(mixer, "missing"), Some(vec![]));
++        assert_eq!(player.read_texts("Missing", "missing"), None);
++    }
++
++    #[test]
++    fn finds_focused_input_under_mouse() {
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++        assert!(!player.is_over_focused_input());
++
++        let mut check = |x: f64, editable: bool, focused: bool| {
++            player.mutate_with_update_context(|context| {
++                let movie = *context.root_swf;
++                let text = EditText::new(context, movie, 10.0, 0.0, 50.0, 20.0);
++                text.set_editable(editable);
++                let mut stage = context.stage;
++                stage.insert_at_index(context, text.into(), 0);
++                let focus = focused.then_some(text.into());
++                let tracker = context.focus_tracker;
++                tracker.set(focus, context);
++            });
++            player.mouse_position = Point::from_pixels(x, 10.0);
++            player.is_over_focused_input()
++        };
++        assert!(check(30.0, true, true));
++        assert!(!check(5.0, true, true));
++        assert!(!check(30.0, false, true));
++        assert!(!check(30.0, true, false));
 +    }
 +
 +    #[test]
@@ -3472,6 +4507,36 @@ index 2ff44500..d6db0b59 100644
 +        assert!(player.is_on_stage(WINDOW));
 +        assert!(!player.is_on_stage("flash.display::Loader"));
 +        assert_eq!(survey(&mut player, EXCEPT, 20.0), nothing);
++
++        // Properties that aren't public are only read when asked for.
++        let read = |player: &mut Player, class: &str, field: &str| {
++            player.read_list_on_stage(class, "parent", &[field])
++        };
++        assert_eq!(
++            read(&mut player, WINDOW, "#_needsSoftKeyboard"),
++            Some(vec![vec![vec![0.0]]])
++        );
++        assert_eq!(
++            read(&mut player, WINDOW, "#numChildren"),
++            Some(vec![vec![vec![1.0]]])
++        );
++        assert_eq!(read(&mut player, WINDOW, "_needsSoftKeyboard"), None);
++        assert_eq!(
++            read(&mut player, "flash.display::Loader", "numChildren"),
++            None
++        );
++
++        // The pictures are in the window, and not directly in the layer.
++        player.mutate_with_update_context(|context| {
++            let layer = context.stage.child_by_index(0).unwrap();
++            let window = layer.as_container().unwrap().child_by_index(0).unwrap();
++            for (object, name) in [(layer, "layer"), (window, "window")] {
++                object.set_name(context.gc(), AvmString::new_utf8(context.gc(), name));
++            }
++        });
++        assert!(player.has_picture_in_layer("window"));
++        assert!(!player.has_picture_in_layer("layer"));
++        assert!(!player.has_picture_in_layer("missing"));
 +
 +        // While a part of it is fading in, the window is opening.
 +        let fade = |player: &mut Player, alpha| {
@@ -3795,6 +4860,279 @@ index 2ff44500..d6db0b59 100644
 +            });
 +        }
 +    }
++}
+diff --git a/core/src/player/forgotten_assets.rs b/core/src/player/forgotten_assets.rs
+new file mode 100644
+index 00000000..a443bee1
+--- /dev/null
++++ b/core/src/player/forgotten_assets.rs
+@@ -0,0 +1,267 @@
++//! For content that keeps the files it loads in a cache, and only lets go of those that nothing uses
++//! by its own count. Whatever forgets to say that it's done keeps its files there forever, so this
++//! looks for what really uses them.
++
++use super::{Player, follow_part, is_class_named};
++use crate::avm2::activation::Activation;
++use crate::avm2::object::TObject as _;
++use crate::avm2::{Error, FunctionArgs, Multiname, Value};
++use crate::context::UpdateContext;
++use crate::display_object::{DisplayObject, TDisplayObject as _, TDisplayObjectContainer as _};
++use crate::string::AvmString;
++use std::collections::HashSet;
++
++/// A class with static dictionaries by address: `files` has the files, and `entries` an object for
++/// each one with the property `uses`, the number of its users.
++///
++/// Every name here is of a property that may not be public.
++pub struct AssetCache<'a> {
++    pub class: &'a str,
++    pub entries: &'a str,
++    pub files: &'a str,
++    pub uses: &'a str,
++    pub users: &'a [AssetUser<'a>],
++}
++
++/// A display object that uses the file at the address in its property `url`.
++///
++/// It gets it through the object in the static property `manager`, whose own dictionary, with the
++/// same name and contents as in the cache, only counts the users that went through it.
++pub struct AssetUser<'a> {
++    pub class: &'a str,
++    pub manager: &'a str,
++    pub url: &'a str,
++}
++
++/// The files that the display objects of a class load for themselves: `queue` is a static property of
++/// the class with an object that keeps the finished ones in the array `done`, by `name`, until its
++/// method `remove` is called. The static dictionary `uses` has how many objects show each of them.
++pub struct AssetQueue<'a> {
++    pub class: &'a str,
++    pub url: &'a str,
++    pub queue: &'a str,
++    pub done: &'a str,
++    pub name: &'a str,
++    pub remove: &'a str,
++    pub uses: &'a str,
++}
++
++/// How many files there were, and how many of them were dropped.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct DroppedAssets {
++    pub cached: usize,
++    pub dropped: usize,
++}
++
++impl Player {
++    /// Takes the files that are counted as in use, but aren't by any of the `users`, out of the cache.
++    /// Nothing is disposed: if something else still refers to one of them, it stays in memory.
++    ///
++    /// Returns nothing if the content isn't at that point. Objects count until they are collected, so
++    /// it's best to call this after a full collection.
++    pub fn drop_forgotten_assets(&mut self, cache: &AssetCache) -> Option<DroppedAssets> {
++        let result = self.read_from_class(cache.class, |activation, class| {
++            let entries = hidden(activation, class, cache.entries)?;
++            let files = hidden(activation, class, cache.files)?;
++            let urls = keys(activation, files)?;
++            let users: Vec<_> = cache
++                .users
++                .iter()
++                .map(|user| (user.class, user.url))
++                .collect();
++            let in_use = addresses_in_use(activation, &users)?;
++
++            let mut managers = Vec::new();
++            for user in cache.users {
++                // It isn't there until something of that class is needed.
++                let Some(class) = class_named(activation, user.class)? else {
++                    continue;
++                };
++                let manager = hidden(activation, class, user.manager)?;
++                if manager.as_object().is_some() {
++                    managers.push(hidden(activation, manager, cache.entries)?);
++                }
++            }
++
++            let mut dropped = 0;
++            for url in &urls {
++                if in_use.contains(&url.to_utf8_lossy().into_owned()) {
++                    continue;
++                }
++                let uses = count(activation, entries, *url, cache.uses)?;
++                let mut known_uses = 0.0;
++                for manager in &managers {
++                    known_uses += count(activation, *manager, *url, cache.uses)?;
++                }
++                // The content frees those without users itself; and others may have more users.
++                if uses > 0.0 && uses == known_uses {
++                    for dictionary in managers.iter().chain([&entries, &files]) {
++                        delete(activation, *dictionary, *url)?;
++                    }
++                    dropped += 1;
++                }
++            }
++            Ok(DroppedAssets {
++                cached: urls.len(),
++                dropped,
++            })
++        });
++        self.collect_dropped(result)
++    }
++
++    /// Like [`Player::drop_forgotten_assets`], for the files that no object shows nor waits for.
++    pub fn drop_forgotten_queue(&mut self, queue: &AssetQueue) -> Option<DroppedAssets> {
++        let result = self.read_from_class(queue.class, |activation, class| {
++            let loader = hidden(activation, class, queue.queue)?;
++            let uses = hidden(activation, class, queue.uses)?;
++            let done = hidden(activation, loader, queue.done)?;
++            let done: Vec<_> = done
++                .as_object()
++                .and_then(|done| Some(done.as_array_storage()?.iter().flatten().collect()))
++                .unwrap_or_default();
++            let in_use = addresses_in_use(activation, &[(queue.class, queue.url)])?;
++
++            let mut dropped = 0;
++            for asset in &done {
++                let name = hidden(activation, *asset, queue.name)?.coerce_to_string(activation)?;
++                let uses = uses.get_public_property(name, activation)?;
++                let is_shown = uses.is_number() && uses.as_f64() > 0.0;
++                if !is_shown && !in_use.contains(&name.to_utf8_lossy().into_owned()) {
++                    let remove = AvmString::new_utf8(activation.gc(), queue.remove);
++                    let args = [name.into(), false.into()];
++                    loader.call_public_property(
++                        remove,
++                        FunctionArgs::from_slice(&args),
++                        activation,
++                    )?;
++                    dropped += 1;
++                }
++            }
++            Ok(DroppedAssets {
++                cached: done.len(),
++                dropped,
++            })
++        });
++        self.collect_dropped(result)
++    }
++
++    /// What was dropped is still in memory: a full collection is worth it now.
++    fn collect_dropped(&mut self, result: Option<DroppedAssets>) -> Option<DroppedAssets> {
++        self.needs_gc |= result.is_some_and(|result| result.dropped > 0);
++        result
++    }
++}
++
++/// A property of `value`, whether it's public or not.
++fn hidden<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    value: Value<'gc>,
++    name: &str,
++) -> Result<Value<'gc>, Error<'gc>> {
++    follow_part(activation, value, &format!("#{name}"))
++}
++
++/// The class called `name`, if some movie defines it.
++fn class_named<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    name: &str,
++) -> Result<Option<Value<'gc>>, Error<'gc>> {
++    use crate::avm2::QName;
++
++    let name = AvmString::new_utf8(activation.gc(), name);
++    let name = QName::from_qualified_name(name, activation.context);
++    let library = &activation.context.library;
++    let domain = library
++        .known_movies()
++        .filter_map(|movie| library.library_for_movie(movie)?.try_avm2_domain())
++        .find(|domain| domain.has_definition(name));
++    domain
++        .map(|domain| domain.get_defined_value(activation, name))
++        .transpose()
++}
++
++/// The property `field` of the entry of `url`, or 0 if there isn't one.
++fn count<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    dictionary: Value<'gc>,
++    url: AvmString<'gc>,
++    field: &str,
++) -> Result<f64, Error<'gc>> {
++    let entry = dictionary.get_public_property(url, activation)?;
++    if entry.as_object().is_none() {
++        return Ok(0.0);
++    }
++    let count = hidden(activation, entry, field)?;
++    Ok(if count.is_number() {
++        count.as_f64()
++    } else {
++        0.0
++    })
++}
++
++fn delete<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    dictionary: Value<'gc>,
++    url: AvmString<'gc>,
++) -> Result<(), Error<'gc>> {
++    let name = Multiname::new(activation.avm2().find_public_namespace(), url);
++    dictionary.delete_property(activation, &name)?;
++    Ok(())
++}
++
++fn keys<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    dictionary: Value<'gc>,
++) -> Result<Vec<AvmString<'gc>>, Error<'gc>> {
++    let mut keys = Vec::new();
++    let Some(object) = dictionary.as_object() else {
++        return Ok(keys);
++    };
++    let mut index = object.get_next_enumerant(0, activation)?;
++    while index != 0 {
++        if let Value::String(key) = object.get_enumerant_name(index, activation)? {
++            keys.push(key);
++        }
++        index = object.get_next_enumerant(index, activation)?;
++    }
++    Ok(keys)
++}
++
++/// The addresses in a property of every object in memory whose class is, or derives from, one of the
++/// `users`: pairs of a class and the name of the property.
++fn addresses_in_use<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    users: &[(&str, &str)],
++) -> Result<HashSet<String>, Error<'gc>> {
++    let mut addresses = HashSet::new();
++    for object in display_objects(activation.context) {
++        let Some(object) = object.object2() else {
++            continue;
++        };
++        let object = crate::avm2::Object::from(object);
++        for class in std::iter::successors(Some(object.instance_class()), |c| c.super_class()) {
++            for (name, url) in users {
++                if is_class_named(activation.gc(), class, name)
++                    && let Value::String(url) = hidden(activation, object.into(), url)?
++                {
++                    addresses.insert(url.to_utf8_lossy().into_owned());
++                }
++            }
++        }
++    }
++    Ok(addresses)
++}
++
++/// Every display object in memory, on the stage or not. Some may come up more than once.
++fn display_objects<'gc>(context: &UpdateContext<'gc>) -> Vec<DisplayObject<'gc>> {
++    let mut objects: Vec<_> = context.orphan_manager.alive(context.gc()).collect();
++    objects.push(context.stage.into());
++    let mut next = 0;
++    while let Some(object) = objects.get(next).copied() {
++        if let Some(container) = object.as_container() {
++            objects.extend(container.iter_render_list());
++        }
++        next += 1;
++    }
++    objects
 +}
 diff --git a/core/src/stats.rs b/core/src/stats.rs
 new file mode 100644
@@ -4318,6 +5656,325 @@ index b6fc744b..ec4fdda3 100644
          let bind = match (repeating, smoothed) {
              (true, true) => &self.repeating_linear,
              (true, false) => &self.repeating_nearest,
+diff --git a/render/wgpu/src/surface.rs b/render/wgpu/src/surface.rs
+index 7d40e07a..b0750ad3 100644
+--- a/render/wgpu/src/surface.rs
++++ b/render/wgpu/src/surface.rs
+@@ -12,7 +12,7 @@ use crate::mesh::Mesh;
+ use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
+ use crate::surface::buffers::ChunkBuffers;
+ pub use crate::surface::commands::LayerRef;
+-use crate::surface::commands::chunk_blends;
++use crate::surface::commands::draw_in_chunks;
+ use crate::utils::run_copy_pipeline;
+ use crate::utils::supported_sample_count;
+ use crate::{Descriptors, Pipelines};
+@@ -127,24 +127,39 @@ impl Surface {
+             draw_encoder,
+         );
+ 
+-        let mut mask_state = MaskState::empty();
+-        let chunks = chunk_blends(
++        draw_in_chunks(
++            self,
++            &target,
+             commands,
+             descriptors,
+             staging_belt,
+             chunk_buffers,
+             draw_encoder,
+             meshes,
+-            self.quality,
+-            target.width(),
+-            target.height(),
+-            match nearest_layer {
+-                LayerRef::Current => LayerRef::Parent(&target),
+-                layer => layer,
+-            },
++            nearest_layer,
+             texture_pool,
+         );
+ 
++        // If nothing happened, ensure it's cleared so we don't operate on garbage data
++        target.ensure_cleared(draw_encoder);
++
++        target
++    }
++
++    /// Draws on `target`. The textures of the chunks go back to the pool.
++    #[expect(clippy::too_many_arguments)]
++    fn draw_chunks<'global>(
++        &self,
++        chunks: Vec<Chunk>,
++        target: &CommandTarget,
++        nearest_layer: LayerRef,
++        mask_state: &mut MaskState,
++        descriptors: &Descriptors,
++        staging_belt: &mut wgpu::util::StagingBelt,
++        chunk_buffers: &mut ChunkBuffers,
++        draw_encoder: &mut Scope<'global, wgpu::CommandEncoder>,
++        texture_pool: &mut TexturePool,
++    ) {
+         for chunk in chunks {
+             match chunk {
+                 Chunk::Draw {
+@@ -182,7 +197,7 @@ impl Surface {
+                     let mut renderer = CommandRenderer::new(
+                         &self.pipelines,
+                         chunk_buffers,
+-                        &mut mask_state,
++                        mask_state,
+                         needs_stencil,
+                     );
+ 
+@@ -238,11 +253,11 @@ impl Surface {
+                                     // An Alpha or Erase with no Layer above it should be ignored
+                                     continue;
+                                 }
+-                                LayerRef::Current => &target,
++                                LayerRef::Current => target,
+                                 LayerRef::Parent(layer) => layer,
+                             }
+                         }
+-                        _ => &target,
++                        _ => target,
+                     };
+ 
+                     let parent_blend_buffer =
+@@ -336,11 +351,6 @@ impl Surface {
+                 }
+             }
+         }
+-
+-        // If nothing happened, ensure it's cleared so we don't operate on garbage data
+-        target.ensure_cleared(draw_encoder);
+-
+-        target
+     }
+ 
+     pub fn quality(&self) -> StageQuality {
+diff --git a/render/wgpu/src/surface/commands.rs b/render/wgpu/src/surface/commands.rs
+index 334384e5..b2bb581f 100644
+--- a/render/wgpu/src/surface/commands.rs
++++ b/render/wgpu/src/surface/commands.rs
+@@ -28,42 +28,52 @@ pub enum LayerRef<'a> {
+     Parent(&'a CommandTarget),
+ }
+ 
+-/// Replaces every blend with a RenderBitmap, with the subcommands rendered out to a temporary texture
+-/// Every complex blend will be its own item, but every other draw will be chunked together
++/// How many textures of blends may wait to be drawn. They are as large as the target, and content
++/// may have dozens of blends in a frame: keeping one for each took hundreds of megabytes.
++const MAX_WAITING_TEXTURES: usize = 6;
++
++/// Draws the commands on `target`. Every blend becomes a RenderBitmap, with the subcommands rendered
++/// out to a temporary texture. Every complex blend will be its own item, but every other draw will be
++/// chunked together.
+ #[expect(clippy::too_many_arguments)]
+-pub fn chunk_blends<'encoder, 'global: 'encoder>(
++pub fn draw_in_chunks<'encoder, 'global: 'encoder>(
++    surface: &'encoder Surface,
++    target: &'encoder CommandTarget,
+     commands: CommandList,
+     descriptors: &'encoder Descriptors,
+     staging_belt: &'encoder mut wgpu::util::StagingBelt,
+     chunk_buffers: &'encoder mut ChunkBuffers,
+     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
+     meshes: &'encoder Vec<Mesh>,
+-    quality: StageQuality,
+-    width: u32,
+-    height: u32,
+-    nearest_layer: LayerRef,
++    nearest_layer: LayerRef<'encoder>,
+     texture_pool: &'encoder mut TexturePool,
+-) -> Vec<Chunk> {
++) {
+     WgpuCommandHandler::new(
++        surface,
++        target,
+         descriptors,
+         staging_belt,
+         chunk_buffers,
+         draw_encoder,
+         meshes,
+-        quality,
+-        width,
+-        height,
+         nearest_layer,
+         texture_pool,
+     )
+-    .chunk_blends(commands)
++    .run(commands)
+ }
+ 
+ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
++    surface: &'encoder Surface,
++    target: &'encoder CommandTarget,
+     descriptors: &'encoder Descriptors,
+     quality: StageQuality,
+     width: u32,
+     height: u32,
++
++    /// The layer that blends directly on `target` use.
++    target_layer: LayerRef<'encoder>,
++
++    /// The layer that blends inside of another blend use.
+     nearest_layer: LayerRef<'encoder>,
+     meshes: &'encoder Vec<Mesh>,
+     staging_belt: &'encoder mut wgpu::util::StagingBelt,
+@@ -77,19 +87,22 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
+     chunk_buffer_builder: ChunkBufferBuilder,
+     needs_stencil: bool,
+     mask_state: MaskState,
++
++    /// The state after everything that was drawn already, as opposed to `mask_state`.
++    drawn_mask_state: MaskState,
++    waiting_textures: usize,
+ }
+ 
+ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+     #[expect(clippy::too_many_arguments)]
+     fn new(
++        surface: &'encoder Surface,
++        target: &'encoder CommandTarget,
+         descriptors: &'encoder Descriptors,
+         staging_belt: &'encoder mut wgpu::util::StagingBelt,
+         chunk_buffers: &'encoder mut ChunkBuffers,
+         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
+         meshes: &'encoder Vec<Mesh>,
+-        quality: StageQuality,
+-        width: u32,
+-        height: u32,
+         nearest_layer: LayerRef<'encoder>,
+         texture_pool: &'encoder mut TexturePool,
+     ) -> Self {
+@@ -101,11 +114,17 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+         let emulate_lines = descriptors.backend == Backend::Dx12;
+ 
+         Self {
++            surface,
++            target,
+             descriptors,
+-            quality,
+-            width,
+-            height,
+-            nearest_layer,
++            quality: surface.quality(),
++            width: target.width(),
++            height: target.height(),
++            target_layer: nearest_layer,
++            nearest_layer: match nearest_layer {
++                LayerRef::Current => LayerRef::Parent(target),
++                layer => layer,
++            },
+             meshes,
+             staging_belt,
+             chunk_buffers,
+@@ -118,31 +137,54 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+             chunk_buffer_builder,
+             needs_stencil: false,
+             mask_state: MaskState::empty(),
++            drawn_mask_state: MaskState::empty(),
++            waiting_textures: 0,
+         }
+     }
+ 
+-    /// Replaces every blend with a RenderBitmap, with the subcommands rendered out to a temporary texture
+-    /// Every complex blend will be its own item, but every other draw will be chunked together
+-    fn chunk_blends(&mut self, commands: CommandList) -> Vec<Chunk> {
++    fn run(&mut self, commands: CommandList) {
+         commands.execute(self);
++        self.draw_waiting();
++    }
+ 
+-        let current = mem::take(&mut self.current);
+-        let mut result = mem::take(&mut self.result);
+-        let needs_stencil = mem::take(&mut self.needs_stencil);
+-        let chunk_buffer_builder = mem::replace(
+-            &mut self.chunk_buffer_builder,
+-            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
+-        );
+-
+-        if !current.is_empty() {
+-            result.push(Chunk::Draw {
+-                chunk: current,
+-                needs_stencil,
+-                chunk_buffer_builder,
++    /// Ends the current chunk.
++    fn finish_chunk(&mut self) {
++        if !self.current.is_empty() {
++            self.result.push(Chunk::Draw {
++                chunk: mem::take(&mut self.current),
++                needs_stencil: self.needs_stencil,
++                chunk_buffer_builder: mem::replace(
++                    &mut self.chunk_buffer_builder,
++                    ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
++                ),
+             });
+         }
++    }
+ 
+-        result
++    /// Draws every chunk so far, which lets go of the textures they use.
++    fn draw_waiting(&mut self) {
++        self.finish_chunk();
++        self.needs_stencil = self.mask_state.count > 0;
++        self.waiting_textures = 0;
++        self.surface.draw_chunks(
++            mem::take(&mut self.result),
++            self.target,
++            self.target_layer,
++            &mut self.drawn_mask_state,
++            self.descriptors,
++            self.staging_belt,
++            self.chunk_buffers,
++            self.draw_encoder,
++            self.texture_pool,
++        );
++    }
++
++    /// Notes that something that was just added uses temporary textures.
++    fn added_textures(&mut self, count: usize) {
++        self.waiting_textures += count;
++        if self.waiting_textures >= MAX_WAITING_TEXTURES {
++            self.draw_waiting();
++        }
+     }
+ 
+     fn push_command(&mut self, command: DrawCommand) {
+@@ -287,16 +329,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+                 );
+             }
+             blend_type => {
+-                if !self.current.is_empty() {
+-                    self.result.push(Chunk::Draw {
+-                        chunk: mem::take(&mut self.current),
+-                        needs_stencil: self.needs_stencil,
+-                        chunk_buffer_builder: mem::replace(
+-                            &mut self.chunk_buffer_builder,
+-                            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
+-                        ),
+-                    });
+-                }
++                self.finish_chunk();
+                 let chunk_blend_mode = match blend_type {
+                     BlendType::Complex(complex) => ChunkBlendMode::Complex(complex),
+                     BlendType::Shader(shader) => ChunkBlendMode::Shader(shader),
+@@ -310,6 +343,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+                 self.needs_stencil = self.mask_state.count > 0;
+             }
+         }
++        self.added_textures(1);
+     }
+ 
+     fn render_bitmap(
+@@ -628,5 +662,6 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+                 draw_offsets,
+             },
+         );
++        self.added_textures(2);
+     }
+ }
 diff --git a/render/wgpu/src/surface/target.rs b/render/wgpu/src/surface/target.rs
 index 5082d739..1bd80f02 100644
 --- a/render/wgpu/src/surface/target.rs
