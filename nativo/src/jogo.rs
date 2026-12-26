@@ -1,6 +1,7 @@
 //! O jogo rodando no Ruffle: arquivos vindos do armazém do app, conexões pelo túnel, som e teclado.
 
 use crate::arquivos::{ORIGEM, Publicacao};
+use crate::comp::{Ninja, Talentos, principal};
 use crate::conta::{Conexao, Sessao, tunel};
 use crate::nitidez::Nitidez;
 use async_channel::{Receiver, Sender};
@@ -412,6 +413,29 @@ fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Durati
         && desenho / quadros > Duration::from_millis(15)
 }
 
+/// Onde o jogo guarda os ninjas do jogador, e o que ler de cada um.
+const MODELO_DOS_NINJAS: &str = "ninja.model::NinjaModel";
+const LISTA_DOS_NINJAS: &str = "instance.model.list";
+const DADOS_DO_NINJA: [&str; 6] = [
+    "id",
+    "level",
+    "detail.attack.value",
+    "detail.ninjutsu.value",
+    "secondAwakenItemInfos.curSkillId",
+    "assistCardSkillIdAry",
+];
+/// Os talentos do personagem principal: o jogo só os pede quando abre uma tela que os mostra.
+const MODELO_DOS_TALENTOS: &str = "majorRole.model::TalentSkillManager";
+const DADOS_DOS_TALENTOS: [&str; 7] = [
+    "talentPageData.specialGroupData.skillDatas.id",
+    "talentPageData.specialGroupData.skillDatas.unlockLevel",
+    "talentPageData.normalGroupData.skillDatas.id",
+    "talentPageData.normalGroupData.skillDatas.unlockLevel",
+    "talentPageData.skillGroupDatas.skillDatas.id",
+    "talentPageData.skillGroupDatas.skillDatas.unlockLevel",
+    "beast",
+];
+
 fn esquecer_lutas(player: &mut Player) {
     player.remove_forgotten_listeners(LUTA_ESQUECIDA, ATALHOS, "removeKeyboardListener", &ATALHOS_DA_LUTA);
 }
@@ -483,6 +507,22 @@ impl Jogo {
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
         Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, carregando: false, acumulo: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now() }, som))
+    }
+
+    /// Os ninjas do jogador e os talentos dele, como o jogo os recebeu do servidor. Vazio antes de entrar no mundo.
+    pub fn ninjas(&mut self) -> (Vec<Ninja>, Option<Talentos>) {
+        let mut player = self.player.lock().unwrap();
+        let lista = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &DADOS_DO_NINJA).unwrap_or_default();
+        let ninjas: Vec<_> = lista.iter().filter_map(|dados| Ninja::do_jogo(dados)).collect();
+        let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
+        let mut ler = |lista: &str, dados: &[&str]| {
+            player.read_list(MODELO_DOS_TALENTOS, lista, dados).and_then(|lidos| lidos.into_iter().next())
+        };
+        // Cada página guarda uma escolha de talentos; a da ilusão é a página aberta.
+        let pagina = ler("instance", &["currentTalentPage"]);
+        let pagina = pagina.and_then(|dados| dados[0].first().copied()).unwrap_or(0.0).max(0.0);
+        let talentos = ler(&format!("instance.talentDict.{pagina}"), &DADOS_DOS_TALENTOS);
+        (ninjas, talentos.and_then(|dados| Talentos::do_jogo(&dados, nivel)))
     }
 
     pub fn quadro(&mut self) {

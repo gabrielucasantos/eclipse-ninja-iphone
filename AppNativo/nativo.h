@@ -32,6 +32,8 @@ void en_som(float *saida, size_t amostras);
 void en_limpar(void);
 Numeros en_numeros(void);
 uint64_t en_pico_das_temporarias(void);
+void en_montar_comp(void);
+char *en_comp(void);
 void en_baixar(bool tudo);
 void en_reparar(void);
 void en_baixar_jogando(void);

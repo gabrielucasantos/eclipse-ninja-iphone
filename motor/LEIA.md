@@ -42,6 +42,8 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
   pontos delas também ficam na memória comum, e a textura é refeita se o jogo voltar a usá-la (`idle_textures.rs`);
 - `Player::remove_forgotten_listeners` tira de uma lista global do jogo os objetos que ele esqueceu lá: cada luta
   deixava um `MotionPlayer` preso no `KeyboardManager`;
+- `Player::read_list` lê números de uma lista do jogo sem mudar nada: é como o app conhece os ninjas do jogador para
+  sugerir times (`nativo/src/comp.rs`);
 - `take_pooled_texture_peak` mede essas imagens, e `heap::cache_bytes` as dos objetos com filtro, para o registro do app;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.

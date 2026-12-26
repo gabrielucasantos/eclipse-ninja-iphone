@@ -2585,7 +2585,7 @@ index 432b31c3..57573746 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..3132deb7 100644
+index 2ff44500..d6db0b59 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -7,7 +7,8 @@ use crate::avm1::Value;
@@ -2594,7 +2594,7 @@ index 2ff44500..3132deb7 100644
  use crate::avm2::{
 -    Activation as Avm2Activation, Avm2, CallStack, OptimizerSettings, SharedObjectObject,
 +    Activation as Avm2Activation, Avm2, CallStack, Class as Avm2Class, Object as Avm2Object,
-+    OptimizerSettings, SharedObjectObject,
++    OptimizerSettings, SharedObjectObject, Value as Avm2Value,
  };
  use crate::backend::navigator::ErrorResponse;
  use crate::backend::navigator::FetchReason;
@@ -2645,7 +2645,7 @@ index 2ff44500..3132deb7 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2436,302 @@ impl Player {
+@@ -2422,11 +2436,349 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -2862,6 +2862,53 @@ index 2ff44500..3132deb7 100644
 +        })
 +    }
 +
++    /// Reads numbers from the objects of a list that the content keeps, without changing anything.
++    ///
++    /// `list` is the path of public properties from the class `class_name` to the list, and each of the
++    /// `fields` one from an item to a number, all separated by dots. A list in the middle of a path
++    /// stands for all of its items, so that each field can have any amount of numbers; `null` has none.
++    /// Returns, for each item, the numbers of each field; or nothing if the content isn't at that point.
++    pub fn read_list(
++        &mut self,
++        class_name: &str,
++        list: &str,
++        fields: &[&str],
++    ) -> Option<Vec<Vec<Vec<f64>>>> {
++        use crate::avm2::QName;
++
++        self.mutate_with_update_context(|context| {
++            let name = AvmString::new_utf8(context.gc(), class_name);
++            let name = QName::from_qualified_name(name, context);
++            let domain = context
++                .library
++                .known_movies()
++                .filter_map(|movie| context.library.library_for_movie(movie)?.try_avm2_domain())
++                .find(|domain| domain.has_definition(name))?;
++            let mut activation = Avm2Activation::from_domain(context, domain);
++            let mut read = || {
++                let class = domain.get_defined_value(&mut activation, name)?;
++                let mut items = Vec::new();
++                for item in follow_path(&mut activation, class, list)? {
++                    let mut numbers = Vec::with_capacity(fields.len());
++                    for field in fields {
++                        let values = follow_path(&mut activation, item, field)?;
++                        let values = values.iter().filter(|value| value.is_number());
++                        numbers.push(values.map(|value| value.as_f64()).collect());
++                    }
++                    items.push(numbers);
++                }
++                Ok::<_, crate::avm2::Error<'_>>(items)
++            };
++            match read() {
++                Ok(items) => Some(items),
++                Err(e) => {
++                    tracing::error!("Couldn't read {class_name}.{list}: {e:?}");
++                    None
++                }
++            }
++        })
++    }
++
 +    /// Whether an object of exactly this class is on the stage, in one of the layers close to it.
 +    pub fn is_on_stage(&mut self, class_name: &str) -> bool {
 +        self.mutate_with_update_context(|context| find_on_stage(context, class_name).is_some())
@@ -2949,7 +2996,7 @@ index 2ff44500..3132deb7 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3432,15 @@ impl PlayerBuilder {
+@@ -3127,6 +3479,15 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -2965,7 +3012,7 @@ index 2ff44500..3132deb7 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3693,728 @@ mod frame_pacing_tests {
+@@ -3379,3 +3740,783 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -3015,6 +3062,36 @@ index 2ff44500..3132deb7 100644
 +            )?;
 +    }
 +    Ok(())
++}
++
++/// See [`Player::read_list`].
++fn follow_path<'gc>(
++    activation: &mut Avm2Activation<'_, 'gc>,
++    start: Avm2Value<'gc>,
++    path: &str,
++) -> Result<Vec<Avm2Value<'gc>>, crate::avm2::Error<'gc>> {
++    let mut values = vec![start];
++    for part in path.split('.') {
++        let mut next = Vec::new();
++        for value in values {
++            let name = AvmString::new_utf8(activation.gc(), part);
++            let value = value.get_public_property(name, activation)?;
++            if let Some(object) = value.as_object() {
++                if let Some(vector) = object.as_vector_storage() {
++                    next.extend(vector.iter());
++                    continue;
++                }
++                if let Some(array) = object.as_array_storage() {
++                    next.extend(array.iter().flatten());
++                    continue;
++                }
++            }
++            next.push(value);
++        }
++        next.retain(|value| !matches!(value, Avm2Value::Null | Avm2Value::Undefined));
++        values = next;
++    }
++    Ok(values)
 +}
 +
 +/// What [`Player::survey_windows`] found.
@@ -3311,6 +3388,31 @@ index 2ff44500..3132deb7 100644
 +        player.needs_gc = true;
 +        player.collect_large_memory();
 +        assert!(!player.needs_gc && player.last_full_gc.is_some());
++    }
++
++    #[test]
++    fn reads_lists_of_the_content() {
++        let player = PlayerBuilder::new().build();
++        let mut player = player.lock().unwrap();
++        let mixer = "flash.media::SoundMixer";
++        let fields = ["volume", "pan"];
++        // Nothing is loaded yet.
++        assert_eq!(player.read_list(mixer, "soundTransform", &fields), None);
++
++        player.mutate_with_update_context(|context| {
++            let (movie, _) = add_movie(context);
++            let domain = context.avm2.stage_domain();
++            let library = context.library.library_for_movie_mut(movie);
++            library.set_avm2_domain(domain);
++        });
++        let transform = vec![vec![vec![1.0], vec![0.0]]];
++        assert_eq!(
++            player.read_list(mixer, "soundTransform", &fields),
++            Some(transform)
++        );
++        assert_eq!(player.read_list(mixer, "missing", &fields), Some(vec![]));
++        assert_eq!(player.read_list(mixer, "soundTransform", &["missing"]), None);
++        assert_eq!(player.read_list("Missing", "soundTransform", &fields), None);
 +    }
 +
 +    #[test]

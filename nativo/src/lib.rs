@@ -3,6 +3,7 @@
 //! Todas as funções `en_…` são chamadas da thread principal, menos `en_som`, que é da thread de áudio.
 
 pub mod arquivos;
+pub mod comp;
 pub mod conta;
 pub mod jogo;
 pub mod nitidez;
@@ -16,6 +17,7 @@ use ruffle_core::backend::audio::AudioMixerProxy;
 use ruffle_core::stats;
 use ruffle_render::backend::RenderBackend;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,12 +43,23 @@ enum Fase {
     Pronto(Box<Pronto>),
 }
 
+/// O pedido de melhor time.
+#[derive(Default)]
+enum Comp {
+    #[default]
+    Pensando,
+    Falhou(String),
+    Pronto(comp::Montagem, HashMap<String, Vec<u8>>),
+}
+
 pub struct App {
     pub rede: tokio::runtime::Runtime,
     cliente: reqwest::Client,
     pub armazem: Arc<Armazem>,
     antecipado: Arc<Antecipado>,
     fase: Mutex<Fase>,
+    /// Com o número do pedido: o resultado de um antigo não vale mais.
+    comp: Mutex<(u64, Comp)>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
@@ -75,7 +88,7 @@ impl App {
             .build()
             .map_err(|e| e.to_string())?;
         let armazem = Arc::new(Armazem::novo(pasta, cliente.clone()));
-        Ok(Self { rede, cliente, armazem, antecipado: Arc::default(), fase: Mutex::new(Fase::Parado) })
+        Ok(Self { rede, cliente, armazem, antecipado: Arc::default(), fase: Mutex::new(Fase::Parado), comp: Mutex::default() })
     }
 
     pub async fn preparar(&self, sessao: Sessao, avisar: impl Fn(u64, u64)) -> Result<Pronto, String> {
@@ -447,6 +460,75 @@ pub extern "C" fn en_numeros() -> Numeros {
 #[unsafe(no_mangle)]
 pub extern "C" fn en_pico_das_temporarias() -> u64 {
     ruffle_render_wgpu::take_pooled_texture_peak() as u64
+}
+
+/// Começa a montar o melhor time para a ilusão de perseguição com os ninjas do jogador; sai em `en_comp`.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_montar_comp() {
+    let app = app();
+    let pedido = {
+        let mut comp = app.comp.lock().unwrap();
+        *comp = (comp.0 + 1, Comp::Pensando);
+        comp.0
+    };
+    let Some(((ninjas, talentos), publicacao)) = com_jogo(|jogo| (jogo.ninjas(), jogo.publicacao.clone())) else {
+        app.comp.lock().unwrap().1 = Comp::Falhou("O jogo não está aberto.".into());
+        return;
+    };
+    tracing::warn!(
+        "Comp: {} ninjas, {} com atributos, {} despertos; talentos: {talentos:?}",
+        ninjas.len(),
+        ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
+        ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count()
+    );
+    app.rede.spawn(async move {
+        let resultado = async {
+            let mut arquivos = Vec::new();
+            for caminho in comp::ARQUIVOS {
+                arquivos.push(publicacao.atender(caminho, 0).await?.ok_or("O jogo não publica mais as fichas.")?);
+            }
+            // A conta leva perto de um segundo: fora das threads da rede.
+            let conta = tokio::task::spawn_blocking(move || {
+                let fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
+                comp::montar(&fichas, &ninjas, talentos)
+            });
+            let montagem = conta.await.map_err(|e| e.to_string())??;
+            // Sem um desenho a tela mostra só o nome.
+            let mut imagens = HashMap::new();
+            for caminho in montagem.sugestoes.iter().flat_map(comp::Sugestao::imagens) {
+                if !imagens.contains_key(caminho)
+                    && let Ok(Some(imagem)) = publicacao.atender(caminho, 0).await
+                {
+                    imagens.insert(caminho.to_owned(), imagem);
+                }
+            }
+            Ok((montagem, imagens))
+        };
+        let resultado: Result<_, String> = resultado.await;
+        let resultado = match resultado {
+            Ok((montagem, imagens)) => Comp::Pronto(montagem, imagens),
+            Err(e) => {
+                tracing::warn!("Comp: {e}");
+                Comp::Falhou(e)
+            }
+        };
+        let mut comp = app.comp.lock().unwrap();
+        if comp.0 == pedido {
+            comp.1 = resultado;
+        }
+    });
+}
+
+/// Em JSON: `erro` ou `montagem` e `imagens` (os bytes de cada uma), ou nada enquanto a conta não termina. Devolver com `en_liberar`.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_comp() -> *mut c_char {
+    match &app().comp.lock().unwrap().1 {
+        Comp::Pensando => std::ptr::null_mut(),
+        Comp::Falhou(erro) => devolver(serde_json::json!({ "erro": erro }).to_string()),
+        Comp::Pronto(montagem, imagens) => {
+            devolver(serde_json::json!({ "montagem": montagem, "imagens": imagens }).to_string())
+        }
+    }
 }
 
 /// Baixa os arquivos antes de jogar: todos, ou todos menos lutas e animações de história.
