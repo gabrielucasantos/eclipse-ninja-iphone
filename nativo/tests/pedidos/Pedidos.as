@@ -245,8 +245,9 @@ package user.command {
         override public function responder():void {
             if (uin == 3000000003) ecode = 5;
             else data = {
-                ninjaInfos: [{id: 10000201, sequence: 1}, {id: 20, sequence: 2}, {id: 30, sequence: 3}, {id: 100 + uin % 100, sequence: 4}, {id: 99, sequence: 5}],
-                formationInfo: {arranges: [{sequence: 1}, {sequence: 2}, {sequence: 3}, {sequence: 4}]}
+                roleTalentAwakenSkill: 111, roleTalentCommonSkill: 101, roleTalentSkill: [116, 0, 621],
+                ninjaInfos: [{id: 10000201, sequence: 0}, {id: 20, sequence: 2}, {id: 30, sequence: 3}, {id: 100 + uin % 100, sequence: 4}, {id: 99, sequence: 5}],
+                formationInfo: {id: 9, arranges: [{sequence: 0, location: 8}, {sequence: 2, location: 0}, {sequence: 3, location: 4}, {sequence: 4, location: 2}]}
             };
             finish();
         }

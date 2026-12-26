@@ -499,6 +499,47 @@ final class Som {
     }
 }
 
+/// O sinal do modo automático: três notas, que tocam mesmo com o som do jogo parado ou o app em segundo plano.
+enum Sinal {
+    private static var tocador: AVAudioPlayer?
+
+    static func tocar() {
+        tocador = try? AVAudioPlayer(data: notas())
+        tocador?.play()
+    }
+
+    /// Um arquivo WAV feito na hora: mono, de 16 bits.
+    private static func notas() -> Data {
+        let taxa = 44100.0
+        var amostras: [Int16] = []
+        for (tom, duracao) in [(880.0, 0.25), (1100.0, 0.25), (1320.0, 0.5)] {
+            let quantas = Int(duracao * taxa)
+            for i in 0..<quantas {
+                // Sobe e desce o volume nas pontas, para não estalar.
+                let ponta = min(1, Double(min(i, quantas - i)) / 400)
+                amostras.append(Int16(sin(2 * .pi * tom * Double(i) / taxa) * 20000 * ponta))
+            }
+        }
+        var arquivo = Data()
+        func numero<T: FixedWidthInteger>(_ valor: T) { withUnsafeBytes(of: valor.littleEndian) { arquivo.append(contentsOf: $0) } }
+        let bytes = UInt32(amostras.count * 2)
+        arquivo.append(contentsOf: Array("RIFF".utf8))
+        numero(36 + bytes)
+        arquivo.append(contentsOf: Array("WAVEfmt ".utf8))
+        numero(UInt32(16))
+        numero(UInt16(1))
+        numero(UInt16(1))
+        numero(UInt32(taxa))
+        numero(UInt32(taxa) * 2)
+        numero(UInt16(2))
+        numero(UInt16(16))
+        arquivo.append(contentsOf: Array("data".utf8))
+        numero(bytes)
+        amostras.forEach { numero($0) }
+        return arquivo
+    }
+}
+
 // MARK: - Tela do jogo
 
 /// Desenha o jogo e recebe o toque e o teclado.
@@ -514,6 +555,7 @@ final class Palco: UIView, UIKeyInput {
     private(set) var ultimoToque = CGPoint.zero
     private var dedo: UITouch?
     var aoFecharTeclado: () -> Void = {}
+    var aoTocar: () -> Void = {}
 
     let hasText = true
     var autocorrectionType = UITextAutocorrectionType.no
@@ -540,6 +582,7 @@ final class Palco: UIView, UIKeyInput {
 
     // Um dedo por vez, como o mouse que o jogo espera.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        aoTocar()
         guard dedo == nil, let toque = touches.first else { return }
         dedo = toque
         enviar(0, toque)
@@ -578,6 +621,13 @@ final class JogoViewController: UIViewController {
     private var pausado = false
     private var recuo: NSLayoutConstraint!
     private let aoSair: (String?) -> Void
+    private let botaoDoMenu = UIButton(type: .system)
+    private var automatico = false
+    private var ultimoToque = Date()
+    private var recado: UILabel?
+    /// O brilho de antes de o modo automático escurecer a tela, e o que segura o primeiro toque para ele só clarear.
+    private var brilho: CGFloat?
+    private var vela: UIView?
 
     init(medicao: URL, aoSair: @escaping (String?) -> Void) {
         self.medicao = Medicao(arquivo: medicao)
@@ -598,9 +648,13 @@ final class JogoViewController: UIViewController {
         palco.backgroundColor = .black
         palco.translatesAutoresizingMaskIntoConstraints = false
         palco.aoFecharTeclado = { en_fechar_teclado() }
+        palco.aoTocar = { [weak self] in
+            self?.ultimoToque = Date()
+            self?.tirarRecado()
+        }
         view.addSubview(palco)
 
-        let menu = UIButton(type: .system)
+        let menu = botaoDoMenu
         menu.setTitle("☰", for: .normal)
         menu.titleLabel?.font = .systemFont(ofSize: 22)
         menu.tintColor = .white
@@ -642,6 +696,7 @@ final class JogoViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         guard !aberto, !fechado else { return }
+        devolverBrilho()
         medirPalco()
         let camada = Unmanaged.passUnretained(palco.layer).toOpaque()
         if let erro = texto(en_abrir(camada, palco.tamanho.largura, palco.tamanho.altura, palco.tamanho.pontos)) {
@@ -665,10 +720,97 @@ final class JogoViewController: UIViewController {
             return
         }
         medicao.quadro()
+        if automatico { acompanhar() }
         let quer = en_teclado()
         if quer != palco.isFirstResponder {
             if quer { palco.becomeFirstResponder() } else { palco.resignFirstResponder() }
         }
+    }
+
+    // MARK: Modo automático
+
+    private static let brilhoGuardado = "brilhoDeAntes"
+    private static let semTocarAteEscurecer: TimeInterval = 60
+    private static let semTocarAteTocarOSinal: TimeInterval = 20
+
+    private func mudarAutomatico() {
+        automatico.toggle()
+        en_automatico(automatico)
+        ultimoToque = Date()
+        botaoDoMenu.tintColor = automatico ? .orange : .white
+        botaoDoMenu.alpha = automatico ? 0.9 : 0.5
+        mostrarRecado(automatico
+            ? "Modo automático ligado: o app liga a luta automática e o acelerar em cada luta, onde o jogo deixa."
+            : "Modo automático desligado.")
+    }
+
+    private func acompanhar() {
+        // No menu, na Melhor comp e no teclado os toques não passam pelo palco.
+        if !pausado, presentedViewController != nil || palco.isFirstResponder { ultimoToque = Date() }
+        let parado = Date().timeIntervalSince(ultimoToque)
+        if let aviso = texto(en_aviso()) {
+            mostrarRecado(aviso)
+            // Quem está jogando já viu a luta acabar.
+            if pausado || parado > Self.semTocarAteTocarOSinal { Sinal.tocar() }
+        }
+        if vela == nil, !pausado, presentedViewController == nil, parado > Self.semTocarAteEscurecer { escurecer() }
+    }
+
+    private func mostrarRecado(_ texto: String) {
+        tirarRecado()
+        let recado = UILabel()
+        recado.text = "  \(texto)  "
+        recado.font = .systemFont(ofSize: 14, weight: .semibold)
+        recado.textColor = .white
+        recado.backgroundColor = UIColor(white: 0, alpha: 0.8)
+        recado.layer.cornerRadius = 8
+        recado.clipsToBounds = true
+        recado.adjustsFontSizeToFitWidth = true
+        recado.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(recado)
+        NSLayoutConstraint.activate([
+            recado.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
+            recado.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            recado.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -120),
+            recado.heightAnchor.constraint(equalToConstant: 34),
+        ])
+        self.recado = recado
+    }
+
+    private func tirarRecado() {
+        recado?.removeFromSuperview()
+        recado = nil
+    }
+
+    private func escurecer() {
+        guard let tela = view.window?.windowScene?.screen else { return }
+        brilho = tela.brightness
+        UserDefaults.standard.set(Double(tela.brightness), forKey: Self.brilhoGuardado)
+        tela.brightness = min(tela.brightness, 0.05)
+        let vela = UIView(frame: view.bounds)
+        vela.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        vela.backgroundColor = UIColor(white: 0, alpha: 0.4)
+        vela.accessibilityLabel = "Clarear a tela"
+        vela.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(clarear)))
+        view.addSubview(vela)
+        self.vela = vela
+        if let recado { view.bringSubviewToFront(recado) }
+    }
+
+    @objc private func clarear() {
+        ultimoToque = Date()
+        vela?.removeFromSuperview()
+        vela = nil
+        if let brilho { view.window?.windowScene?.screen.brightness = brilho }
+        brilho = nil
+        UserDefaults.standard.removeObject(forKey: Self.brilhoGuardado)
+    }
+
+    /// Se o app morreu com a tela escura, o brilho de antes ficou guardado.
+    private func devolverBrilho() {
+        guard let guardado = UserDefaults.standard.object(forKey: Self.brilhoGuardado) as? Double else { return }
+        view.window?.windowScene?.screen.brightness = CGFloat(guardado)
+        UserDefaults.standard.removeObject(forKey: Self.brilhoGuardado)
     }
 
     /// Sobe o jogo só o necessário para o campo tocado não ficar atrás do teclado.
@@ -683,6 +825,7 @@ final class JogoViewController: UIViewController {
     /// porque o som dele continua ligado, mudo.
     @objc private func irParaOFundo() {
         guard aberto, !pausado else { return }
+        clarear()
         pausado = true
         relogio?.isPaused = true
         en_segundo_plano(true)
@@ -691,10 +834,16 @@ final class JogoViewController: UIViewController {
         fundo = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             if Date() > limite {
+                if automatico {
+                    mostrarRecado("O jogo parou depois de uma hora em segundo plano.")
+                    Sinal.tocar()
+                }
                 pararOFundo()
                 som.parar()
             } else if let motivo = texto(en_quadro()) {
                 sair(motivo)
+            } else if automatico {
+                acompanhar()
             }
         }
     }
@@ -710,6 +859,7 @@ final class JogoViewController: UIViewController {
         pararOFundo()
         en_segundo_plano(false)
         medicao.voltou()
+        ultimoToque = Date()
         som.tocar()
         relogio?.isPaused = false
     }
@@ -718,12 +868,16 @@ final class JogoViewController: UIViewController {
 
     @objc private func abrirMenu() {
         medicao.salvar()
+        ultimoToque = Date()
         let menu = UIAlertController(title: "Eclipse Ninja", message: nil, preferredStyle: .alert)
         menu.addAction(UIAlertAction(title: "Continuar", style: .cancel))
         menu.addAction(UIAlertAction(title: "Melhor comp", style: .default) { [weak self] _ in
             let comp = CompViewController()
             comp.modalPresentationStyle = .overFullScreen
             self?.present(comp, animated: true)
+        })
+        menu.addAction(UIAlertAction(title: automatico ? "Desligar o modo automático" : "Modo automático", style: .default) { [weak self] _ in
+            self?.mudarAutomatico()
         })
         menu.addAction(UIAlertAction(title: "Sair do jogo", style: .destructive) { [weak self] _ in self?.sair(nil) })
         present(menu, animated: true)
@@ -733,6 +887,9 @@ final class JogoViewController: UIViewController {
         guard !fechado else { return }
         fechado = true
         aberto = false
+        clarear()
+        // Caiu sem ninguém olhando.
+        if automatico, motivo != nil { Sinal.tocar() }
         pararOFundo()
         relogio?.invalidate()
         relogio = nil
@@ -774,12 +931,17 @@ final class CompViewController: UIViewController {
         let sobreATatica: String
         let ajuda: Item?
         let sobreAAjuda: String
+        /// A que vale evoluir; pode ser a mesma.
+        let ajudaEvoluir: Item?
+        let sobreEvoluir: String
         let corrente: [Elo]
 
         enum CodingKeys: String, CodingKey {
             case nota, resumo, ninjas, talentos, tatica, casas, ajuda, corrente
             case sobreATatica = "sobre_a_tatica"
             case sobreAAjuda = "sobre_a_ajuda"
+            case ajudaEvoluir = "ajuda_evoluir"
+            case sobreEvoluir = "sobre_evoluir"
         }
     }
     private struct Resposta: Decodable {
@@ -959,7 +1121,7 @@ final class CompViewController: UIViewController {
         let talento = #"{"nome": "Jutsu Multiclones das Sombras", "icone": ""}"#
         let json = #"{"nota": 100, "resumo": "Dano: 9% esotérica, 88% perseguição e 3% ataque padrão. 6,5 perseguições por rodada, em média.", "ninjas": [\#(ninjas.joined(separator: ","))], "#
             + #""talentos": [\#(Array(repeating: talento, count: 5).joined(separator: ","))], "#
-            + #""tatica": "Formação do Lobo", "casas": ["", "", "", "+1270 ataque", "+1270 ataque", "+1270 ataque", "", "", "+40 ninjutsu"], "sobre_a_tatica": "+12% de ataque, em média, em 4 casas", "sobre_a_ajuda": "Nível 8", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#
+            + #""tatica": "Formação do Lobo", "casas": ["", "", "", "+1270 ataque", "+1270 ataque", "+1270 ataque", "", "", "+40 ninjutsu"], "sobre_a_tatica": "+12% de ataque, em média, em 4 casas", "sobre_a_ajuda": "A que mais rende hoje, no nível 4.", "ajuda_evoluir": {"nome": "Kotetsu", "icone": ""}, "sobre_evoluir": "Ela no nível 8 daria +20% de dano (hoje está no 1).", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#
             + #""corrente": [\#(Array(repeating: elo, count: 7).joined(separator: ","))]}"#
         guard let sugestao = try? JSONDecoder().decode(Sugestao.self, from: Data(json.utf8)) else { return }
         try? png("Ilusão Infinita · Força (perseguição)", sugestao, [:]).write(to: pasta.appendingPathComponent("comp.png"))
@@ -998,6 +1160,14 @@ private final class FolhaDaComp: UIView {
                 partes.append(linha([icone(ajuda, 32), letra(ajuda.nome, 13, peso: .semibold), UIView()]))
             }
             partes.append(letra(sugestao.sobreAAjuda, 11, cor: Self.cinza))
+        }
+        if let evoluir = sugestao.ajudaEvoluir {
+            partes.append(self.titulo("AJUDA NINJA QUE VALE EVOLUIR"))
+            // A mesma de cima não repete o desenho.
+            if evoluir.nome != sugestao.ajuda?.nome {
+                partes.append(linha([icone(evoluir, 32), letra(evoluir.nome, 13, peso: .semibold), UIView()]))
+            }
+            partes.append(letra(sugestao.sobreEvoluir, 11, cor: Self.cinza))
         }
         let esquerda = coluna(partes + esotericas(sugestao.ninjas), 7)
         let nome = letra(titulo, 18, peso: .bold)

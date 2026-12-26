@@ -20,6 +20,8 @@ char *en_estado(void);
 void en_liberar(char *texto);
 char *en_abrir(void *camada, uint32_t largura, uint32_t altura, uint32_t pontos);
 char *en_quadro(void);
+void en_automatico(bool ligar);
+char *en_aviso(void);
 void en_fechar(void);
 void en_segundo_plano(bool sim);
 void en_redimensionar(uint32_t largura, uint32_t altura, uint32_t pontos);

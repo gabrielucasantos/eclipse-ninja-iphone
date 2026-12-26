@@ -3,6 +3,7 @@
 //! Todas as funções `en_…` são chamadas da thread principal, menos `en_som`, que é da thread de áudio.
 
 pub mod arquivos;
+pub mod automatico;
 pub mod comp;
 pub mod conta;
 pub mod esquecidos;
@@ -291,6 +292,18 @@ pub extern "C" fn en_quadro() -> *mut c_char {
         jogo.conexao.caiu.load(Relaxed).then(|| jogo.conexao.motivo())
     });
     motivo.flatten().map_or(std::ptr::null_mut(), |motivo| devolver(motivo.to_owned()))
+}
+
+/// Liga ou desliga o modo automático, que só mexe nos botões de luta do próprio jogo.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_automatico(ligar: bool) {
+    com_jogo(|jogo| jogo.automatico.ligar(ligar));
+}
+
+/// O que o modo automático tem a dizer, uma vez só, ou nulo.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_aviso() -> *mut c_char {
+    com_jogo(|jogo| jogo.automatico.aviso()).flatten().map_or(std::ptr::null_mut(), devolver)
 }
 
 /// Fecha o jogo e solta a memória dele; as conexões se encerram junto.

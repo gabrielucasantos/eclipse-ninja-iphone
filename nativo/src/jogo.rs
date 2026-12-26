@@ -1,7 +1,8 @@
 //! O jogo rodando no Ruffle: arquivos vindos do armazém do app, conexões pelo túnel, som e teclado.
 
 use crate::arquivos::{ORIGEM, Publicacao};
-use crate::comp::{Conta, Ninja, Talentos, Tatica, principal};
+use crate::automatico::Automatico;
+use crate::comp::{Conta, Ninja, Talentos, Tatica, TimeDoRanking, principal};
 use crate::conta::{Conexao, Sessao, tunel};
 use crate::esquecidos;
 use crate::nitidez::Nitidez;
@@ -355,6 +356,7 @@ pub struct Jogo {
     /// Conta o tempo em voltas de `VOLTA`, e quando começou a atual.
     voltas: u32,
     volta: Instant,
+    pub automatico: Automatico,
 }
 
 /// Classe das janelas do jogo, e a das que já se ajustam sozinhas ao tamanho da tela.
@@ -592,7 +594,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), automatico: Automatico::default() }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador. Vazio antes de entrar no mundo.
@@ -661,7 +663,7 @@ impl Jogo {
         None
     }
 
-    fn ranking_guardado(&self) -> Option<Vec<Vec<u32>>> {
+    fn ranking_guardado(&self) -> Option<Vec<TimeDoRanking>> {
         let data = std::fs::metadata(&self.arquivo_do_ranking).ok()?.modified().ok()?;
         let vale = SystemTime::now().duration_since(data).is_ok_and(|idade| idade < VALIDADE_DO_RANKING);
         serde_json::from_slice(&std::fs::read(&self.arquivo_do_ranking).ok().filter(|_| vale)?).ok()
@@ -720,6 +722,10 @@ impl Jogo {
             if self.ajudas_vistas.elapsed() >= INTERVALO_DA_AJUDA {
                 self.guardar_ajudas();
             }
+        }
+        // Em segundo plano há só um quadro por segundo.
+        if ver_janelas || self.de_fundo {
+            self.automatico.andar(&mut self.player.lock().unwrap(), agora);
         }
         if ver_janelas {
             self.soltar_esquecidos();

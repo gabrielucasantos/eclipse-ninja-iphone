@@ -1,7 +1,7 @@
 //! Pede ao servidor, com os comandos do próprio jogo, o que a melhor comp precisa e o jogo só carregaria ao
 //! abrir as telas dele. São só consultas, uma de cada vez.
 
-use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, principal};
+use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, TimeDoRanking, principal};
 use crate::jogo::{
     DADOS_DA_AJUDA, DADOS_DO_NINJA, LISTA_DAS_TATICAS, LISTA_DOS_NINJAS, MODELO_DAS_TATICAS, MODELO_DOS_NINJAS,
     MODELO_DOS_TALENTOS, NINJAS_DO_JOGADOR, ajudas_liberadas,
@@ -70,8 +70,7 @@ pub struct Pedidos {
     nivel: Option<u32>,
     pub detalhes: HashMap<u32, Dados>,
     pub ajudas: Option<Vec<(u32, u32)>>,
-    /// Os ninjas de cada time do ranking, sem o personagem principal.
-    times: Vec<Vec<u32>>,
+    times: Vec<TimeDoRanking>,
     /// Se tudo o que é da conta do jogador respondeu.
     pub completo: bool,
 }
@@ -104,7 +103,7 @@ impl Pedidos {
         }
     }
 
-    pub fn times(&mut self) -> Option<Vec<Vec<u32>>> {
+    pub fn times(&mut self) -> Option<Vec<TimeDoRanking>> {
         (self.times.len() >= TIMES_NO_MINIMO).then(|| std::mem::take(&mut self.times))
     }
 
@@ -245,9 +244,13 @@ impl Pedidos {
             }
             Passo::Time(_) => {
                 let ninjas = ler("data.ninjaInfos", &["id", "sequence"]);
-                let casas = ler("data.formationInfo.arranges", &["sequence"]);
-                let time = do_time(&ninjas, &casas);
-                if !time.is_empty() {
+                let casas = ler("data.formationInfo.arranges", &["sequence", "location"]);
+                let formacao = ler("data.formationInfo", &["id"]);
+                let formacao = formacao.first().and_then(|dados| dados[0].first()).map_or(0, |id| *id as u32);
+                let mut time = do_time(&ninjas, &casas, formacao);
+                let talentos = ler("data", &["roleTalentAwakenSkill", "roleTalentCommonSkill", "roleTalentSkill"]);
+                time.talentos = talentos.into_iter().flatten().flatten().map(|id| id as u32).filter(|id| *id > 0).collect();
+                if !time.ninjas.is_empty() {
                     self.times.push(time);
                 }
             }
@@ -308,18 +311,33 @@ fn quem_ver(lista: &[Dados], meu: f64) -> Vec<[f64; 3]> {
     quem
 }
 
-/// Os ninjas que estão em uma casa; se as casas não vieram, todos. O principal de cada um não conta.
-fn do_time(ninjas: &[Dados], casas: &[Dados]) -> Vec<u32> {
-    let numero = |dados: &Dados, i: usize| dados[i].first().copied().unwrap_or(0.0) as u32;
-    let casas: Vec<u32> = casas.iter().map(|dados| numero(dados, 0)).filter(|numero| *numero > 0).collect();
-    let escalado = |dados: &&Dados| casas.contains(&numero(dados, 1));
-    let ha_casas = ninjas.iter().any(|dados| escalado(&dados));
-    let time = ninjas.iter().filter(|dados| !ha_casas || escalado(dados)).map(|dados| numero(dados, 0));
-    time.filter(|id| *id > 0 && principal(*id).is_none()).collect()
+/// Os ninjas que estão em uma casa; se as casas não vieram, todos. `ninjas` traz o ninja e o número dele na conta;
+/// `casas`, esse número, que no principal é 0, e a casa.
+fn do_time(ninjas: &[Dados], casas: &[Dados], formacao: u32) -> TimeDoRanking {
+    let numero = |dados: &Dados, i: usize| dados.get(i)?.first().map(|valor| *valor as i64);
+    let casa = |dados: &Dados| {
+        let achada = casas.iter().find(|casa| numero(casa, 0).is_some() && numero(casa, 0) == numero(dados, 1))?;
+        Some(numero(achada, 1).and_then(|casa| usize::try_from(casa).ok()).filter(|casa| *casa < 9))
+    };
+    let ha_casas = ninjas.iter().any(|dados| casa(dados).is_some());
+    let mut time = TimeDoRanking { formacao, ..TimeDoRanking::default() };
+    for dados in ninjas {
+        let id = numero(dados, 0).unwrap_or_default() as u32;
+        let casa = casa(dados);
+        if id == 0 || ha_casas && casa.is_none() {
+            continue;
+        }
+        let casa = casa.flatten();
+        match principal(id) {
+            Some(classe) => time.principal = Some((classe, casa)),
+            None => time.ninjas.push((id, casa)),
+        }
+    }
+    time
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::comp::{Talentos, Tatica};
     use crate::jogo::{DADOS_DA_TATICA, DADOS_DOS_TALENTOS};
@@ -331,7 +349,11 @@ mod tests {
     const CODIGO: &[u8] = include_bytes!("../tests/pedidos/pedidos.abc");
 
     fn jogo() -> Arc<Mutex<Player>> {
-        let codigo = DoAbc2 { flags: DoAbc2Flag::empty(), name: "".into(), data: CODIGO };
+        jogo_com(CODIGO)
+    }
+
+    pub fn jogo_com(codigo: &[u8]) -> Arc<Mutex<Player>> {
+        let codigo = DoAbc2 { flags: DoAbc2Flag::empty(), name: "".into(), data: codigo };
         let partes = [
             Tag::FileAttributes(FileAttributes::IS_ACTION_SCRIPT_3),
             Tag::DoAbc2(codigo),
@@ -385,7 +407,12 @@ mod tests {
         // O terceiro recusou; o principal e quem está fora do time não contam.
         let times = pedidos.times().unwrap();
         assert_eq!(times.len(), 12);
-        assert_eq!(times[0], [20, 30, 101]);
+        assert_eq!(times[0].ninjas, [(20, Some(0)), (30, Some(4)), (101, Some(2))]);
+        assert_eq!((times[0].principal, times[0].formacao), (Some((10_000_201, Some(8))), 9));
+        assert_eq!(times[0].talentos, [111, 101, 116, 621]);
+        // Sem as casas, valem todos.
+        let ninjas = [vec![vec![20.0], vec![1.0]], vec![vec![30.0], vec![2.0]]];
+        assert_eq!(do_time(&ninjas, &[], 0).ninjas, [(20, None), (30, None)]);
 
         let taticas = player.read_list(MODELO_DAS_TATICAS, LISTA_DAS_TATICAS, &DADOS_DA_TATICA).unwrap();
         assert!(Tatica::do_jogo("Lobo".into(), &taticas[0]).is_some());
