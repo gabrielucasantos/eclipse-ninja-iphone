@@ -641,8 +641,8 @@ final class JogoViewController: UIViewController {
         if Rede.unica.semLimite { en_baixar_jogando() }
         UIApplication.shared.isIdleTimerDisabled = true
         let relogio = CADisplayLink(target: self, selector: #selector(quadro))
-        // As lutas têm 24 quadros por segundo: em 120 Hz cada um fica o mesmo tempo na tela; em 60, não.
-        relogio.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        // O jogo tem 30 quadros por segundo: em 120 Hz o iPhone esquentou mais.
+        relogio.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         relogio.add(to: .main, forMode: .common)
         self.relogio = relogio
     }

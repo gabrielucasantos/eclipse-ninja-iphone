@@ -38,6 +38,10 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - o desenho espera a placa de vídeo quando ela ainda segura mais de 128 MB de imagens de quadros anteriores
   (`ActiveFrame::submitted`): elas só são devolvidas quando a placa termina, e nas lutas se acumulavam até o iOS
   fechar o app (`nativo/tests/em_voo.rs`);
+- `Player::release_idle_textures` solta da placa de vídeo as imagens (`BitmapData`) que não aparecem há um tempo: os
+  pontos delas também ficam na memória comum, e a textura é refeita se o jogo voltar a usá-la (`idle_textures.rs`);
+- `Player::remove_forgotten_listeners` tira de uma lista global do jogo os objetos que ele esqueceu lá: cada luta
+  deixava um `MotionPlayer` preso no `KeyboardManager`;
 - `take_pooled_texture_peak` mede essas imagens, e `heap::cache_bytes` as dos objetos com filtro, para o registro do app;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
 - compilado com LTO.

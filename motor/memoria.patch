@@ -1233,69 +1233,277 @@ index 67eac572..252930b9 100644
          #[inline]
          fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
              self.$mixer.register_mp3(data)
+diff --git a/core/src/bitmap.rs b/core/src/bitmap.rs
+index be78ffe1..ceeae90d 100644
+--- a/core/src/bitmap.rs
++++ b/core/src/bitmap.rs
+@@ -1,4 +1,5 @@
+ pub mod bitmap_data;
++pub mod idle_textures;
+ pub mod operations;
+ pub mod turbulence;
+ 
 diff --git a/core/src/bitmap/bitmap_data.rs b/core/src/bitmap/bitmap_data.rs
-index 851671aa..a657eadc 100644
+index 851671aa..5882dd76 100644
 --- a/core/src/bitmap/bitmap_data.rs
 +++ b/core/src/bitmap/bitmap_data.rs
-@@ -386,6 +386,10 @@ pub struct BitmapRawData<'gc> {
+@@ -1,4 +1,5 @@
+ use crate::avm2::object::BitmapDataObject;
++use crate::bitmap::idle_textures::TextureSlot;
+ use crate::context::RenderContext;
+ use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectWeak, TDisplayObject};
+ use bitflags::bitflags;
+@@ -384,7 +385,7 @@ pub struct BitmapRawData<'gc> {
+     /// This is lazily initialized; a value of `None` indicates that
+     /// initialization has not yet happened.
      #[collect(require_static)]
-     bitmap_handle: Option<BitmapHandle>,
+-    bitmap_handle: Option<BitmapHandle>,
++    texture: TextureSlot,
  
-+    /// Accounts for the memory used by `bitmap_handle`.
-+    #[collect(require_static)]
-+    texture_memory: Option<crate::heap::TextureMemory>,
-+
      /// The AVM2 side of this `BitmapData`.
      ///
-     /// AVM1 cannot retrieve `BitmapData` back from the display object tree, so
-@@ -482,6 +486,7 @@ mod wrapper {
+@@ -429,7 +430,7 @@ mod wrapper {
+     use ruffle_render::commands::CommandHandler;
+     use std::cell::Ref;
+ 
+-    use super::{BitmapRawData, DirtyState, copy_pixels_to_bitmapdata};
++    use super::{BitmapRawData, DirtyState, TextureSlot, copy_pixels_to_bitmapdata};
+ 
+     /// A wrapper type that ensures that we always wait for a pending
+     /// GPU -> CPU sync to complete (using `sync_handle`) before accessing
+@@ -481,7 +482,7 @@ mod wrapper {
+                     height: 0,
                      transparency: false,
                      disposed: true,
-                     bitmap_handle: None,
-+                    texture_memory: None,
+-                    bitmap_handle: None,
++                    texture: TextureSlot::default(),
                      avm2_object: None,
                      display_objects: vec![],
                      dirty_state: DirtyState::Clean,
-@@ -505,6 +510,7 @@ mod wrapper {
+@@ -504,7 +505,7 @@ mod wrapper {
+                 height: data.height,
                  transparency: data.transparency,
                  disposed: data.disposed,
-                 bitmap_handle: None,
-+                texture_memory: None,
+-                bitmap_handle: None,
++                texture: TextureSlot::default(),
                  avm2_object: None,
                  display_objects: vec![],
                  // We have no GPU texture, so there's no need to mark as dirty
-@@ -741,6 +747,7 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -535,6 +536,7 @@ mod wrapper {
+                         )
+                         .expect("Failed to sync BitmapData");
+                     write.dirty_state = DirtyState::Clean;
++                    write.texture.set_newer_than_pixels(false);
+                     #[cfg(feature = "egui")]
+                     write.egui_texture.borrow_mut().take();
+                 }
+@@ -724,7 +726,7 @@ impl std::fmt::Debug for BitmapRawData<'_> {
+             .field("height", &self.height)
+             .field("transparency", &self.transparency)
+             .field("disposed", &self.disposed)
+-            .field("bitmap_handle", &self.bitmap_handle)
++            .field("texture", &self.texture)
+             .finish()
+     }
+ }
+@@ -740,7 +742,7 @@ impl<'gc> BitmapRawData<'gc> {
+             height,
              transparency,
              disposed: false,
-             bitmap_handle: None,
-+            texture_memory: None,
+-            bitmap_handle: None,
++            texture: TextureSlot::default(),
              avm2_object: None,
              display_objects: vec![],
              dirty_state: DirtyState::Clean,
-@@ -761,6 +768,7 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -760,7 +762,7 @@ impl<'gc> BitmapRawData<'gc> {
+             width,
              height,
              transparency,
-             bitmap_handle: None,
-+            texture_memory: None,
+-            bitmap_handle: None,
++            texture: TextureSlot::default(),
              avm2_object: None,
              disposed: false,
              dirty_state: DirtyState::Clean,
-@@ -779,6 +787,7 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -778,7 +780,7 @@ impl<'gc> BitmapRawData<'gc> {
+         self.width = 0;
          self.height = 0;
          self.pixels = Vec::new(); // free the CPU pixel buffer
-         self.bitmap_handle = None;
-+        self.texture_memory = None;
+-        self.bitmap_handle = None;
++        self.texture = TextureSlot::default();
          // There's no longer a handle to update
          self.dirty_state = DirtyState::Clean;
          self.disposed = true;
-@@ -802,6 +811,7 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -788,8 +790,8 @@ impl<'gc> BitmapRawData<'gc> {
+         &mut self,
+         renderer: &mut dyn RenderBackend,
+     ) -> Result<BitmapHandle, ruffle_render::error::Error> {
+-        if let Some(ref handle) = self.bitmap_handle {
+-            return Ok(handle.clone());
++        if let Some(handle) = self.texture.get() {
++            return Ok(handle);
+         }
+ 
+         let bitmap = Bitmap::new(
+@@ -801,7 +803,8 @@ impl<'gc> BitmapRawData<'gc> {
+         let bitmap_handle = renderer.register_bitmap(bitmap);
          if let Ok(ref handle) = bitmap_handle {
              self.dirty_state = DirtyState::Clean;
-             self.bitmap_handle = Some(handle.clone());
-+            self.texture_memory = Some(crate::heap::TextureMemory::new(self.width, self.height));
+-            self.bitmap_handle = Some(handle.clone());
++            let memory = crate::heap::TextureMemory::new(self.width, self.height);
++            self.texture.set(handle.clone(), memory);
          }
          bitmap_handle
      }
+@@ -826,6 +829,7 @@ impl<'gc> BitmapRawData<'gc> {
+         region: PixelRegion,
+     ) {
+         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
++        self.texture.set_newer_than_pixels(true);
+         self.inform_display_objects(gc_context);
+     }
+ 
+diff --git a/core/src/bitmap/idle_textures.rs b/core/src/bitmap/idle_textures.rs
+new file mode 100644
+index 00000000..83e66957
+--- /dev/null
++++ b/core/src/bitmap/idle_textures.rs
+@@ -0,0 +1,136 @@
++//! Lets go of the textures of `BitmapData`s that haven't been drawn for a while.
++//!
++//! The pixels also stay in regular memory, so the texture is simply made again if it's needed.
++//! Content that caches everything it ever loaded would otherwise keep all of it on the GPU as well.
++
++use crate::heap::TextureMemory;
++use ruffle_render::bitmap::BitmapHandle;
++use std::cell::{Cell, RefCell};
++use std::rc::{Rc, Weak};
++use std::sync::Arc;
++use std::time::Duration;
++use web_time::Instant;
++
++thread_local! {
++    static SLOTS: RefCell<Vec<Weak<Slot>>> = const { RefCell::new(Vec::new()) };
++}
++
++struct Slot {
++    texture: RefCell<Option<(BitmapHandle, TextureMemory)>>,
++    last_use: Cell<Instant>,
++    /// The texture has changes that aren't in the pixels yet.
++    newer_than_pixels: Cell<bool>,
++}
++
++/// Where a `BitmapData` keeps its texture.
++#[derive(Default)]
++pub struct TextureSlot(Option<Rc<Slot>>);
++
++impl TextureSlot {
++    pub fn get(&self) -> Option<BitmapHandle> {
++        let slot = self.0.as_ref()?;
++        let handle = slot.texture.borrow().as_ref()?.0.clone();
++        slot.last_use.set(Instant::now());
++        Some(handle)
++    }
++
++    pub fn set(&mut self, handle: BitmapHandle, memory: TextureMemory) {
++        let slot = self.0.get_or_insert_with(|| {
++            let slot = Rc::new(Slot {
++                texture: RefCell::new(None),
++                last_use: Cell::new(Instant::now()),
++                newer_than_pixels: Cell::new(false),
++            });
++            SLOTS.with_borrow_mut(|slots| slots.push(Rc::downgrade(&slot)));
++            slot
++        });
++        slot.last_use.set(Instant::now());
++        slot.newer_than_pixels.set(false);
++        slot.texture.replace(Some((handle, memory)));
++    }
++
++    pub fn set_newer_than_pixels(&self, newer: bool) {
++        if let Some(slot) = &self.0 {
++            slot.newer_than_pixels.set(newer);
++        }
++    }
++}
++
++impl std::fmt::Debug for TextureSlot {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        let texture = self.0.as_ref().map(|slot| slot.texture.borrow());
++        let handle = texture.as_ref().and_then(|texture| texture.as_ref());
++        f.debug_tuple("TextureSlot")
++            .field(&handle.map(|(handle, _)| handle))
++            .finish()
++    }
++}
++
++/// Releases the textures that nothing used for this long. Returns how many bytes they took.
++pub fn release_idle(idle: Duration) -> usize {
++    let mut released = 0;
++    SLOTS.with_borrow_mut(|slots| {
++        slots.retain(|slot| {
++            let Some(slot) = slot.upgrade() else {
++                return false;
++            };
++            let mut texture = slot.texture.borrow_mut();
++            if let Some((handle, memory)) = &*texture
++                // Drawings filled with the bitmap hold on to its texture, and have to see what
++                // changes in it.
++                && Arc::strong_count(&handle.0) == 1
++                && !slot.newer_than_pixels.get()
++                && slot.last_use.get().elapsed() >= idle
++            {
++                released += memory.bytes();
++                *texture = None;
++            }
++            true
++        });
++    });
++    released
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use ruffle_render::bitmap::BitmapHandleImpl;
++
++    #[derive(Debug)]
++    struct Texture;
++    impl BitmapHandleImpl for Texture {}
++
++    fn slot() -> TextureSlot {
++        let mut slot = TextureSlot::default();
++        assert!(slot.get().is_none());
++        slot.set(
++            BitmapHandle(Arc::new(Texture)),
++            TextureMemory::new(100, 100),
++        );
++        slot
++    }
++
++    #[test]
++    fn only_idle_textures_are_released() {
++        let (mut idle, drawn, newer) = (slot(), slot(), slot());
++        let in_use = drawn.get().unwrap();
++        newer.set_newer_than_pixels(true);
++        drop(slot());
++
++        assert_eq!(release_idle(Duration::from_secs(60)), 0);
++        assert_eq!(release_idle(Duration::ZERO), 40_000);
++        assert!(idle.get().is_none());
++        assert!(drawn.get().is_some() && newer.get().is_some());
++
++        // It can be made again, and the others go once they can.
++        idle.set(
++            BitmapHandle(Arc::new(Texture)),
++            TextureMemory::new(100, 100),
++        );
++        assert!(idle.get().is_some());
++        drop(in_use);
++        newer.set_newer_than_pixels(false);
++        assert_eq!(release_idle(Duration::ZERO), 120_000);
++        assert_eq!(release_idle(Duration::ZERO), 0);
++    }
++}
 diff --git a/core/src/character.rs b/core/src/character.rs
 index 3780cd41..6fd9b33b 100644
 --- a/core/src/character.rs
@@ -1590,10 +1798,10 @@ index 560f0c77..79f04f96 100644
  /// Broadcast a `frameConstructed` event to all `DisplayObject`s.
 diff --git a/core/src/heap.rs b/core/src/heap.rs
 new file mode 100644
-index 00000000..6a9048bc
+index 00000000..c09d3a48
 --- /dev/null
 +++ b/core/src/heap.rs
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,132 @@
 +//! Counts the bytes currently allocated, so the player can tell when garbage piles up.
 +//!
 +//! The size of the WebAssembly memory is no substitute: it never shrinks, so garbage that refills
@@ -1683,6 +1891,10 @@ index 00000000..6a9048bc
 +        let bytes = width as usize * height as usize * 4;
 +        TEXTURES.fetch_add(bytes, Ordering::Relaxed);
 +        Self(bytes)
++    }
++
++    pub fn bytes(&self) -> usize {
++        self.0
 +    }
 +}
 +
@@ -2373,7 +2585,7 @@ index 432b31c3..57573746 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..a7985488 100644
+index 2ff44500..3132deb7 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -7,7 +7,8 @@ use crate::avm1::Value;
@@ -2433,7 +2645,7 @@ index 2ff44500..a7985488 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2436,258 @@ impl Player {
+@@ -2422,11 +2436,302 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -2606,6 +2818,50 @@ index 2ff44500..a7985488 100644
 +        counts
 +    }
 +
++    /// Lets go of the textures of `BitmapData`s that weren't drawn for this long. They are made again
++    /// if needed. Returns how many bytes they took.
++    pub fn release_idle_textures(&mut self, idle: Duration) -> usize {
++        let released = crate::bitmap::idle_textures::release_idle(idle);
++        // Or else new ones would go unnoticed until they made up for these.
++        self.textures_after_full_gc = self
++            .textures_after_full_gc
++            .min(crate::heap::texture_bytes());
++        released
++    }
++
++    /// For content that registers methods of its display objects in a global list, and forgets to
++    /// take them out when it's done: whatever is in there never gets collected.
++    ///
++    /// For every display object of class `class_name` without a parent, this calls
++    /// `registry.singleton[remove](key, object[method])` for each of the `listeners`, which are pairs
++    /// of a key and the name of a method, public or not. Returns how many objects there were.
++    pub fn remove_forgotten_listeners(
++        &mut self,
++        class_name: &str,
++        registry: &str,
++        remove: &str,
++        listeners: &[(&str, &str)],
++    ) -> usize {
++        use crate::avm2::object::TObject as _;
++
++        self.mutate_with_update_context(|context| {
++            let mc = context.gc();
++            let objects: Vec<_> = context
++                .orphan_manager
++                .alive(mc)
++                .filter_map(|orphan| orphan.object2())
++                .map(Avm2Object::from)
++                .filter(|object| is_class_named(mc, object.instance_class(), class_name))
++                .collect();
++            for object in &objects {
++                if remove_listeners(context, *object, registry, remove, listeners).is_err() {
++                    tracing::error!("Couldn't remove the listeners of {class_name}");
++                }
++            }
++            objects.len()
++        })
++    }
++
 +    /// Whether an object of exactly this class is on the stage, in one of the layers close to it.
 +    pub fn is_on_stage(&mut self, class_name: &str) -> bool {
 +        self.mutate_with_update_context(|context| find_on_stage(context, class_name).is_some())
@@ -2693,7 +2949,7 @@ index 2ff44500..a7985488 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3388,15 @@ impl PlayerBuilder {
+@@ -3127,6 +3432,15 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -2709,7 +2965,7 @@ index 2ff44500..a7985488 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3649,688 @@ mod frame_pacing_tests {
+@@ -3379,3 +3693,728 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -2719,6 +2975,46 @@ index 2ff44500..a7985488 100644
 +    // Most classes differ in the last part, so avoid building the whole name for them.
 +    name.ends_with(&*class.local_name().to_utf8_lossy())
 +        && class.to_qualified_name(mc).to_utf8_lossy() == name
++}
++
++/// See [`Player::remove_forgotten_listeners`].
++fn remove_listeners<'gc>(
++    context: &mut UpdateContext<'gc>,
++    object: Avm2Object<'gc>,
++    registry: &str,
++    remove: &str,
++    listeners: &[(&str, &str)],
++) -> Result<(), crate::avm2::Error<'gc>> {
++    use crate::avm2::object::TObject as _;
++    use crate::avm2::{FunctionArgs, QName, property::Property};
++
++    let mc = context.gc();
++    let string = |text: &str| AvmString::new_utf8(mc, text);
++    let vtable = object.vtable();
++    for (key, method) in listeners {
++        let mut traits = vtable.resolved_traits().iter();
++        let property = traits.find(|(name, _, _)| *name.to_utf8_lossy() == **method);
++        let Some((_, _, Property::Method { disp_id })) = property else {
++            continue;
++        };
++        let function = vtable.get_or_init_bound_method(context, object.into(), *disp_id);
++        let Some(method) = vtable.get_method(*disp_id) else {
++            continue;
++        };
++        let domain = method.translation_unit().domain();
++        let registry = QName::from_qualified_name(string(registry), context);
++        let mut activation = Avm2Activation::from_domain(context, domain);
++        let args = [string(key).into(), Avm2Object::from(function).into()];
++        domain
++            .get_defined_value(&mut activation, registry)?
++            .get_public_property(string("singleton"), &mut activation)?
++            .call_public_property(
++                string(remove),
++                FunctionArgs::from_slice(&args),
++                &mut activation,
++            )?;
++    }
++    Ok(())
 +}
 +
 +/// What [`Player::survey_windows`] found.

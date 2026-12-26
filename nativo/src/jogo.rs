@@ -293,6 +293,7 @@ pub struct Jogo {
     pub em_luta: bool,
     carregando: bool,
     acumulo: Instant,
+    paradas: Instant,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
     proposta: f64,
     /// Desde quando a mudança do palco espera uma janela terminar de abrir.
@@ -324,6 +325,15 @@ const CARREGANDO: &str = "ui.loading::FullScreenProgressLoadingUI";
 const RESERVA: usize = 2200 << 20;
 /// Com menos que isto, o iOS pode fechar o app: a limpeza insiste, mesmo que a última quase não tenha ajudado.
 const POR_UM_FIO: usize = 1000 << 20;
+/// Com menos que `RESERVA`, solta da placa de vídeo as imagens que não aparecem há este tempo. O jogo guarda
+/// tudo o que já mostrou, e elas voltam sozinhas quando ele as usa de novo.
+const IMAGEM_PARADA: Duration = Duration::from_secs(30);
+/// De quanto em quanto tempo procurar essas imagens.
+const INTERVALO_DAS_PARADAS: Duration = Duration::from_secs(5);
+/// O jogo registra cada luta nestes atalhos de teste e nunca a tira de lá: todas ficavam na memória.
+const LUTA_ESQUECIDA: &str = "com.tencent.morefun.naruto.plugin.motion::MotionPlayer";
+const ATALHOS: &str = "com.tencent.morefun.naruto.util.KeyboardManager";
+const ATALHOS_DA_LUTA: [(&str, &str); 2] = [("startbattle", "onStartMotionDebug"), ("stopbattle", "onStopMotionDebug")];
 /// De quanto em quanto tempo anotar no registro o que se acumula fora da tela.
 const INTERVALO_DO_ACUMULO: Duration = Duration::from_secs(300);
 /// Uma atualização de uma tela de 60 Hz, com folga. As de 120 Hz chamam `quadro` o dobro de vezes, e as
@@ -402,6 +412,10 @@ fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Durati
         && desenho / quadros > Duration::from_millis(15)
 }
 
+fn esquecer_lutas(player: &mut Player) {
+    player.remove_forgotten_listeners(LUTA_ESQUECIDA, ATALHOS, "removeKeyboardListener", &ATALHOS_DA_LUTA);
+}
+
 pub enum Toque {
     Comecou,
     Moveu,
@@ -468,7 +482,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, carregando: false, acumulo: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, carregando: false, acumulo: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now() }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -500,6 +514,13 @@ impl Jogo {
             }
             let livre = livre_agora();
             let mut player = self.player.lock().unwrap();
+            if livre < RESERVA && self.paradas.elapsed() >= INTERVALO_DAS_PARADAS {
+                self.paradas = Instant::now();
+                let soltas = player.release_idle_textures(IMAGEM_PARADA) >> 20;
+                if soltas >= 32 {
+                    tracing::warn!("Imagens paradas: {soltas} MB soltos ({} MB livres antes)", livre >> 20);
+                }
+            }
             player.defer_full_collections(livre > RESERVA);
             player.set_memory_is_short(livre < POR_UM_FIO);
         }
@@ -591,7 +612,10 @@ impl Jogo {
             self.proposta = 0.0;
             self.afastado = self.altura_normal() / f64::from(self.tamanho.altura);
             self.aplicar_tamanho();
-            self.player.lock().unwrap().collect_at_good_moment();
+            let mut player = self.player.lock().unwrap();
+            esquecer_lutas(&mut player);
+            player.collect_at_good_moment();
+            drop(player);
             // As lutas são o que mais gasta: não é hora de subir ao entrar em uma.
             if !em_luta {
                 self.subir_nitidez();
@@ -605,6 +629,7 @@ impl Jogo {
         let carregando = player.is_on_stage(CARREGANDO);
         if carregando != self.carregando {
             self.carregando = carregando;
+            esquecer_lutas(&mut player);
             player.collect_at_good_moment();
             drop(player);
             self.subir_nitidez();
