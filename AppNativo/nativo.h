@@ -35,6 +35,7 @@ void en_limpar(void);
 Numeros en_numeros(void);
 uint64_t en_pico_das_temporarias(void);
 uint64_t en_imagens_criadas(void);
+uint64_t en_envios(void);
 void en_montar_comp(int32_t aba); // 0 Força, 1 Coração, 2 Vontade, 3 PvP
 char *en_comp(void);
 void en_baixar(bool tudo);

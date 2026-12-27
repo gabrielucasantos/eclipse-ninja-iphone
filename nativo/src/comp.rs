@@ -49,19 +49,19 @@ struct Regra {
     rodadas: usize,
 }
 
-const TROQUE: &str = "A Ilusão usa a formação normal do jogo: troque o time ao mudar de aba.";
+const TROQUE: &str = "A Ilusão usa a formação normal do jogo: troque o time ao mudar de teste.";
 
 const REGRAS: [Regra; 4] = [
     // Gamachu pode ser derrubado e lançado, e é imune a buffs e debuffs.
-    Regra { titulo: "Ilusão Infinita · Força (perseguição)", pesos: [1.0, 11.0, 1.0], inimigos: &[TERRA], recado: TROQUE, rodadas: 10 },
+    Regra { titulo: "Teste de Força (Perseguição)", pesos: [1.0, 11.0, 1.0], inimigos: &[TERRA], recado: TROQUE, rodadas: 10 },
     Regra {
-        titulo: "Ilusão Infinita · Coração (esotérica)",
+        titulo: "Teste da Mente (Esotérica)",
         pesos: [1.0, 1.0, 11.0],
         inimigos: &[AGUA, TERRA, FOGO, RAIO, VENTO],
         recado: TROQUE,
         rodadas: 10,
     },
-    Regra { titulo: "Ilusão Infinita · Vontade (ataque padrão)", pesos: [11.0, 1.0, 1.0], inimigos: &[TERRA, 0], recado: TROQUE, rodadas: 10 },
+    Regra { titulo: "Teste de Vontade (Ataque Básico)", pesos: [11.0, 1.0, 1.0], inimigos: &[TERRA, 0], recado: TROQUE, rodadas: 10 },
     Regra {
         titulo: "PvP (estimativa, sem adversário real)",
         pesos: [1.0; 3],
@@ -92,6 +92,8 @@ pub const NIVEL_DAS_TATICAS: u32 = 40;
 pub const NIVEL_DA_AJUDA: u32 = 56;
 /// Quanto da nota no PvP vem de usar os ninjas mais usados no ranking; o resto é a simulação.
 const PESO_DO_RANKING: f64 = 0.7;
+/// Quanto da parte do ranking vem de os ninjas jogarem juntos lá; o resto é o uso de cada um.
+const PESO_DAS_DUPLAS: f64 = 0.5;
 /// Quanto soma à nota do PvP o ranking concordar com todas as casas: um ninja fora do lugar custa perto do que
 /// custa perder um quarto da força.
 const PESO_DA_CASA: f64 = 0.3;
@@ -1104,8 +1106,30 @@ struct Uso {
     /// O que somam os três mais usados que o jogador tem, e a força do melhor time sem olhar o ranking.
     maior: usize,
     maior_forca: f64,
+    /// Em quantos times cada unidade está com cada outra, e o máximo que um trio do jogador soma.
+    duplas: Vec<Vec<usize>>,
+    maior_dupla: usize,
     casas: Vec<Casas>,
     talentos: TalentosDoTopo,
+}
+
+impl Uso {
+    /// Quanto o ranking usa estes ninjas, e juntos, de 0 a 1.
+    fn acordo(&self, ordem: &[usize; TAMANHO_DO_TIME]) -> f64 {
+        let vezes: usize = ordem.iter().map(|&quem| self.vezes[quem]).sum();
+        let sozinhos = vezes as f64 / self.maior.max(1) as f64;
+        // O jogador pode não ter dois do mesmo time.
+        if self.maior_dupla == 0 {
+            return sozinhos;
+        }
+        let juntos: usize = pares(ordem).map(|(a, b)| self.duplas[a][b]).sum();
+        // São três duplas, e uma vista em um time só convence pouco.
+        PESO_DAS_DUPLAS * juntos as f64 / (self.maior_dupla as f64 + 3.0 * DUVIDA) + (1.0 - PESO_DAS_DUPLAS) * sozinhos
+    }
+}
+
+fn pares(quem: &[usize]) -> impl Iterator<Item = (usize, usize)> {
+    quem.iter().enumerate().flat_map(|(i, &a)| quem[i + 1..].iter().map(move |&b| (a, b)))
 }
 
 /// Os talentos de quem está no topo com um principal da mesma classe do jogador.
@@ -1353,8 +1377,7 @@ impl<'a> Busca<'a> {
         let Some(uso) = self.uso.as_ref().filter(|_| forca > 0.0) else {
             return forca;
         };
-        let vezes: usize = time.ordem.iter().map(|&quem| uso.vezes[quem]).sum();
-        PESO_DO_RANKING * vezes as f64 / uso.maior.max(1) as f64 + (1.0 - PESO_DO_RANKING) * forca / uso.maior_forca
+        PESO_DO_RANKING * uso.acordo(&time.ordem) + (1.0 - PESO_DO_RANKING) * forca / uso.maior_forca
             + PESO_DA_CASA * acordo
             + PESO_DOS_TALENTOS * uso.talentos.acordo(self.escolhidos(time), self.talentos.linhas.len())
     }
@@ -1490,13 +1513,25 @@ pub struct Elo {
     pub depois: String,
 }
 
+/// Em quantos times do ranking o ninja está.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Usado {
+    pub nome: String,
+    pub times: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Sugestao {
     /// Comparada com a melhor, que vale 100.
     pub nota: u32,
     pub perseguicoes_por_rodada: f64,
-    /// De onde vem o dano.
-    pub resumo: String,
+    /// De onde vem o dano, em %: esotérica, perseguição e ataque padrão.
+    pub dano: [u32; 3],
+    /// Os do time que o ranking usa, e quantos times ele tem. Vazio fora do PvP.
+    pub usados: Vec<Usado>,
+    pub times_do_ranking: usize,
+    /// O que mais o jogador precisa saber.
+    pub observacao: String,
     /// Na ordem de ação.
     pub ninjas: Vec<Membro>,
     pub talentos: Vec<Item>,
@@ -1618,6 +1653,8 @@ pub fn montar(
     }
     let vezes: Vec<usize> =
         unidades.iter().map(|unidade| ranking.iter().filter(|time| time.tem(unidade.id)).count()).collect();
+    let juntos = |a: &Unidade, b: &Unidade| ranking.iter().filter(|time| time.tem(a.id) && time.tem(b.id)).count();
+    let duplas: Vec<Vec<usize>> = unidades.iter().map(|a| unidades.iter().map(|b| juntos(a, b)).collect()).collect();
     let casas = unidades.iter().map(|unidade| {
         let mut casas = Casas::default();
         let vistas = ranking.iter().filter_map(|time| time.casa(unidade.id)).filter(|casa| *casa < casas.0.len());
@@ -1666,12 +1703,19 @@ pub fn montar(
         }
     }
     let maior = maiores.iter().map(|&i| vezes[i]).sum();
+    let usados: Vec<usize> = (0..vezes.len()).filter(|&i| i != do_principal && vezes[i] > 0).collect();
+    let outra_pessoa = |a: usize, b: usize| !busca.unidades[a].mesma_pessoa(&busca.unidades[b]);
+    let mut maior_dupla = 0;
+    for (a, b) in pares(&usados).filter(|&(a, b)| outra_pessoa(a, b)) {
+        let com = |&c: &usize| if c != a && c != b && outra_pessoa(a, c) && outra_pessoa(b, c) { duplas[a][c] + duplas[b][c] } else { 0 };
+        maior_dupla = maior_dupla.max(duplas[a][b] + usados.iter().map(com).max().unwrap_or(0));
+    }
     let topo = TalentosDoTopo::novo(&ranking, principal(id));
     if maior > 0 || topo.times > 0 || casas.iter().any(|casas| casas.times() > 0) {
         // As duas partes da nota precisam da mesma escala.
         let sem_ranking = busca.melhores(desistiu);
         let maior_forca = sem_ranking.first().ok_or(NENHUM_TIME)?.1;
-        busca.uso = Some(Uso { vezes, times: ranking.len(), maior, maior_forca, casas, talentos: topo });
+        busca.uso = Some(Uso { vezes, times: ranking.len(), maior, maior_forca, duplas, maior_dupla, casas, talentos: topo });
     }
     let melhores = busca.melhores(desistiu);
     let maior = melhores.first().ok_or(NENHUM_TIME)?.1;
@@ -1719,17 +1763,22 @@ impl Busca<'_> {
         });
         let talentos = self.talentos.linhas.iter().zip(&time.talentos).filter_map(|(linha, &i)| linha.get(i));
         let por_rodada = f64::from(resultado.perseguicoes) / self.aba.regra().rodadas as f64;
-        let do_ranking = self.uso.as_ref().map_or(String::new(), |uso| {
+        let usados = self.uso.iter().flat_map(|uso| {
             let usados = time.ordem.iter().filter(|&&quem| uso.vezes[quem] > 0);
-            let usados: Vec<_> = usados.map(|&quem| format!("{} {}", self.unidades[quem].nome, uso.vezes[quem])).collect();
+            usados.map(|&quem| Usado { nome: self.unidades[quem].nome.to_owned(), times: uso.vezes[quem] })
+        });
+        let do_ranking = self.uso.as_ref().map_or(String::new(), |uso| {
             let nas_casas = time.ordem.iter().zip(postos.casas).enumerate().filter_map(|(posicao, (&quem, casa))| {
                 let casas = &uso.casas[quem];
                 (casas.times() > 0).then(|| format!("{} {} de {}", nome(posicao), casas.0[casa], casas.times()))
             });
             let nas_casas: Vec<_> = nas_casas.collect();
             let mut texto = String::new();
-            if !usados.is_empty() {
-                texto += &format!(" Uso em {} times do ranking: {}.", uso.times, usados.join(", "));
+            let juntos = pares(&time.ordem).filter(|&(a, b)| uso.duplas[a][b] > 0);
+            let juntos = juntos.map(|(a, b)| format!("{} e {} {}", self.unidades[a].nome, self.unidades[b].nome, uso.duplas[a][b]));
+            let juntos: Vec<_> = juntos.collect();
+            if !juntos.is_empty() {
+                texto += &format!(" Jogam juntos no ranking: {}.", juntos.join(", "));
             }
             if !nas_casas.is_empty() {
                 texto += &format!(" Na mesma casa no ranking: {}.", nas_casas.join(", "));
@@ -1778,18 +1827,14 @@ impl Busca<'_> {
                 (Some(Item { nome: melhor.nome.clone(), icone: retrato(melhor.id) }), texto)
             }
         };
-        let parte = |tipo: usize| (resultado.por_tipo[tipo] * 100.0 / resultado.dano).round();
+        let parte = |tipo: usize| (resultado.por_tipo[tipo] * 100.0 / resultado.dano).round() as u32;
         Sugestao {
             nota: (nota * 100.0).round() as u32,
             perseguicoes_por_rodada: por_rodada,
-            resumo: format!(
-                "Dano: {}% esotérica, {}% perseguição e {}% ataque padrão. {} perseguições por rodada, em média. {}{do_ranking}",
-                parte(2),
-                parte(1),
-                parte(0),
-                format!("{por_rodada:.1}").replace('.', ","),
-                self.aba.regra().recado
-            ),
+            dano: [parte(2), parte(1), parte(0)],
+            usados: usados.collect(),
+            times_do_ranking: self.uso.as_ref().map_or(0, |uso| uso.times),
+            observacao: format!("{}{do_ranking}", self.aba.regra().recado),
             ninjas: ninjas.collect(),
             talentos: talentos.filter_map(|id| self.fichas.habilidades.get(id)).map(item).collect(),
             tatica: postos.tatica.map(|i| self.taticas[i].nome.clone()),
@@ -1843,7 +1888,9 @@ mod tests {
         let nomes = |aba| {
             let montagem = montar(&fichas, conta(meus(&ids)), aba, &|| false).unwrap();
             let melhor = montagem.sugestoes[0].clone();
-            assert!(melhor.resumo.contains('%'), "{}", melhor.resumo);
+            // Cada parte é arredondada sozinha.
+            assert!((99..=101).contains(&melhor.dano.iter().sum::<u32>()), "{:?}", melhor.dano);
+            assert!(melhor.usados.is_empty() && melhor.times_do_ranking == 0);
             melhor.ninjas.into_iter().map(|ninja| ninja.nome).collect::<Vec<_>>()
         };
         assert_eq!(nomes(Aba::Forca).iter().filter(|nome| nome.starts_with('P')).count(), 3);
@@ -1871,6 +1918,26 @@ mod tests {
         TimeDoRanking { ninjas: ids.into_iter().map(|id| (id, None)).collect(), ..TimeDoRanking::default() }
     }
 
+    /// Três populares que ninguém junta perdem para um trio que joga junto.
+    #[test]
+    fn no_pvp_vale_quem_joga_junto() {
+        let ninjas: [(u32, &str, &[u32]); 6] =
+            [(10_000_101, "", &[]), (20, "A", &[2]), (30, "B", &[2]), (40, "C", &[2]), (50, "D", &[2]), (60, "E", &[2])];
+        let fichas = fichas(&HABILIDADES, &ninjas, &[1]);
+        let mut minha = conta(meus(&ninjas.map(|(id, ..)| id)));
+        minha.ninjas.iter_mut().for_each(|ninja| (ninja.ataque, ninja.vida) = (Some(100.0), Some(100.0)));
+        // D e E aparecem mais, cada um com ninjas que o jogador não tem.
+        let mut ranking = vec![sem_casas(vec![20, 30, 40]); 3];
+        ranking.extend(vec![sem_casas(vec![50, 70, 71]); 4]);
+        ranking.extend(vec![sem_casas(vec![60, 72, 73]); 4]);
+        minha.ranking = Some(ranking);
+        let melhor = &montar(&fichas, minha, Aba::Pvp, &|| false).unwrap().sugestoes[0];
+        let mut nomes: Vec<_> = melhor.ninjas.iter().map(|ninja| &*ninja.nome).collect();
+        nomes.sort_unstable();
+        assert_eq!(nomes, ["A", "B", "C", "Seu personagem"]);
+        assert!(melhor.observacao.contains("Jogam juntos no ranking: ") && melhor.observacao.contains(" 3"), "{}", melhor.observacao);
+    }
+
     #[test]
     fn no_pvp_as_casas_seguem_o_ranking() {
         let ninjas: [(u32, &str, &[u32]); 4] = [(10_000_101, "", &[]), (20, "A", &[2]), (30, "B", &[2]), (40, "C", &[2])];
@@ -1887,12 +1954,12 @@ mod tests {
             let sugestao = montar_em(&fichas, conta.clone(), Aba::Pvp);
             let mut casas: Vec<_> = sugestao.ninjas.iter().map(|ninja| (ninja.nome.clone(), ninja.casa)).collect();
             casas.sort();
-            (casas, sugestao.resumo)
+            (casas, sugestao.observacao)
         };
         let esperadas = [("A", 1), ("B", 4), ("C", 7), ("Seu personagem", 8)].map(|(nome, casa)| (nome.to_owned(), casa));
-        let (vistas, resumo) = casas(&minha);
+        let (vistas, observacao) = casas(&minha);
         assert_eq!(vistas, esperadas);
-        assert!(resumo.contains("Na mesma casa no ranking") && resumo.contains("A 9 de 9"), "{resumo}");
+        assert!(observacao.contains("Na mesma casa no ranking") && observacao.contains("A 9 de 9"), "{observacao}");
         // Uma tática fraca não tira ninguém do lugar, e uma forte tira.
         let em = |pontos: f64| (0..9).map(|i| if i == 0 { pontos } else { 0.0 }).collect::<Vec<_>>();
         let tatica = |pontos| Tatica::do_jogo("T".into(), &[vec![1.0], em(2.0), em(pontos), vec![0.0; 9]]);
@@ -1903,9 +1970,9 @@ mod tests {
         // O principal de outra classe não ensina nada.
         minha.taticas = None;
         minha.ranking = Some(vec![do_topo(10_000_201); 9]);
-        let (vistas, resumo) = casas(&minha);
+        let (vistas, observacao) = casas(&minha);
         assert_eq!(vistas[..3], esperadas[..3]);
-        assert!(!resumo.contains("Seu personagem"), "{resumo}");
+        assert!(!observacao.contains("Seu personagem"), "{observacao}");
         // Quem aparece uma vez convence menos que quem aparece sempre.
         assert!(Casas([1, 0, 0, 0, 0, 0, 0, 0, 0]).acordo(0) < Casas([9, 0, 0, 0, 0, 0, 0, 0, 0]).acordo(0));
     }
@@ -1928,20 +1995,20 @@ mod tests {
             minha.ranking = Some(vec![do_topo(10_000_101, &[usado, 3, 9]); 4]);
             let pvp = montar_em(&fichas, minha.clone(), Aba::Pvp);
             assert_eq!(pvp.talentos[0].nome, nome);
-            assert!(pvp.resumo.contains(&format!("4 do topo com a sua classe: {nome} 4; a invocação mais usada é outra: H9 4.")), "{}", pvp.resumo);
+            assert!(pvp.observacao.contains(&format!("4 do topo com a sua classe: {nome} 4; a invocação mais usada é outra: H9 4.")), "{}", pvp.observacao);
         }
         // O mais usado que ele não tem só aparece como falta.
         minha.ranking = Some([[8, 9], [8, 9], [7, 9], [7, 9], [8, 9]].map(|lista| do_topo(10_000_101, &lista)).to_vec());
         let pvp = montar_em(&fichas, minha.clone(), Aba::Pvp);
         assert_eq!(pvp.talentos[0].nome, "H7");
-        assert!(pvp.resumo.contains("H7 2; falta você liberar H8 3"), "{}", pvp.resumo);
+        assert!(pvp.observacao.contains("H7 2; falta você liberar H8 3"), "{}", pvp.observacao);
         // Vale mesmo para quem não tem nenhum dos ninjas do topo.
         let estranho = TimeDoRanking { ninjas: vec![(90, None)], ..do_topo(10_000_101, &[6]) };
         minha.ranking = Some(vec![estranho; 4]);
         assert_eq!(montar_em(&fichas, minha.clone(), Aba::Pvp).talentos[0].nome, "H6");
         // Outra classe tem outros talentos.
         minha.ranking = Some(vec![do_topo(10_000_201, &[7]); 4]);
-        assert!(!montar_em(&fichas, minha, Aba::Pvp).resumo.contains("Talentos de"));
+        assert!(!montar_em(&fichas, minha, Aba::Pvp).observacao.contains("Talentos de"));
     }
 
     #[test]
@@ -1971,8 +2038,9 @@ mod tests {
         minha.ninjas[1].ataque = Some(300.0);
         minha.ranking = Some(vec![sem_casas(vec![30, 40, 50]); 3]);
         assert!(!time(&minha, Aba::Pvp).0.contains(&"A".to_owned()));
-        let resumo = &montar(&fichas, minha.clone(), Aba::Pvp, &|| false).unwrap().sugestoes[0].resumo;
-        assert!(resumo.contains("Uso em 3 times do ranking") && resumo.contains("B 3"), "{resumo}");
+        let melhor = &montar(&fichas, minha.clone(), Aba::Pvp, &|| false).unwrap().sugestoes[0];
+        assert_eq!(melhor.times_do_ranking, 3);
+        assert!(melhor.usados.contains(&Usado { nome: "B".into(), times: 3 }), "{:?}", melhor.usados);
         minha.ranking = None;
         assert!(time(&minha, Aba::Pvp).0.contains(&"A".to_owned()));
         // Se o jogador não tem nenhum dos usados, vale a simulação.
@@ -2453,7 +2521,7 @@ mod tests {
                 let montagem = montar(&fichas, para_as_outras.clone(), aba, &|| false).unwrap();
                 println!("{aba:?} em {:?}", inicio.elapsed());
                 for s in montagem.sugestoes {
-                    println!("  {} {:?} {:?} {}", s.nota, s.ninjas, s.ajuda, s.resumo);
+                    println!("  {} {:?} {:?} {}", s.nota, s.ninjas, s.ajuda, s.observacao);
                 }
             }
             if !exato || montagem.is_err() {

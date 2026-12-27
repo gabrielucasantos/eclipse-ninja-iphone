@@ -1,0 +1,257 @@
+wgpu-core 30.0.2: no Metal, vários passos de desenho no mesmo command buffer.
+De https://github.com/gfx-rs/wgpu/pull/10506, na versão para o 30.0.2 de Shane Breazeale (MIT ou Apache-2.0).
+
+diff --git a/src/command/compute.rs b/src/command/compute.rs
+index c4bc341be13..317c3538e3d 100644
+--- a/src/command/compute.rs
++++ b/src/command/compute.rs
+@@ -663,17 +663,32 @@ pub(super) fn encode_compute_pass(
+ 
+     let device = parent_state.device;
+ 
+-    // We automatically keep extending command buffers over time, and because
+-    // we want to insert a command buffer _before_ what we're about to record,
+-    // we need to make sure to close the previous one.
+-    parent_state
+-        .raw_encoder
+-        .close_if_open()
+-        .map_pass_err(pass_scope)?;
+-    let raw_encoder = parent_state
+-        .raw_encoder
+-        .open_pass(base.label.as_deref())
+-        .map_pass_err(pass_scope)?;
++    // Backport of gfx-rs/wgpu#10506: see `encode_render_pass`.
++    let append = crate::command::pass_barriers_are_noop(device)
++        && !base.commands.iter().any(|command| match command {
++            ArcComputeCommand::SetBindGroup {
++                bind_group: Some(group),
++                ..
++            } => group.texture_init_actions.iter().any(|action| {
++                parent_state
++                    .texture_memory_actions
++                    .has_discarded_texture(&action.texture)
++            }),
++            _ => false,
++        });
++    let raw_encoder = if append {
++        parent_state.raw_encoder.open_if_closed()
++    } else {
++        // We automatically keep extending command buffers over time, and because
++        // we want to insert a command buffer _before_ what we're about to record,
++        // we need to make sure to close the previous one.
++        parent_state
++            .raw_encoder
++            .close_if_open()
++            .map_pass_err(pass_scope)?;
++        parent_state.raw_encoder.open_pass(base.label.as_deref())
++    }
++    .map_pass_err(pass_scope)?;
+ 
+     let mut debug_scope_depth = 0;
+ 
+@@ -925,18 +940,24 @@ pub(super) fn encode_compute_pass(
+     } = state;
+ 
+     // Stop the current command encoder.
+-    parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
++    if !append {
++        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
++    }
+ 
+     // Create a new command encoder, which we will insert _before_ the body of the compute pass.
+     //
+     // Use that buffer to insert barriers and clear discarded images.
+-    let transit = parent_state
+-        .raw_encoder
+-        .open_pass(hal_label(
++    // (When appending, only no-op preparation can follow the pass.)
++    assert!(!append || pending_discard_init_fixups.is_empty());
++    let transit = if append {
++        parent_state.raw_encoder.open_if_closed()
++    } else {
++        parent_state.raw_encoder.open_pass(hal_label(
+             Some("(wgpu internal) Pre Pass"),
+             device.instance_flags,
+         ))
+-        .map_pass_err(pass_scope)?;
++    }
++    .map_pass_err(pass_scope)?;
+     fixup_discarded_surfaces(
+         pending_discard_init_fixups.into_iter(),
+         transit,
+@@ -951,10 +972,12 @@ pub(super) fn encode_compute_pass(
+         parent_state.snatch_guard,
+     );
+     // Close the command encoder, and swap it with the previous.
+-    parent_state
+-        .raw_encoder
+-        .close_and_swap()
+-        .map_pass_err(pass_scope)?;
++    if !append {
++        parent_state
++            .raw_encoder
++            .close_and_swap()
++            .map_pass_err(pass_scope)?;
++    }
+ 
+     Ok(())
+ }
+diff --git a/src/command/memory_init.rs b/src/command/memory_init.rs
+index 85e5e644c93..d147db8edb3 100644
+--- a/src/command/memory_init.rs
++++ b/src/command/memory_init.rs
+@@ -40,6 +40,12 @@ pub(crate) struct CommandBufferTextureMemoryActions {
+ }
+ 
+ impl CommandBufferTextureMemoryActions {
++    pub(crate) fn has_discarded_texture(&self, texture: &Arc<Texture>) -> bool {
++        self.discards
++            .iter()
++            .any(|discard| discard.texture.is_equal(texture))
++    }
++
+     pub(crate) fn drain_init_actions(&mut self) -> Drain<'_, TextureInitTrackerAction> {
+         self.init_actions.drain(..)
+     }
+diff --git a/src/command/mod.rs b/src/command/mod.rs
+index fa9d594ea99..baae13c3bbb 100644
+--- a/src/command/mod.rs
++++ b/src/command/mod.rs
+@@ -780,7 +780,9 @@ impl InnerCommandEncoder {
+     /// If the command encoder was already open, does nothing.
+     ///
+     /// In both cases, returns a reference to the raw encoder.
+-    fn open_if_closed(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
++    pub(crate) fn open_if_closed(
++        &mut self,
++    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+         if !self.is_open {
+             let hal_label = hal_label(Some(self.label.as_str()), self.device.instance_flags);
+             unsafe { self.raw.begin_encoding(hal_label) }
+@@ -2169,3 +2171,9 @@ impl WebGpuError for PassStateError {
+         inner.webgpu_error_type()
+     }
+ }
++
++/// Backends whose buffer/texture transitions and query resets are no-ops (Metal),
++/// so a pass's preparation may be recorded after the pass in the same command buffer.
++pub(crate) fn pass_barriers_are_noop(device: &Device) -> bool {
++    device.backend() == wgt::Backend::Metal
++}
+diff --git a/src/command/render.rs b/src/command/render.rs
+index 75a150c47d9..2bf992e6154 100644
+--- a/src/command/render.rs
++++ b/src/command/render.rs
+@@ -2302,17 +2302,59 @@ pub(super) fn encode_render_pass(
+ 
+     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
+ 
+-    // We automatically keep extending command buffers over time, and because
+-    // we want to insert a command buffer _before_ what we're about to record,
+-    // we need to make sure to close the previous one.
+-    parent_state
+-        .raw_encoder
+-        .close_if_open()
+-        .map_pass_err(pass_scope)?;
+-    let raw_encoder = parent_state
+-        .raw_encoder
+-        .open_pass(base.label.as_deref())
+-        .map_pass_err(pass_scope)?;
++    // Backport of gfx-rs/wgpu#10506 to 30.0.2: on backends whose
++    // barriers and query resets are no-ops (Metal), a pass whose pre-pass work
++    // is provably empty is encoded into the encoder's open command buffer
++    // instead of a command buffer of its own (plus an empty "Pre Pass" one).
++    // Conservative preflight; validation and tracking below are unchanged.
++    let append = crate::command::pass_barriers_are_noop(device)
++        && !color_attachments.iter().flatten().any(|attachment| {
++            (attachment.load_op == LoadOp::Load
++                || attachment.view.parent.desc.dimension == wgt::TextureDimension::D3)
++                && parent_state
++                    .texture_memory_actions
++                    .has_discarded_texture(&attachment.view.parent)
++        })
++        && !depth_stencil_attachment.as_ref().is_some_and(|attachment| {
++            let aspects = attachment.view.desc.aspects();
++            ((aspects.contains(hal::FormatAspects::DEPTH)
++                && attachment.depth.load_op() == LoadOp::Load)
++                || (aspects.contains(hal::FormatAspects::STENCIL)
++                    && attachment.stencil.load_op() == LoadOp::Load))
++                && parent_state
++                    .texture_memory_actions
++                    .has_discarded_texture(&attachment.view.parent)
++        })
++        && !base.commands.iter().any(|command| match command {
++            ArcRenderCommand::DrawIndirect { .. }
++            | ArcRenderCommand::MultiDrawIndirectCount { .. } => {
++                device.indirect_validation.is_some()
++            }
++            // Bundles may contain indirect draws and texture initialization actions.
++            ArcRenderCommand::ExecuteBundle(_) => true,
++            ArcRenderCommand::SetBindGroup {
++                bind_group: Some(group),
++                ..
++            } => group.texture_init_actions.iter().any(|action| {
++                parent_state
++                    .texture_memory_actions
++                    .has_discarded_texture(&action.texture)
++            }),
++            _ => false,
++        });
++    let raw_encoder = if append {
++        parent_state.raw_encoder.open_if_closed()
++    } else {
++        // We automatically keep extending command buffers over time, and because
++        // we want to insert a command buffer _before_ what we're about to record,
++        // we need to make sure to close the previous one.
++        parent_state
++            .raw_encoder
++            .close_if_open()
++            .map_pass_err(pass_scope)?;
++        parent_state.raw_encoder.open_pass(base.label.as_deref())
++    }
++    .map_pass_err(pass_scope)?;
+ 
+     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
+         let mut pending_query_resets = QueryResetMap::new();
+@@ -2713,7 +2755,9 @@ pub(super) fn encode_render_pass(
+ 
+         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
+ 
+-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
++        if !append {
++            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
++        }
+         (trackers, pending_discard_init_fixups, pending_query_resets)
+     };
+ 
+@@ -2721,12 +2765,16 @@ pub(super) fn encode_render_pass(
+     let tracker = &mut parent_state.tracker;
+ 
+     {
+-        let transit = encoder
+-            .open_pass(hal_label(
++        assert!(!append || pending_discard_init_fixups.is_empty());
++        let transit = if append {
++            encoder.open_if_closed()
++        } else {
++            encoder.open_pass(hal_label(
+                 Some("(wgpu internal) Pre Pass"),
+                 device.instance_flags,
+             ))
+-            .map_pass_err(pass_scope)?;
++        }
++        .map_pass_err(pass_scope)?;
+ 
+         fixup_discarded_surfaces(
+             pending_discard_init_fixups.into_iter(),
+@@ -2762,7 +2810,9 @@ pub(super) fn encode_render_pass(
+         }
+     }
+ 
+-    encoder.close_and_swap().map_pass_err(pass_scope)?;
++    if !append {
++        encoder.close_and_swap().map_pass_err(pass_scope)?;
++    }
+ 
+     Ok(())
+ }

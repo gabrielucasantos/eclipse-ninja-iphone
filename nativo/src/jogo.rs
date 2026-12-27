@@ -460,6 +460,21 @@ fn memoria_livre() -> Option<usize> {
     None
 }
 
+/// O que o jogo solta continua com o malloc, que chegava a segurar o dobro do que estava em uso. Devolve ao iOS o
+/// que está vazio e diz quantos bytes foram.
+fn devolver_memoria() -> usize {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zona: *mut std::ffi::c_void, quanto: usize) -> usize;
+        }
+        // SAFETY: a zona nula quer dizer todas, e 0 quer dizer o máximo possível; não mexe no que está em uso.
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
+    }
+    #[cfg(not(target_os = "ios"))]
+    0
+}
+
 fn livre_agora() -> usize {
     memoria_livre().unwrap_or(usize::MAX)
 }
@@ -891,6 +906,15 @@ impl Jogo {
             tracing::warn!(
                 "Esquecidos: soltou {} de {} arquivos e {} de {} animações (limpeza {limpezas})",
                 arquivos.dropped, arquivos.cached, animacoes.dropped, animacoes.cached
+            );
+        }
+        drop(player);
+        let (livre, comeco) = (livre_agora(), Instant::now());
+        let devolvida = devolver_memoria() >> 20;
+        if devolvida >= 32 {
+            tracing::warn!(
+                "Memória devolvida ao iOS: {devolvida} MB em {:?} ({} MB livres antes, {} depois)",
+                comeco.elapsed(), livre >> 20, livre_agora() >> 20
             );
         }
     }

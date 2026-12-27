@@ -108,8 +108,9 @@ fn main() -> Result<(), String> {
             }
             drop(player);
             println!(
-                "{foto:3}s quadros {} pior {pior:?} baixados {} do disco {} motor {} MB imagens {} MB caiu {} ({}) teclado {} som {volume:.3} lógica {:?} desenho {:?} limpeza {} ms",
+                "{foto:3}s quadros {} envios {} pior {pior:?} baixados {} do disco {} motor {} MB imagens {} MB caiu {} ({}) teclado {} som {volume:.3} lógica {:?} desenho {:?} limpeza {} ms",
                 jogo.quadros,
+                ruffle_render_wgpu::submissions(),
                 app.armazem.baixados.load(Relaxed),
                 app.armazem.do_aparelho.load(Relaxed),
                 ruffle_core::heap::live_bytes() >> 20,

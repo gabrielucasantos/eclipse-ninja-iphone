@@ -485,6 +485,13 @@ pub extern "C" fn en_imagens_criadas() -> u64 {
     ruffle_render_wgpu::created_texture_bytes() as u64
 }
 
+/// Quantas vezes o desenho enviou trabalho à placa de vídeo. Cada envio ocupa memória do sistema que não aparece
+/// na conta das imagens.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_envios() -> u64 {
+    ruffle_render_wgpu::submissions() as u64
+}
+
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
 /// 2 Vontade e 3 PvP. Pedir outra abandona a conta da anterior.
 #[unsafe(no_mangle)]

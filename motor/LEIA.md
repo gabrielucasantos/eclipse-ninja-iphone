@@ -56,9 +56,16 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - `Player::is_over_focused_input` diz se o toque foi no campo de texto com o cursor: só assim o app abre o teclado;
 - `Player::has_picture_in_layer` acha a foto que o jogo põe no lugar da luta enquanto carrega a seguinte: o app mantém
   a imagem aproximada até lá;
+- atualizar uma imagem só envia o trabalho pendente à placa quando há desenho pendente, e cada envio conta 8 MB no
+  limite acima: no Metal, cada command buffer segura uns 2 MB do sistema até terminar, fora da conta das imagens;
 - `take_pooled_texture_peak` mede essas imagens, e `heap::cache_bytes` as dos objetos com filtro, para o registro do app;
 - `ruffle_live_bytes` e `ruffle_texture_bytes` informam o uso real ao app;
+- `submissions` conta os envios, para o registro do app;
 - compilado com LTO.
+
+O wgpu-core 30.0.2 leva `wgpu-core.patch` (https://github.com/gfx-rs/wgpu/pull/10506): sem ele, cada passo de desenho
+vira dois command buffers no Metal, e uma troca de cena somava mais de 2 GB em um segundo. Ao trocar a versão do wgpu,
+ver se a correção já entrou nela. `preparar.sh` aplica os dois arquivos.
 
 A parte do `unloadAndStop` é baseada em https://github.com/ruffle-rs/ruffle/pull/24918 (rluitel403).
 Ruffle: licença MIT ou Apache-2.0.

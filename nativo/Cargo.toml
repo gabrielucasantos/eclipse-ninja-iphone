@@ -9,7 +9,7 @@ crate-type = ["staticlib", "rlib"]
 
 # O código do Ruffle (com motor/memoria.patch aplicado) fica em nativo/ruffle; não vai para o git.
 [workspace]
-exclude = ["ruffle"]
+exclude = ["ruffle", "wgpu-core"]
 
 [dependencies]
 ruffle_core = { path = "ruffle/core", features = ["audio", "mp3", "aac", "nellymoser", "default_compatibility_rules", "jpegxr"] }
@@ -35,6 +35,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry"] }
 unic-langid = "0.9"
 url = "2"
+
+# O wgpu-core 30.0.2 com motor/wgpu-core.patch; também não vai para o git.
+[patch.crates-io]
+wgpu-core = { path = "wgpu-core" }
 
 [profile.release]
 panic = "abort"
