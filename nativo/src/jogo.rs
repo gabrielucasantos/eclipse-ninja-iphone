@@ -2,10 +2,12 @@
 
 use crate::arquivos::{ORIGEM, Publicacao};
 use crate::automatico::Automatico;
-use crate::comp::{Conta, Ninja, Talentos, Tatica, TimeDoRanking, principal};
+use crate::comp::{Aba, Conta, Ninja, Talentos, Tatica, TimeDoRanking, principal};
 use crate::conta::{Conexao, Sessao, tunel};
+use crate::carregadores;
 use crate::esquecidos;
 use crate::nitidez::Nitidez;
+use crate::ocupacao;
 use crate::pedidos::{Dados, Pedidos};
 use async_channel::{Receiver, Sender};
 use futures::executor::{LocalPool, LocalSpawner};
@@ -27,7 +29,7 @@ use ruffle_core::config::{Letterbox, NetworkingAccessMode};
 use ruffle_core::events::{
     KeyDescriptor, KeyLocation, LogicalKey, MouseButton, NamedKey, PhysicalKey, TextControlCode,
 };
-use ruffle_core::font::{DefaultFont, FontFileData, FontQuery};
+use ruffle_core::font::{DefaultFont, FontFileData, FontQuery, set_smooth_text};
 use ruffle_core::loader::Error;
 use ruffle_core::socket::{SocketAction, SocketHandle};
 use ruffle_core::{
@@ -335,6 +337,8 @@ pub struct Jogo {
     pedidos: Option<Pedidos>,
     /// Os ninjas que vieram sem atributos na lista do jogo, pelo número de cada um na conta, e quando vieram.
     detalhes: HashMap<u32, Dados>,
+    /// Os ninjas do Teste do Ápice e o preço de cada um em fichas.
+    apice: Option<Vec<(Ninja, u32)>>,
     pedidos_em: Option<Instant>,
     /// Os times do ranking, com a data do arquivo.
     arquivo_do_ranking: PathBuf,
@@ -348,6 +352,8 @@ pub struct Jogo {
     /// Por que os arquivos que o jogo guarda continuavam na memória na última conferência.
     motivos: String,
     acumulo: Instant,
+    /// A última busca por quem segura os carregadores.
+    busca: Instant,
     paradas: Instant,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
     proposta: f64,
@@ -396,6 +402,8 @@ const ATALHOS: &str = "com.tencent.morefun.naruto.util.KeyboardManager";
 const ATALHOS_DA_LUTA: [(&str, &str); 2] = [("startbattle", "onStartMotionDebug"), ("stopbattle", "onStopMotionDebug")];
 /// De quanto em quanto tempo anotar no registro o que se acumula fora da tela.
 const INTERVALO_DO_ACUMULO: Duration = Duration::from_secs(300);
+/// A busca por quem segura os carregadores e a medição da memória param o jogo por uma fração de segundo: são raras, e só entre uma tela e outra.
+const INTERVALO_DA_BUSCA: Duration = Duration::from_secs(600);
 /// Uma atualização de uma tela de 60 Hz, com folga. As de 120 Hz chamam `quadro` o dobro de vezes, e as
 /// conferências abaixo não precisam rodar em dobro.
 const VOLTA: Duration = Duration::from_millis(12);
@@ -411,6 +419,25 @@ const INTERVALO_DAS_JANELAS: u32 = 30;
 const ABERTURA_MAXIMA: Duration = Duration::from_secs(3);
 /// De quanto em quanto tempo conferir se a imagem nítida deixa o jogo lento.
 const INTERVALO_DO_RITMO: Duration = Duration::from_secs(5);
+
+/// Anota quem segura os carregadores e do que é feita a memória, se já passou o tempo desde a última busca, e devolve quando foi a última.
+/// Com a memória no fim não procura: a própria busca ocupa até uns 200 MB.
+fn procurar_carregadores(player: &mut Player, ultima: Instant) -> Instant {
+    if ultima.elapsed() < INTERVALO_DA_BUSCA || livre_agora() < POR_UM_FIO {
+        return ultima;
+    }
+    let comeco = Instant::now();
+    let achado = carregadores::procurar(player);
+    for linha in carregadores::linhas(&achado, comeco.elapsed()) {
+        tracing::warn!("{linha}");
+    }
+    let comeco = Instant::now();
+    let ocupacao = ocupacao::medir(player);
+    for linha in ocupacao::linhas(&ocupacao, comeco.elapsed()) {
+        tracing::warn!("{linha}");
+    }
+    Instant::now()
+}
 
 /// Altura do palco para caber uma janela que, no palco de altura `atual`, vai de `topo` a `fundo`.
 fn altura_para(atual: f64, (topo, fundo): (f64, f64)) -> f64 {
@@ -492,7 +519,7 @@ fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Durati
 pub const MODELO_DOS_NINJAS: &str = "base::ApplicationData";
 pub const NINJAS_DO_JOGADOR: &str = "singleton.getModel('ninja#0')";
 pub const LISTA_DOS_NINJAS: &str = "singleton.getModel('ninja#0').list";
-pub const DADOS_DO_NINJA: [&str; 7] = [
+pub const DADOS_DO_NINJA: [&str; 10] = [
     "id",
     "level",
     "detail.attack.value",
@@ -500,6 +527,9 @@ pub const DADOS_DO_NINJA: [&str; 7] = [
     "detail.lifeMax.value",
     "secondAwakenItemInfos.curSkillId",
     "assistCardSkillIdAry",
+    "detail.defence.value",
+    "detail.resistance.value",
+    "detail.firstAttack",
 ];
 /// Os talentos do personagem principal.
 pub const MODELO_DOS_TALENTOS: &str = "majorRole.model::TalentSkillManager";
@@ -561,7 +591,7 @@ impl Jogo {
         let teclado = Rc::new(Teclado::default());
         let conexao = Arc::new(Conexao::default());
         let arquivo_das_ajudas = publicacao.armazem.ao_lado(&format!("ajuda-ninja-{}.json", sessao.apelido()));
-        let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("ranking-{}.json", sessao.apelido()));
+        let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("times-do-ranking-2-{}.json", sessao.apelido()));
         let mixer = AudioMixer::new(2, crate::AMOSTRAS_POR_SEGUNDO);
         let som = mixer.proxy();
         let base = Url::parse(&format!("{}/", publicacao.base(sessao.uin))).map_err(|e| e.to_string())?;
@@ -593,6 +623,8 @@ impl Jogo {
             .with_page_url(Some(format!("{ORIGEM}/launcher/jogar/")))
             .with_autoplay(true)
             .build();
+        // A tela inteira com bordas suaves pesaria demais; só as letras, não.
+        set_smooth_text(true);
         {
             let mut player = player.lock().unwrap();
             for (i, dados) in fontes.into_iter().enumerate() {
@@ -609,7 +641,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), automatico: Automatico::default() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), automatico: Automatico::default() }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador. Vazio antes de entrar no mundo.
@@ -645,13 +677,13 @@ impl Jogo {
         });
         drop(player);
         let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
-        Conta { ninjas, talentos, taticas, ajudas, ranking: self.ranking_guardado(), em_luta: self.em_luta }
+        Conta { ninjas, talentos, taticas, ajudas, ranking: self.ranking_guardado(), apice: self.apice.clone(), em_luta: self.em_luta }
     }
 
     /// Começa a pedir ao servidor o que falta para a melhor comp. Continua em `andar_pedidos`.
-    pub fn pedir(&mut self, com_ranking: bool) {
+    pub fn pedir(&mut self, aba: Aba) {
         let vale = self.pedidos_em.is_some_and(|quando| quando.elapsed() < VALIDADE_DOS_PEDIDOS);
-        self.pedidos = Some(Pedidos::novo(!vale, com_ranking && self.ranking_guardado().is_none()));
+        self.pedidos = Some(Pedidos::novo(!vale, aba.com_ranking() && self.ranking_guardado().is_none(), aba == Aba::Apice));
     }
 
     /// Nada quando os pedidos acabaram; antes, o que está fazendo. No meio de uma luta não pede nada.
@@ -667,6 +699,7 @@ impl Jogo {
         if let Some(ajudas) = pedidos.ajudas.take() {
             self.trocar_ajudas(ajudas);
         }
+        self.apice = pedidos.apice.take().or(self.apice.take());
         if pedidos.completo {
             self.pedidos_em = Some(Instant::now());
         }
@@ -855,6 +888,9 @@ impl Jogo {
             esquecer_lutas(&mut player);
             player.collect_at_good_moment();
         }
+        if self.luta_aberta && !aberta {
+            self.busca = procurar_carregadores(&mut player, self.busca);
+        }
         self.luta_aberta = aberta;
         drop(player);
         let em_luta = aberta || entre_lutas;
@@ -881,6 +917,9 @@ impl Jogo {
         if carregando != self.carregando {
             self.carregando = carregando;
             esquecer_lutas(&mut player);
+            if carregando {
+                self.busca = procurar_carregadores(&mut player, self.busca);
+            }
             player.collect_at_good_moment();
             drop(player);
             self.subir_nitidez();

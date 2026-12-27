@@ -37,6 +37,14 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - depois de uma coleta que liberou pouco, a próxima demora mais, a não ser que a memória esteja no fim
   (`full_gc_backoff`);
 - `Player::orphan_classes` diz de que tipo elas são, para o registro do app;
+- `Player::loader_holders` acha o caminho mais curto do que nunca sai da memória até cada `Loader` fora da tela, para o
+  registro dizer quem o prende (`player/loader_holders.rs`). Só observa, e para o jogo enquanto procura;
+- `Player::memory_survey` soma o tamanho do que o jogo alcança, por tipo e por classe (`player/memory_survey.rs`), e
+  `heap::pixel_bytes` conta os pixels dos `BitmapData`, até os que esperam limpeza. Também só observam;
+- cada classe guarda só os nomes que muda do que herda, e divide os outros com a classe de cima
+  (`avm2/trait_table.rs`): antes copiava tudo, e o jogo tem dezenas de milhares de classes;
+- `font::set_smooth_text` suaviza as letras de até 72 pontos mesmo com a qualidade baixa (`font/smooth.rs`): cada uma é
+  desenhada uma vez no tamanho exato e reaproveitada. Máscaras e textos inclinados continuam como formas;
 - as imagens temporárias do desenho são soltas quando sobram (`TexturePool::trim`): cada efeito de luz ou transparência
   usa uma do tamanho da tela, e o Ruffle guardava todas as de um quadro cheio até a tela mudar de tamanho;
 - os efeitos de um mesmo quadro são desenhados em lotes de 6 (`draw_in_chunks` em `surface.rs`), e cada lote devolve

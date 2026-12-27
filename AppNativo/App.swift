@@ -734,6 +734,8 @@ final class JogoViewController: UIViewController {
 
     // MARK: Modo automático
 
+    /// Fora do menu desde a build 22, a pedido do Gabriel, enquanto o foco é a comp de PvP. O resto continua pronto.
+    private static let temModoAutomatico = false
     private static let brilhoGuardado = "brilhoDeAntes"
     private static let semTocarAteEscurecer: TimeInterval = 60
     private static let semTocarAteTocarOSinal: TimeInterval = 20
@@ -881,9 +883,11 @@ final class JogoViewController: UIViewController {
             comp.modalPresentationStyle = .overFullScreen
             self?.present(comp, animated: true)
         })
-        menu.addAction(UIAlertAction(title: automatico ? "Desligar o modo automático" : "Modo automático", style: .default) { [weak self] _ in
-            self?.mudarAutomatico()
-        })
+        if Self.temModoAutomatico {
+            menu.addAction(UIAlertAction(title: automatico ? "Desligar o modo automático" : "Modo automático", style: .default) { [weak self] _ in
+                self?.mudarAutomatico()
+            })
+        }
         menu.addAction(UIAlertAction(title: "Sair do jogo", style: .destructive) { [weak self] _ in self?.sair(nil) })
         present(menu, animated: true)
     }
@@ -930,6 +934,24 @@ final class CompViewController: UIViewController {
             let nome: String
             let times: Int
         }
+        /// Contra quais times do ranking a comp ganha; só no PvP.
+        struct Placar: Decodable {
+            struct Confronto: Decodable {
+                let ninjas: [String]
+                let venceu: Bool
+            }
+            let vitorias: Int
+            /// O mesmo com os atributos de verdade, se o servidor mandou.
+            let comOsAtributos: Int?
+            let times: [Confronto]
+
+            enum CodingKeys: String, CodingKey {
+                case vitorias, times
+                case comOsAtributos = "com_os_atributos"
+            }
+        }
+        /// O que escrever no botão no lugar da nota.
+        let rotulo: String?
         let nota: Int
         let perseguicoesPorRodada: Double
         /// Em %: esotérica, perseguição e ataque padrão.
@@ -938,6 +960,7 @@ final class CompViewController: UIViewController {
         let usados: [Usado]
         let timesDoRanking: Int
         let observacao: String
+        let placar: Placar?
         let ninjas: [Membro]
         let talentos: [Item]
         let tatica: String?
@@ -952,7 +975,7 @@ final class CompViewController: UIViewController {
         let corrente: [Elo]
 
         enum CodingKeys: String, CodingKey {
-            case nota, dano, usados, observacao, ninjas, talentos, tatica, casas, ajuda, corrente
+            case rotulo, nota, dano, usados, observacao, placar, ninjas, talentos, tatica, casas, ajuda, corrente
             case perseguicoesPorRodada = "perseguicoes_por_rodada"
             case timesDoRanking = "times_do_ranking"
             case sobreATatica = "sobre_a_tatica"
@@ -961,11 +984,42 @@ final class CompViewController: UIViewController {
             case sobreEvoluir = "sobre_evoluir"
         }
     }
+    /// O que buscar e que personagem usar, na aba Evoluir.
+    fileprivate struct Evolucao: Decodable {
+        struct Alvo: Decodable {
+            let nome, retrato, origem: String
+            let usam: Int
+            let ganho: Double
+            let time: [String]
+        }
+        struct Principal: Decodable {
+            let nome, retrato: String
+            let atual: Bool
+            let usam: Int
+            let vence: Double
+            let time: [String]
+        }
+        let hoje: Double
+        let lutas: Int
+        let timeDeHoje: [String]
+        let alvos: [Alvo]
+        let sobreOsAlvos: String
+        let principais: [Principal]
+        let sobreOPrincipal: String
+
+        enum CodingKeys: String, CodingKey {
+            case hoje, lutas, alvos, principais
+            case timeDeHoje = "time_de_hoje"
+            case sobreOsAlvos = "sobre_os_alvos"
+            case sobreOPrincipal = "sobre_o_principal"
+        }
+    }
     private struct Resposta: Decodable {
         struct Montagem: Decodable {
             let titulo: String
             let aviso: String?
             let sugestoes: [Sugestao]
+            let evolucao: Evolucao?
         }
         let andamento: String?
         let erro: String?
@@ -983,6 +1037,8 @@ final class CompViewController: UIViewController {
         Opcao(nome: "Teste da Mente (Esotérica)", arquivo: "mente", simbolo: "sparkles", sobre: "Ilusão Infinita"),
         Opcao(nome: "Teste de Vontade (Ataque Básico)", arquivo: "vontade", simbolo: "flame.fill", sobre: "Ilusão Infinita"),
         Opcao(nome: "PvP", arquivo: "pvp", simbolo: "person.2.fill", sobre: "Contra jogadores, com os times do ranking"),
+        Opcao(nome: "Evoluir", arquivo: "evoluir", simbolo: "arrow.up.circle.fill", sobre: "Que ninjas buscar e qual personagem usar no PvP"),
+        Opcao(nome: "Teste do Ápice", arquivo: "apice", simbolo: "crown.fill", sobre: "O melhor time para as fichas de cada patente"),
     ]
     private let recado = UILabel()
     /// Os botões para escolher a comp; nada é montado antes do toque.
@@ -998,11 +1054,17 @@ final class CompViewController: UIViewController {
     })
     private var titulo = ""
     private var sugestoes: [Sugestao] = []
+    private var evolucao: Evolucao?
     /// As comps já montadas, para voltar a elas sem esperar.
     private var prontas: [Int: Resposta] = [:]
     private var imagens: [String: UIImage] = [:]
     private var folha: UIView?
     private var espera: Timer?
+
+    private var demora: String {
+        Self.opcoes[escolhida].arquivo == "apice"
+            ? "Testando times para as seis patentes: pode levar mais de um minuto…" : "Montando os times com seus ninjas…"
+    }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
 
@@ -1043,8 +1105,8 @@ final class CompViewController: UIViewController {
             forma.title = opcao.nome
             forma.subtitle = opcao.sobre
             forma.image = UIImage(systemName: opcao.simbolo)
-            forma.imagePlacement = .top
-            forma.imagePadding = 8
+            forma.imagePlacement = .leading
+            forma.imagePadding = 12
             forma.titleAlignment = .center
             forma.baseForegroundColor = .white
             forma.baseBackgroundColor = Cor.vinho.withAlphaComponent(0.55)
@@ -1055,7 +1117,7 @@ final class CompViewController: UIViewController {
             botao.setContentHuggingPriority(.init(1), for: .vertical)
             return botao
         }
-        let fileiras = [botoes[0...1], botoes[2...3]].map { par -> UIStackView in
+        let fileiras = [botoes[0...1], botoes[2...3], botoes[4...5]].map { par -> UIStackView in
             let fileira = UIStackView(arrangedSubviews: Array(par))
             fileira.distribution = .fillEqually
             fileira.spacing = 10
@@ -1096,7 +1158,7 @@ final class CompViewController: UIViewController {
         rolagem.isHidden = false
         trocar.isHidden = false
         if let pronta = prontas[qual] { return abrir(pronta) }
-        recado.text = "Montando os times com seus ninjas…"
+        recado.text = demora
         en_montar_comp(Int32(qual))
         espera = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.conferir() }
     }
@@ -1109,7 +1171,7 @@ final class CompViewController: UIViewController {
 
     private func conferir() {
         guard let json = texto(en_comp()) else {
-            recado.text = "Montando os times com seus ninjas…"
+            recado.text = demora
             return
         }
         let resposta = try? JSONDecoder().decode(Resposta.self, from: Data(json.utf8))
@@ -1126,7 +1188,7 @@ final class CompViewController: UIViewController {
     }
 
     private func abrir(_ resposta: Resposta) {
-        guard let montagem = resposta.montagem, !montagem.sugestoes.isEmpty else {
+        guard let montagem = resposta.montagem, !montagem.sugestoes.isEmpty || montagem.evolucao != nil else {
             recado.text = resposta.erro ?? "Não deu para montar os times."
             return
         }
@@ -1134,20 +1196,21 @@ final class CompViewController: UIViewController {
         titulo = montagem.titulo
         imagens = (resposta.imagens ?? [:]).compactMapValues { UIImage(data: Data($0)) }
         sugestoes = montagem.sugestoes
+        evolucao = montagem.evolucao
         recado.text = montagem.aviso
         recado.isHidden = montagem.aviso == nil
         for (i, sugestao) in sugestoes.enumerated() {
-            escolha.insertSegment(withTitle: "\(i + 1)º · \(sugestao.nota)", at: i, animated: false)
+            escolha.insertSegment(withTitle: sugestao.rotulo ?? "\(i + 1)º · \(sugestao.nota)", at: i, animated: false)
         }
         escolha.selectedSegmentIndex = 0
-        escolha.isHidden = false
+        escolha.isHidden = sugestoes.isEmpty
         salvar.isHidden = false
         mostrar()
     }
 
     private func mostrar() {
         folha?.removeFromSuperview()
-        let nova = FolhaDaComp(titulo, sugestoes[escolha.selectedSegmentIndex], imagens: imagens)
+        guard let nova = novaFolha() else { return }
         nova.translatesAutoresizingMaskIntoConstraints = false
         rolagem.addSubview(nova)
         let conteudo = rolagem.contentLayoutGuide
@@ -1162,9 +1225,14 @@ final class CompViewController: UIViewController {
         folha = nova
     }
 
+    private func novaFolha() -> FolhaDaComp? {
+        if let evolucao { return FolhaDaComp(titulo, evolucao, imagens: imagens) }
+        guard sugestoes.indices.contains(escolha.selectedSegmentIndex) else { return nil }
+        return FolhaDaComp(titulo, sugestoes[escolha.selectedSegmentIndex], imagens: imagens)
+    }
+
     /// O PNG sai inteiro, com o mesmo tamanho em qualquer aparelho, mesmo que na tela precise rolar.
-    private static func png(_ titulo: String, _ sugestao: Sugestao, _ imagens: [String: UIImage]) -> Data {
-        let desenho = FolhaDaComp(titulo, sugestao, imagens: imagens)
+    private static func png(_ desenho: FolhaDaComp) -> Data {
         let largura: CGFloat = 800
         desenho.overrideUserInterfaceStyle = .dark
         desenho.frame = CGRect(x: 0, y: 0, width: largura, height: 2000)
@@ -1183,10 +1251,11 @@ final class CompViewController: UIViewController {
     }
 
     private func compartilhar() {
-        let numero = escolha.selectedSegmentIndex
-        let nome = "comp-\(Self.opcoes[escolhida].arquivo)-\(numero + 1)-build\(numeroDaBuild).png"
+        guard let desenho = novaFolha() else { return }
+        let numero = evolucao == nil ? "-\(escolha.selectedSegmentIndex + 1)" : ""
+        let nome = "comp-\(Self.opcoes[escolhida].arquivo)\(numero)-build\(numeroDaBuild).png"
         let arquivo = FileManager.default.temporaryDirectory.appendingPathComponent(nome)
-        guard (try? Self.png(titulo, sugestoes[numero], imagens).write(to: arquivo)) != nil else { return }
+        guard (try? Self.png(desenho).write(to: arquivo)) != nil else { return }
         let envio = UIActivityViewController(activityItems: [arquivo], applicationActivities: nil)
         envio.popoverPresentationController?.sourceView = salvar
         present(envio, animated: true)
@@ -1201,7 +1270,7 @@ final class CompViewController: UIViewController {
         }
         let talento = #"{"nome": "Jutsu Multiclones das Sombras", "icone": ""}"#
         let partes: [String] = [
-            #"{"nota": 100, "perseguicoes_por_rodada": 6.5, "dano": [9, 88, 3], "times_do_ranking": 13, "observacao": "Conta dano e vida do time; cura, controle e iniciativa ficam de fora.", "#,
+            #"{"nota": 100, "perseguicoes_por_rodada": 6.5, "dano": [9, 88, 3], "times_do_ranking": 13, "observacao": "A nota conta dano e vida.", "placar": {"vitorias": 1, "com_os_atributos": 0, "times": [{"ninjas": ["Azure Fang", "Gaara [Fifth Kazekage]", "Darui", "Onoki"], "venceu": true}, {"ninjas": ["Scarlet Blaze", "Darui", "Onoki", "Guren"], "venceu": false}]}, "#,
             #""usados": [{"nome": "Gaara [Fifth Kazekage]", "times": 11}, {"nome": "Darui", "times": 6}], "ninjas": [\#(ninjas.joined(separator: ","))], "#,
             #""talentos": [\#(Array(repeating: talento, count: 5).joined(separator: ","))], "#,
             #""tatica": "Formação do Lobo", "casas": ["", "", "", "+1270 ataque", "+1270 ataque", "+1270 ataque", "", "", "+40 ninjutsu +5% vida"], "sobre_a_tatica": "+12% de ataque, em média, em 4 casas", "sobre_a_ajuda": "A que mais rende hoje, no nível 4.", "ajuda_evoluir": {"nome": "Kotetsu", "icone": ""}, "sobre_evoluir": "Ela no nível 8 daria +20% de dano (hoje está no 1).", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#,
@@ -1209,7 +1278,15 @@ final class CompViewController: UIViewController {
         ]
         let json = partes.joined()
         guard let sugestao = try? JSONDecoder().decode(Sugestao.self, from: Data(json.utf8)) else { return }
-        try? png("Teste de Força (Perseguição)", sugestao, [:]).write(to: pasta.appendingPathComponent("comp.png"))
+        try? png(FolhaDaComp("PvP", sugestao, imagens: [:])).write(to: pasta.appendingPathComponent("comp.png"))
+        let time = #"["Seu personagem", "Onoki [Third Tsuchikage]", "Gaara [Fifth Kazekage]", "Darui"]"#
+        let alvo = #"{"nome": "Gaara [Fifth Kazekage]", "retrato": "", "origem": "Fragmentos nas instâncias de elite.", "usam": 9, "ganho": 3.4, "time": \#(time)}"#
+        let principal = #"{"nome": "Scarlet Blaze", "retrato": "", "atual": false, "usam": 8, "vence": 12.6, "time": \#(time)}"#
+        let meu = #"{"nome": "Azure Fang", "retrato": "", "atual": true, "usam": 3, "vence": 9.2, "time": \#(time)}"#
+        let evolucao = #"{"hoje": 9.2, "lutas": 24, "time_de_hoje": \#(time), "alvos": [\#(alvo), \#(alvo)], "sobre_os_alvos": "Comece pelo primeiro.", "principais": [\#(principal), \#(meu)], "sobre_o_principal": "Vale testar Scarlet Blaze."}"#
+        if let evolucao = try? JSONDecoder().decode(Evolucao.self, from: Data(evolucao.utf8)) {
+            try? png(FolhaDaComp("Evoluir", evolucao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-evoluir.png"))
+        }
         let tela = CompViewController()
         tela.view.frame = CGRect(x: 0, y: 0, width: 852, height: 393)
         tela.view.layoutIfNeeded()
@@ -1450,9 +1527,19 @@ private final class FolhaDaComp: UIView {
     init(_ titulo: String, _ sugestao: CompViewController.Sugestao, imagens: [String: UIImage]) {
         self.imagens = imagens
         super.init(frame: .zero)
+        montar(titulo, ladoEsquerdo(sugestao), ladoDireito(sugestao))
+    }
+
+    init(_ titulo: String, _ evolucao: CompViewController.Evolucao, imagens: [String: UIImage]) {
+        self.imagens = imagens
+        super.init(frame: .zero)
+        montar(titulo, [alvos(evolucao)], [principais(evolucao), hoje(evolucao)])
+    }
+
+    private func montar(_ titulo: String, _ aEsquerda: [UIView], _ aDireita: [UIView]) {
         let fundo = FundoDaComp()
-        let esquerda = coluna(ladoEsquerdo(sugestao), 8)
-        let direita = coluna(ladoDireito(sugestao), 8)
+        let esquerda = coluna(aEsquerda, 8)
+        let direita = coluna(aDireita, 8)
         let lados = UIStackView(arrangedSubviews: [esquerda, direita])
         lados.spacing = 10
         lados.alignment = .top
@@ -1488,6 +1575,78 @@ private final class FolhaDaComp: UIView {
         let faixa = selo("✦  ECLIPSE NINJA  •  GUIA DE FORMAÇÃO E TÁTICA  ✦", Cor.vermelho, 11)
         let tudo = coluna([nome, faixa], 7)
         tudo.alignment = .center
+        return tudo
+    }
+
+    /// "Gaara [Fifth Kazekage]" sem a versão, para um time caber em uma linha.
+    private func resumo(_ time: [String]) -> String {
+        time.map { separar($0).0 }.joined(separator: ", ")
+    }
+
+    private func emTimes(_ quantos: Int) -> String {
+        switch quantos {
+        case 0: return "Nenhum time do ranking usa."
+        case 1: return "Em 1 time do ranking."
+        default: return "Em \(quantos) times do ranking."
+        }
+    }
+
+    private func decimal(_ valor: Double) -> String {
+        String(format: "%.1f", valor).replacingOccurrences(of: ".", with: ",")
+    }
+
+    private func alvos(_ evolucao: CompViewController.Evolucao) -> UIView {
+        let linhas = evolucao.alvos.enumerated().map { i, alvo -> UIView in
+            let ganho = letra("+\(decimal(alvo.ganho))", 17, peso: .black, cor: Tinta.dourado)
+            apertar(ganho)
+            let textos = coluna([
+                letra(alvo.nome, 12, peso: .bold),
+                letra("\(emTimes(alvo.usam)) \(alvo.origem)", 10, cor: Tinta.cinza),
+                letra("Time: \(resumo(alvo.time))", 10),
+            ], 1)
+            return linha([numero(i + 1), figura(alvo.retrato, 38, redonda: true), textos, ganho])
+        }
+        let sobre = letra(evolucao.sobreOsAlvos, 11)
+        let legenda: [UIView] = linhas.isEmpty ? [] : [letra("O número dourado é quantas lutas a mais o time venceria.", 10, cor: Tinta.cinza)]
+        return painel("NINJAS PARA BUSCAR", [sobre] + legenda + linhas)
+    }
+
+    private func principais(_ evolucao: CompViewController.Evolucao) -> UIView {
+        let linhas = evolucao.principais.map { principal -> UIView in
+            let vence = letra("\(decimal(principal.vence)) de \(evolucao.lutas)", 13, peso: .black, cor: Tinta.dourado)
+            apertar(vence)
+            let nome = principal.nome + (principal.atual ? " (o seu)" : "")
+            let textos = coluna([
+                letra(nome, 12, peso: .bold, cor: principal.atual ? Tinta.ciano : .white),
+                letra("\(emTimes(principal.usam)) Time: \(resumo(principal.time))", 10, cor: Tinta.cinza),
+            ], 1)
+            return linha([figura(principal.retrato, 32, redonda: true), textos, vence])
+        }
+        return painel("SEU PERSONAGEM PRINCIPAL", [letra(evolucao.sobreOPrincipal, 11)] + linhas)
+    }
+
+    private func hoje(_ evolucao: CompViewController.Evolucao) -> UIView {
+        let vence = "Com os ninjas de hoje, o melhor time venceria \(decimal(evolucao.hoje)) de \(evolucao.lutas) lutas:"
+        return painel("PONTO DE PARTIDA", [letra(vence, 11), letra(evolucao.timeDeHoje.joined(separator: ", "), 11, peso: .bold)])
+    }
+
+    private func confrontos(_ placar: CompViewController.Sugestao.Placar) -> [UIView] {
+        // Com a força de verdade, quando veio, é o que o jogador encontraria hoje.
+        let valor = letra("\(placar.comOsAtributos ?? placar.vitorias) de \(placar.times.count)", 24, peso: .black, cor: Tinta.dourado)
+        apertar(valor)
+        let sobre = placar.comOsAtributos == nil ? "times do ranking vencidos, em força igual" : "times do ranking vencidos hoje, com a força de cada um"
+        var tudo: [UIView] = [linha([valor, letra(sobre, 11)])]
+        if placar.comOsAtributos != nil {
+            tudo.append(letra("Se todos tivessem a mesma força: \(placar.vitorias) de \(placar.times.count).", 10.5, cor: Tinta.cinza))
+        }
+        for (venceu, nome, cor) in [(true, "Ganha de", Tinta.ciano), (false, "Perde para", Cor.vermelho)] {
+            let times = placar.times.filter { $0.venceu == venceu }
+            // Todos no mesmo lado: o número já diz tudo.
+            if !times.isEmpty, times.count < placar.times.count {
+                tudo.append(letra(nome, 10.5, peso: .heavy, cor: cor))
+                tudo += times.map { letra("• " + resumo($0.ninjas), 10) }
+            }
+        }
         return tudo
     }
 
@@ -1536,6 +1695,7 @@ private final class FolhaDaComp: UIView {
         }
         if !sugestao.corrente.isEmpty { paineis.append(painel("MAIOR CORRENTE (COMBO)", [corrente(sugestao)])) }
         paineis.append(painel("NÚMEROS DO TIME", numeros(sugestao)))
+        if let placar = sugestao.placar { paineis.append(painel("CONTRA O RANKING", confrontos(placar))) }
         return paineis
     }
 

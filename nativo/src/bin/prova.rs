@@ -2,7 +2,7 @@
 //! (0 ou 1) no ambiente, entra na conta e só observa; sem eles, abre sem conta.
 //! EN_TAMANHO muda a tela: largura, altura e pontos reais da altura (padrão 1420,750,1290).
 //! Com EN_COMP, depois desse tanto de segundos pede o que a melhor comp precisa, sem abrir tela nenhuma, e grava
-//! as quatro abas em comp.txt.
+//! as cinco abas em comp.txt.
 //! Com EN_FUNDO, passa 8 segundos em segundo plano no meio.
 //! Uso: prova <pasta dos arquivos> <pasta das imagens> <segundos>
 
@@ -23,8 +23,11 @@ async fn comps(jogo: &mut Jogo) -> Result<String, String> {
     for caminho in comp::ARQUIVOS {
         arquivos.push(jogo.publicacao.atender(caminho, 0).await?.ok_or("O jogo não publica mais as fichas.")?);
     }
-    let fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
-    for aba in 0..4 {
+    let mut fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
+    let album = jogo.publicacao.atender(comp::evoluir::ALBUM, 0).await?;
+    let loja = jogo.publicacao.atender(comp::evoluir::LOJA, 0).await?;
+    fichas.ler_origens(&album.unwrap_or_default(), &loja.unwrap_or_default())?;
+    for aba in 0..5 {
         let antes = Instant::now();
         let montagem = comp::montar(&fichas, conta.clone(), comp::Aba::nova(aba), &|| false);
         texto += &format!("== aba {aba} em {:?}\n{montagem:#?}\n", antes.elapsed());
@@ -85,7 +88,7 @@ fn main() -> Result<(), String> {
         jogo.quadro();
         if comp.is_some_and(|quando| inicio.elapsed().as_secs() >= quando) {
             if !std::mem::replace(&mut pedindo, true) {
-                jogo.pedir(true);
+                jogo.pedir(nativo::comp::Aba::Pvp);
             }
             if let Some(andamento) = jogo.andar_pedidos() {
                 println!("{:3}s {andamento}", inicio.elapsed().as_secs());

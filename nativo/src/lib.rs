@@ -4,11 +4,13 @@
 
 pub mod arquivos;
 pub mod automatico;
+pub mod carregadores;
 pub mod comp;
 pub mod conta;
 pub mod esquecidos;
 pub mod jogo;
 pub mod nitidez;
+pub mod ocupacao;
 pub mod pedidos;
 pub mod rede;
 pub mod video;
@@ -493,11 +495,11 @@ pub extern "C" fn en_envios() -> u64 {
 }
 
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
-/// 2 Vontade e 3 PvP. Pedir outra abandona a conta da anterior.
+/// 2 Vontade, 3 PvP, 4 Evoluir e 5 Teste do Ápice. Pedir outra abandona a conta da anterior.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_montar_comp(aba: i32) {
     let aba = comp::Aba::nova(aba);
-    com_jogo(|jogo| jogo.pedir(aba == comp::Aba::Pvp));
+    com_jogo(|jogo| jogo.pedir(aba));
     let mut comp = app().comp.lock().unwrap();
     *comp = (comp.0 + 1, Comp::Pedindo(aba));
 }
@@ -514,7 +516,7 @@ fn montar_comp(aba: comp::Aba) {
         app.comp.lock().unwrap().1 = Comp::Falhou("O jogo não está aberto.".into());
         return;
     };
-    let comp::Conta { ninjas, talentos, taticas, ajudas, ranking, em_luta } = &conta;
+    let comp::Conta { ninjas, talentos, taticas, ajudas, ranking, apice: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
         "Comp: {} ninjas, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; em luta: {em_luta}",
@@ -529,16 +531,27 @@ fn montar_comp(aba: comp::Aba) {
             for caminho in comp::ARQUIVOS {
                 arquivos.push(publicacao.atender(caminho, 0).await?.ok_or("O jogo não publica mais as fichas.")?);
             }
+            let mut origens = Vec::new();
+            if aba == comp::Aba::Evoluir {
+                for caminho in [comp::evoluir::ALBUM, comp::evoluir::LOJA] {
+                    origens.extend(publicacao.atender(caminho, 0).await.ok().flatten());
+                }
+            }
             // A conta demora: fora das threads da rede.
             let conta = tokio::task::spawn_blocking(move || {
-                let fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
+                let mut fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
+                if let [album, loja] = &origens[..]
+                    && let Err(e) = fichas.ler_origens(album, loja)
+                {
+                    tracing::warn!("Comp: sem a origem dos ninjas: {e}");
+                }
                 let desistiu = || app.comp.lock().unwrap().0 != pedido;
                 comp::montar(&fichas, conta, aba, &desistiu)
             });
             let montagem = conta.await.map_err(|e| e.to_string())??;
             // Sem um desenho a tela mostra só o nome.
             let mut imagens = HashMap::new();
-            for caminho in montagem.sugestoes.iter().flat_map(comp::Sugestao::imagens) {
+            for caminho in montagem.imagens() {
                 if !imagens.contains_key(caminho)
                     && let Ok(Some(imagem)) = publicacao.atender(caminho, 0).await
                 {

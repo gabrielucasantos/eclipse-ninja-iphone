@@ -11,6 +11,39 @@ index 7139e907..c04f93e5 100644
  
  [profile.ci]
  inherits = "release"
+diff --git a/core/common/src/avm_string/avm_string.rs b/core/common/src/avm_string/avm_string.rs
+index fe77c571..7d66aba1 100644
+--- a/core/common/src/avm_string/avm_string.rs
++++ b/core/common/src/avm_string/avm_string.rs
+@@ -22,6 +22,12 @@ impl<'gc> AvmString<'gc> {
+         }
+     }
+ 
++    /// Where the text is, and approximately how many bytes it takes. A text that is part of another
++    /// only counts itself.
++    pub fn memory(self) -> (*const (), usize) {
++        (Gc::as_ptr(self.0).cast(), self.0.memory_size())
++    }
++
+     pub fn new_ascii_static(gc_context: &Mutation<'gc>, bytes: &'static [u8]) -> Self {
+         let repr = AvmStringRepr::from_raw_static(WStr::from_units(bytes), false);
+         Self(Gc::new(gc_context, repr))
+diff --git a/core/common/src/avm_string/repr.rs b/core/common/src/avm_string/repr.rs
+index 43a20e61..a53e35bc 100644
+--- a/core/common/src/avm_string/repr.rs
++++ b/core/common/src/avm_string/repr.rs
+@@ -46,6 +46,11 @@ impl<'gc> AvmStringRepr<'gc> {
+         }
+     }
+ 
++    pub fn memory_size(&self) -> usize {
++        let char_size = if self.is_wide() { 2 } else { 1 };
++        size_of::<Self>() + self.capacity.get().len32() as usize * char_size
++    }
++
+     pub fn from_raw_static(s: &'static WStr, interned: bool) -> Self {
+         // SAFETY: 'wstr' is a static WStr and doesn't require an owner to stay valid
+         unsafe { Self::new_dependent_raw(None, s, interned) }
 diff --git a/core/common/src/tag_utils.rs b/core/common/src/tag_utils.rs
 index 369c5cc3..b75eccd0 100644
 --- a/core/common/src/tag_utils.rs
@@ -36,10 +69,26 @@ index 369c5cc3..b75eccd0 100644
  
  impl Deref for SwfMovie<'_> {
 diff --git a/core/src/avm2.rs b/core/src/avm2.rs
-index b500c9c0..60261412 100644
+index b500c9c0..933a7e81 100644
 --- a/core/src/avm2.rs
 +++ b/core/src/avm2.rs
-@@ -94,7 +94,7 @@ pub use crate::avm2::qname::QName;
+@@ -68,6 +68,7 @@ pub mod script;
+ pub mod specification;
+ mod stack;
+ mod stubs;
++mod trait_table;
+ mod traits;
+ mod value;
+ pub mod vector;
+@@ -80,6 +81,7 @@ pub use crate::avm2::call_stack::CallStack;
+ pub use crate::avm2::class::Class;
+ #[allow(unused)] // For debug_ui
+ pub use crate::avm2::domain::{Domain, DomainPtr};
++pub use crate::avm2::dynamic_map::DynamicKey;
+ pub use crate::avm2::error::Error;
+ pub use crate::avm2::flv::FlvValueAvm2Ext;
+ pub use crate::avm2::function::FunctionArgs;
+@@ -94,7 +96,7 @@ pub use crate::avm2::qname::QName;
  pub use crate::avm2::value::Value;
  
  use self::api_version::ApiVersion;
@@ -48,7 +97,7 @@ index b500c9c0..60261412 100644
  use self::scope::Scope;
  
  const BROADCAST_WHITELIST: [&[u8]; 4] =
-@@ -174,6 +174,9 @@ pub struct Avm2<'gc> {
+@@ -174,6 +176,9 @@ pub struct Avm2<'gc> {
      /// currently present on the display list. This list keeps track of that.
      broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
  
@@ -58,7 +107,7 @@ index b500c9c0..60261412 100644
      alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
      class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
  
-@@ -230,6 +233,7 @@ impl<'gc> Avm2<'gc> {
+@@ -230,6 +235,7 @@ impl<'gc> Avm2<'gc> {
              native_custom_constructor_table: Default::default(),
              native_fast_call_list: Default::default(),
              broadcast_list: Default::default(),
@@ -66,7 +115,7 @@ index b500c9c0..60261412 100644
  
              alias_to_class_map: Default::default(),
              class_to_alias_map: Default::default(),
-@@ -377,6 +381,22 @@ impl<'gc> Avm2<'gc> {
+@@ -377,6 +383,22 @@ impl<'gc> Avm2<'gc> {
          events::dispatch_event(&mut activation, target, event, simulate_dispatch)
      }
  
@@ -89,7 +138,7 @@ index b500c9c0..60261412 100644
      /// Add an object to the broadcast list.
      ///
      /// Each broadcastable event contains its own broadcast list. You must
-@@ -417,6 +437,20 @@ impl<'gc> Avm2<'gc> {
+@@ -417,6 +439,20 @@ impl<'gc> Avm2<'gc> {
          }
      }
  
@@ -110,10 +159,42 @@ index b500c9c0..60261412 100644
      /// Dispatch an event on all objects in the current execution list.
      ///
      /// `on_type` specifies a class or interface constructor whose instances,
+diff --git a/core/src/avm2/array.rs b/core/src/avm2/array.rs
+index c4906ade..4ce87349 100644
+--- a/core/src/avm2/array.rs
++++ b/core/src/avm2/array.rs
+@@ -218,6 +218,18 @@ impl<'gc> ArrayStorage<'gc> {
+         }
+     }
+ 
++    /// Approximate bytes used by the elements.
++    pub fn memory_size(&self) -> usize {
++        match self {
++            ArrayStorage::Dense { storage, .. } => {
++                storage.capacity() * size_of::<Option<Value<'gc>>>()
++            }
++            ArrayStorage::Sparse { storage, .. } => {
++                storage.len() * size_of::<(usize, Value<'gc>)>()
++            }
++        }
++    }
++
+     /// Get the length of the array.
+     pub fn length(&self) -> usize {
+         match &self {
 diff --git a/core/src/avm2/class.rs b/core/src/avm2/class.rs
-index 438da116..41007f4d 100644
+index 438da116..35c1a36a 100644
 --- a/core/src/avm2/class.rs
 +++ b/core/src/avm2/class.rs
+@@ -11,7 +11,7 @@ use crate::avm2::error::{
+ };
+ use crate::avm2::function::FunctionArgs;
+ use crate::avm2::method::{Method, MethodAssociation, NativeMethodImpl};
+-use crate::avm2::object::{ClassObject, Object, scriptobject_allocator};
++use crate::avm2::object::{ClassObject, Object, TObject, scriptobject_allocator};
+ use crate::avm2::script::TranslationUnit;
+ use crate::avm2::traits::{Trait, TraitKind};
+ use crate::avm2::value::Value;
 @@ -101,6 +101,13 @@ enum ClassLink<'gc> {
  #[collect(no_drop)]
  pub struct Class<'gc>(Gc<'gc, ClassData<'gc>>);
@@ -128,8 +209,40 @@ index 438da116..41007f4d 100644
  /// A loaded ABC Class which can be used to construct objects with.
  #[derive(Collect)]
  #[collect(no_drop)]
+@@ -1000,6 +1007,31 @@ impl<'gc> Class<'gc> {
+         *self.0.vtable.get().expect("VTable not yet initialized!")
+     }
+ 
++    pub fn initialized_vtable(self) -> Option<VTable<'gc>> {
++        self.0.vtable.get().copied()
++    }
++
++    /// Approximate bytes used by the class, without its vtable.
++    pub fn memory_size(self) -> usize {
++        size_of::<ClassData<'gc>>()
++            + size_of_val(&*self.0.direct_interfaces)
++            + self
++                .0
++                .all_interfaces
++                .get()
++                .map_or(0, |list| size_of_val(&**list))
++            + self.0.traits.get().map_or(0, |list| size_of_val(&**list))
++    }
++
++    /// The tables used by the class and by its instances, which may be the same.
++    pub fn vtables(self) -> impl Iterator<Item = VTable<'gc>> {
++        let objects = self.class_objects().to_vec();
++        let of_objects = objects
++            .into_iter()
++            .flat_map(|object| [object.instance_vtable(), TObject::vtable(&object)]);
++        self.initialized_vtable().into_iter().chain(of_objects)
++    }
++
+     pub fn dollar_removed_name(self, mc: &Mutation<'gc>) -> QName<'gc> {
+         let name = self.name();
+ 
 diff --git a/core/src/avm2/dynamic_map.rs b/core/src/avm2/dynamic_map.rs
-index 6a0c92a1..e58a65e4 100644
+index 6a0c92a1..14011f7d 100644
 --- a/core/src/avm2/dynamic_map.rs
 +++ b/core/src/avm2/dynamic_map.rs
 @@ -1,4 +1,4 @@
@@ -147,7 +260,19 @@ index 6a0c92a1..e58a65e4 100644
  }
  
  /// A HashMap designed for dynamic properties on an object.
-@@ -146,6 +148,13 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+@@ -84,6 +86,11 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+         self.table.iter().map(|(k, _)| k)
+     }
+ 
++    /// Approximate bytes used by the map.
++    pub fn memory_size(&self) -> usize {
++        self.table.capacity() * 8 / 7 * (size_of::<(K, DynamicProperty<V>)>() + 1)
++    }
++
+     pub fn len(&self) -> usize {
+         self.table.len()
+     }
+@@ -146,6 +153,13 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
          }
      }
  
@@ -162,7 +287,7 @@ index 6a0c92a1..e58a65e4 100644
      // "only meaningful as long as the table is not resized and no entries are
      // added or removed". The current implementation uses tombstones and never
 diff --git a/core/src/avm2/events.rs b/core/src/avm2/events.rs
-index 4c8adc1e..b091082c 100644
+index 4c8adc1e..754622e0 100644
 --- a/core/src/avm2/events.rs
 +++ b/core/src/avm2/events.rs
 @@ -4,13 +4,17 @@ use crate::avm2::Avm2;
@@ -240,7 +365,7 @@ index 4c8adc1e..b091082c 100644
      }
  
      /// Remove an event handler from this dispatch list.
-@@ -242,50 +265,39 @@ impl<'gc> DispatchList<'gc> {
+@@ -242,50 +265,50 @@ impl<'gc> DispatchList<'gc> {
      pub fn remove_event_listener(
          &mut self,
          event: AvmString<'gc>,
@@ -270,12 +395,22 @@ index 4c8adc1e..b091082c 100644
 -                }
 -            }
 -        }
--
--        false
 +    pub fn has_event_listener(&mut self, event: AvmString<'gc>, mc: &Mutation<'gc>) -> bool {
 +        self.remove_dead(event, mc);
 +        self.get_event(event)
 +            .is_some_and(|event_sheaf| event_sheaf.values().any(|set| !set.is_empty()))
++    }
+ 
+-        false
++    /// Every function that this dispatch list keeps in memory, with its event.
++    pub fn strong_listeners(&self) -> impl Iterator<Item = (AvmString<'gc>, FunctionObject<'gc>)> {
++        self.0.iter().flat_map(|(event, event_sheaf)| {
++            let handlers = event_sheaf.values().flatten();
++            handlers.filter_map(|handler| match handler.listener {
++                Listener::Strong(function) => Some((*event, function)),
++                Listener::WeakMethod { .. } => None,
++            })
++        })
      }
  
 -    /// Yield the event handlers on this dispatch list for a given event.
@@ -308,7 +443,7 @@ index 4c8adc1e..b091082c 100644
      }
  }
  
-@@ -300,7 +312,7 @@ impl Default for DispatchList<'_> {
+@@ -300,7 +323,7 @@ impl Default for DispatchList<'_> {
  #[collect(no_drop)]
  struct EventHandler<'gc> {
      /// The event handler to call.
@@ -317,7 +452,7 @@ index 4c8adc1e..b091082c 100644
  
      /// Indicates if this handler should only be called for capturing events
      /// (when `true`), or if it should only be called for bubbling and
-@@ -308,28 +320,75 @@ struct EventHandler<'gc> {
+@@ -308,28 +331,75 @@ struct EventHandler<'gc> {
      use_capture: bool,
  }
  
@@ -409,7 +544,7 @@ index 4c8adc1e..b091082c 100644
      }
  }
  
-@@ -377,10 +436,13 @@ fn dispatch_event_to_target<'gc>(
+@@ -377,10 +447,13 @@ fn dispatch_event_to_target<'gc>(
      let name = evtmut.event_type();
      let use_capture = evtmut.phase() == EventPhase::Capturing;
  
@@ -766,7 +901,7 @@ index 644bc350..7b9ed573 100644
 +    Ok(Value::Undefined)
 +}
 diff --git a/core/src/avm2/method.rs b/core/src/avm2/method.rs
-index 9838a5db..ff95c150 100644
+index 9838a5db..b81dfa01 100644
 --- a/core/src/avm2/method.rs
 +++ b/core/src/avm2/method.rs
 @@ -7,17 +7,18 @@ use crate::avm2::error::{
@@ -865,7 +1000,26 @@ index 9838a5db..ff95c150 100644
                  is_function,
                  is_unchecked: is_function && all_params_unchecked,
              },
-@@ -464,11 +513,36 @@ impl<'gc> Method<'gc> {
+@@ -320,6 +369,18 @@ impl<'gc> Method<'gc> {
+         }
+     }
+ 
++    /// Approximate bytes used by the method, and by the code that was prepared to run it.
++    pub fn memory_size(self) -> (usize, usize) {
++        let info = size_of::<MethodData<'gc>>() + size_of_val(self.signature());
++        let code = match &self.0.method_kind {
++            MethodKind::Bytecode { verified_info } => verified_info.get().map_or(0, |info| {
++                size_of_val(&*info.parsed_code) + size_of_val(&*info.exceptions)
++            }),
++            MethodKind::Native { .. } => 0,
++        };
++        (info, code)
++    }
++
+     /// Resolve the classes used in this method's signature and return type.
+     #[inline(never)]
+     pub fn resolve_info(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
+@@ -464,11 +525,36 @@ impl<'gc> Method<'gc> {
          }
      }
  
@@ -1075,6 +1229,30 @@ index 095b4c03..71fa75d6 100644
      fn get_enumerant_value(
          self,
          index: u32,
+diff --git a/core/src/avm2/object/dispatch_object.rs b/core/src/avm2/object/dispatch_object.rs
+index 3cb0afa7..1ff4fcc6 100644
+--- a/core/src/avm2/object/dispatch_object.rs
++++ b/core/src/avm2/object/dispatch_object.rs
+@@ -8,7 +8,7 @@ use core::fmt;
+ use gc_arena::barrier::unlock;
+ use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::RefLock};
+ use ruffle_common::utils::HasPrefixField;
+-use std::cell::RefMut;
++use std::cell::{Ref, RefMut};
+ 
+ /// Internal representation of dispatch lists as generated by `EventDispatcher`.
+ ///
+@@ -77,6 +77,10 @@ impl<'gc> DispatchObject<'gc> {
+         .into()
+     }
+ 
++    pub fn dispatch(self) -> Ref<'gc, DispatchList<'gc>> {
++        Gc::as_ref(self.0).dispatch.borrow()
++    }
++
+     pub fn dispatch_mut(self, mc: &Mutation<'gc>) -> RefMut<'gc, DispatchList<'gc>> {
+         unlock!(Gc::write(mc, self.0), DispatchObjectData, dispatch).borrow_mut()
+     }
 diff --git a/core/src/avm2/object/script_object.rs b/core/src/avm2/object/script_object.rs
 index 7b5dcc82..2b37770f 100644
 --- a/core/src/avm2/object/script_object.rs
@@ -1103,6 +1281,89 @@ index c9f50d31..83064adc 100644
          let mut sound_data =
              unlock!(Gc::write(context.gc(), self.0), SoundObjectData, sound_data).borrow_mut();
  
+diff --git a/core/src/avm2/property.rs b/core/src/avm2/property.rs
+index 34403555..56e6095e 100644
+--- a/core/src/avm2/property.rs
++++ b/core/src/avm2/property.rs
+@@ -11,7 +11,7 @@ use ruffle_macros::istr;
+ 
+ use super::class::Class;
+ 
+-#[derive(Debug, Collect, Clone, Copy)]
++#[derive(Debug, Collect, Clone, Copy, PartialEq, Eq)]
+ #[collect(no_drop)]
+ pub enum Property {
+     Virtual {
+diff --git a/core/src/avm2/script.rs b/core/src/avm2/script.rs
+index c723bc4d..4d38566f 100644
+--- a/core/src/avm2/script.rs
++++ b/core/src/avm2/script.rs
+@@ -108,6 +108,65 @@ impl<'gc> TranslationUnit<'gc> {
+         Self(Gc::new(mc, this))
+     }
+ 
++    /// The classes that were loaded so far.
++    pub fn loaded_classes(self) -> impl Iterator<Item = Class<'gc>> {
++        let classes = Gc::as_ref(self.0).classes.iter();
++        classes.filter_map(|class| class.get().copied())
++    }
++
++    /// The methods that were loaded so far.
++    pub fn loaded_methods(self) -> impl Iterator<Item = Method<'gc>> {
++        let methods = Gc::as_ref(self.0).methods.iter();
++        methods.filter_map(|method| method.get().copied())
++    }
++
++    /// Approximate bytes used by the file with the code, and by what was already looked up in it.
++    pub fn memory_size(self) -> usize {
++        fn traits(traits: &[swf::avm2::types::Trait]) -> usize {
++            let metadata = traits.iter().map(|t| size_of_val(&*t.metadata));
++            size_of_val(traits) + metadata.sum::<usize>()
++        }
++
++        let abc = &*self.0.abc;
++        let pool = &abc.constant_pool;
++        let sizes = [
++            size_of_val(&*pool.ints) + size_of_val(&*pool.uints) + size_of_val(&*pool.doubles),
++            size_of_val(&*pool.strings) + pool.strings.iter().map(Vec::len).sum::<usize>(),
++            size_of_val(&*pool.namespaces) + size_of_val(&*pool.multinames),
++            size_of_val(&*pool.namespace_sets),
++            pool.namespace_sets
++                .iter()
++                .map(|set| size_of_val(&**set))
++                .sum(),
++            size_of_val(&*abc.methods),
++            abc.methods.iter().map(|m| size_of_val(&*m.params)).sum(),
++            size_of_val(&*abc.metadata),
++            abc.metadata.iter().map(|m| size_of_val(&*m.items)).sum(),
++            size_of_val(&*abc.instances),
++            abc.instances.iter().map(|i| traits(&i.traits)).sum(),
++            size_of_val(&*abc.classes),
++            abc.classes.iter().map(|c| traits(&c.traits)).sum(),
++            size_of_val(&*abc.scripts),
++            abc.scripts.iter().map(|s| traits(&s.traits)).sum(),
++            size_of_val(&*abc.method_bodies),
++            abc.method_bodies
++                .iter()
++                .map(|b| b.code.len() + traits(&b.traits))
++                .sum(),
++            size_of_val(&*self.0.classes) + size_of_val(&*self.0.methods),
++            size_of_val(&*self.0.scripts) + size_of_val(&*self.0.strings),
++            size_of_val(&*self.0.namespaces) + size_of_val(&*self.0.multinames),
++            // Each of these is allocated on its own.
++            self.0
++                .multinames
++                .iter()
++                .filter(|name| name.get().is_some())
++                .count()
++                * size_of::<Multiname<'gc>>(),
++        ];
++        sizes.iter().sum()
++    }
++
+     pub fn load_classes(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
+         // Classes must be loaded in the order they appear in the constant pool,
+         // to ensure that superclasses are loaded before subclasses
 diff --git a/core/src/avm2/specification.rs b/core/src/avm2/specification.rs
 index 3b13a892..3899c7e4 100644
 --- a/core/src/avm2/specification.rs
@@ -1115,20 +1376,543 @@ index 3b13a892..3899c7e4 100644
              };
              if &name != b"constructor" {
                  Self::add_prototype_value(name, value.value, &mut definition.prototype, activation);
+diff --git a/core/src/avm2/trait_table.rs b/core/src/avm2/trait_table.rs
+new file mode 100644
+index 00000000..0905049f
+--- /dev/null
++++ b/core/src/avm2/trait_table.rs
+@@ -0,0 +1,359 @@
++//! The names of everything that the instances of a class have, including what they inherit.
++//!
++//! Most classes add little to what they inherit, and content can have tens of thousands of them. So
++//! only the names that a class changes are its own, and the others are shared with its superclass.
++
++use crate::avm2::property::Property;
++use crate::avm2::{Multiname, Namespace, QName};
++use crate::string::{AvmString, Units, WStr};
++use gc_arena::barrier::unlock;
++use gc_arena::lock::Lock;
++use gc_arena::{Collect, Gc, Mutation};
++use hashbrown::HashTable;
++use smallvec::SmallVec;
++
++/// The traits with the same local name, in the order they are looked at.
++type Bucket<'gc> = SmallVec<[(Namespace<'gc>, Property); 2]>;
++
++/// The first trait whose namespace is accepted.
++fn find_in_bucket<'a, 'gc>(
++    bucket: &'a Bucket<'gc>,
++    matches: impl Fn(&Namespace<'gc>) -> bool,
++) -> Option<&'a Property> {
++    let found = bucket.iter().find(|(ns, _)| matches(ns));
++    found.map(|(_, property)| property)
++}
++
++/// A local name with its hash, which is the slowest part of a lookup: it's done once for both layers.
++#[derive(Clone, Copy)]
++struct Key<'gc> {
++    name: AvmString<'gc>,
++    hash: u64,
++}
++
++impl<'gc> Key<'gc> {
++    fn new(name: AvmString<'gc>) -> Self {
++        let hash = hash(&name);
++        Self { name, hash }
++    }
++
++    /// One of 64 bits. Different names can have the same.
++    fn mark(self) -> u64 {
++        1 << (self.hash >> 32 & 63)
++    }
++}
++
++/// Takes eight characters at a time. Equal strings have the same hash even if only one of them is wide.
++fn hash(name: &WStr) -> u64 {
++    fn add(hash: u64, characters: u64) -> u64 {
++        (hash.rotate_left(5) ^ characters).wrapping_mul(0xf135_7aea_2e62_a9c5)
++    }
++
++    let start = add(0, name.len() as u64);
++    let hash = match name.units() {
++        Units::Bytes(units) => {
++            let (words, rest) = units.as_chunks::<8>();
++            let hash = words
++                .iter()
++                .fold(start, |hash, word| add(hash, u64::from_le_bytes(*word)));
++            let rest = rest
++                .iter()
++                .rev()
++                .fold(0, |all, unit| all << 8 | u64::from(*unit));
++            add(hash, rest)
++        }
++        Units::Wide(units) => {
++            let (words, rest) = units.as_chunks::<8>();
++            let join = |units: &[u16]| {
++                let units = units.iter().rev();
++                units.fold(0, |all, unit| all << 8 | u64::from(*unit & 0xFF))
++            };
++            let hash = words.iter().fold(start, |hash, word| add(hash, join(word)));
++            add(hash, join(rest))
++        }
++    };
++    // The best bits are the highest, and the table uses the lowest as well.
++    hash.rotate_left(26)
++}
++
++#[derive(Clone, Collect)]
++#[collect(no_drop)]
++struct Traits<'gc>(HashTable<(AvmString<'gc>, Bucket<'gc>)>);
++
++impl<'gc> Traits<'gc> {
++    fn new() -> Self {
++        Self(HashTable::new())
++    }
++
++    /// How many local names there are.
++    fn len(&self) -> usize {
++        self.0.len()
++    }
++
++    fn shrink_to_fit(&mut self) {
++        self.0.shrink_to_fit(|(name, _)| hash(name));
++    }
++
++    fn bucket(&self, key: Key<'gc>) -> Option<&Bucket<'gc>> {
++        let found = self.0.find(key.hash, |(name, _)| *name == key.name);
++        found.map(|(_, bucket)| bucket)
++    }
++
++    /// Adds an empty bucket if there is none.
++    fn bucket_mut(&mut self, key: Key<'gc>) -> &mut Bucket<'gc> {
++        let entry = self.0.entry(
++            key.hash,
++            |(name, _)| *name == key.name,
++            |(name, _)| hash(name),
++        );
++        let entry = entry.or_insert_with(|| (key.name, Bucket::new()));
++        &mut entry.into_mut().1
++    }
++
++    fn buckets(&self) -> impl Iterator<Item = (AvmString<'gc>, &Bucket<'gc>)> {
++        self.0.iter().map(|(name, bucket)| (*name, bucket))
++    }
++
++    /// Approximate bytes used by the names.
++    fn memory_size(&self) -> usize {
++        let long = self.0.iter().filter(|(_, bucket)| bucket.spilled());
++        let long = long.map(|(_, b)| b.capacity() * size_of::<(Namespace<'gc>, Property)>());
++        size_of::<Self>() + self.0.allocation_size() + long.sum::<usize>()
++    }
++}
++
++/// A name is looked up in `own` and then in `shared`. If both have it, `own` also has everything that
++/// `shared` has for it.
++#[derive(Clone, Copy, Collect)]
++#[collect(no_drop)]
++struct Layers<'gc> {
++    own: Gc<'gc, Traits<'gc>>,
++    /// The `Key::mark` of every name in `own`: most lookups are of inherited names, and skip it.
++    own_marks: u64,
++    shared: Option<Gc<'gc, Traits<'gc>>>,
++}
++
++impl<'gc> Layers<'gc> {
++    fn new(own: Traits<'gc>, shared: Option<Gc<'gc, Traits<'gc>>>, mc: &Mutation<'gc>) -> Self {
++        let names = own.buckets().map(|(name, _)| Key::new(name));
++        Self {
++            own_marks: names.fold(0, |marks, key| marks | key.mark()),
++            own: Gc::new(mc, own),
++            shared,
++        }
++    }
++
++    fn bucket(self, key: Key<'gc>) -> Option<&'gc Bucket<'gc>> {
++        if self.own_marks & key.mark() != 0
++            && let Some(bucket) = Gc::as_ref(self.own).bucket(key)
++        {
++            return Some(bucket);
++        }
++        Gc::as_ref(self.shared?).bucket(key)
++    }
++}
++
++#[derive(Collect)]
++#[collect(no_drop)]
++struct TraitTableData<'gc> {
++    layers: Lock<Layers<'gc>>,
++}
++
++#[derive(Clone, Copy, Collect)]
++#[collect(no_drop)]
++pub struct TraitTable<'gc>(Gc<'gc, TraitTableData<'gc>>);
++
++impl<'gc> TraitTable<'gc> {
++    pub fn empty(mc: &Mutation<'gc>) -> Self {
++        TraitTableBuilder::new(None, mc).build(None, mc)
++    }
++
++    fn bucket(self, name: AvmString<'gc>) -> Option<&'gc Bucket<'gc>> {
++        self.0.layers.get().bucket(Key::new(name))
++    }
++
++    pub fn get_for_multiname(self, name: &Multiname<'gc>) -> Option<&'gc Property> {
++        if name.has_lazy_component() {
++            unreachable!("Lookup on lazy Multiname should never happen ({:?})", name);
++        }
++        let bucket = self.bucket(name.local_name()?)?;
++        find_in_bucket(bucket, |ns| {
++            name.namespace_set()
++                .iter()
++                .any(|other| ns.matches_ns(*other))
++        })
++    }
++
++    fn buckets(self) -> impl Iterator<Item = (AvmString<'gc>, &'gc Bucket<'gc>)> {
++        let layers = self.0.layers.get();
++        let own = Gc::as_ref(layers.own);
++        let shared = layers.shared.map(Gc::as_ref);
++        let inherited = shared.into_iter().flat_map(|shared| shared.buckets());
++        own.buckets()
++            .chain(inherited.filter(move |(name, _)| own.bucket(Key::new(*name)).is_none()))
++    }
++
++    /// In no particular order.
++    pub fn iter(self) -> impl Iterator<Item = (AvmString<'gc>, Namespace<'gc>, &'gc Property)> {
++        self.buckets()
++            .flat_map(|(name, bucket)| bucket.iter().map(move |(ns, prop)| (name, *ns, prop)))
++    }
++
++    /// Where the names are, and approximately how many bytes they take. Tables may have some in common.
++    pub fn memory(self) -> impl Iterator<Item = (*const (), usize)> {
++        let layers = self.0.layers.get();
++        [Some(layers.own), layers.shared]
++            .into_iter()
++            .flatten()
++            .map(|names| (Gc::as_ptr(names).cast(), names.memory_size()))
++    }
++
++    /// What a subclass starts from. If this table has much of its own, that becomes shared as well, to
++    /// not be copied into every subclass.
++    fn layers_for_subclass(self, mc: &Mutation<'gc>) -> Layers<'gc> {
++        /// Fewer names than this are cheap to copy.
++        const FEW: usize = 8;
++
++        let layers = self.0.layers.get();
++        let own = layers.own.len();
++        let shared = match layers.shared {
++            None => layers.own,
++            Some(shared) if own > FEW && own * 4 > shared.len() => {
++                let mut all = Traits::clone(&shared);
++                for (name, bucket) in layers.own.buckets() {
++                    *all.bucket_mut(Key::new(name)) = bucket.clone();
++                }
++                Gc::new(mc, all)
++            }
++            Some(_) => return layers,
++        };
++        let layers = Layers::new(Traits::new(), Some(shared), mc);
++        unlock!(Gc::write(mc, self.0), TraitTableData, layers).set(layers);
++        layers
++    }
++}
++
++impl PartialEq for TraitTable<'_> {
++    /// Whether every lookup has the same result.
++    fn eq(&self, other: &Self) -> bool {
++        Gc::ptr_eq(self.0, other.0)
++            || self.buckets().count() == other.buckets().count()
++                && self
++                    .buckets()
++                    .all(|(name, bucket)| other.bucket(name).is_some_and(|o| same(bucket, o)))
++    }
++}
++
++fn same<'gc>(a: &Bucket<'gc>, b: &Bucket<'gc>) -> bool {
++    a.len() == b.len()
++        && a.iter()
++            .zip(b)
++            .all(|(a, b)| a.0.exact_version_match(b.0) && a.1 == b.1)
++}
++
++/// A table that is still being filled.
++pub struct TraitTableBuilder<'gc> {
++    own: Traits<'gc>,
++    shared: Option<Gc<'gc, Traits<'gc>>>,
++}
++
++impl<'gc> TraitTableBuilder<'gc> {
++    /// Starts with everything from the superclass.
++    pub fn new(superclass: Option<TraitTable<'gc>>, mc: &Mutation<'gc>) -> Self {
++        match superclass.map(|table| table.layers_for_subclass(mc)) {
++            Some(Layers { own, shared, .. }) => Self {
++                own: Traits::clone(&own),
++                shared,
++            },
++            None => Self {
++                own: Traits::new(),
++                shared: None,
++            },
++        }
++    }
++
++    pub fn get(&self, name: QName<'gc>) -> Option<&Property> {
++        let key = Key::new(name.local_name());
++        let bucket = self.own.bucket(key).or_else(|| self.inherited(key))?;
++        find_in_bucket(bucket, |ns| ns.matches_ns(name.namespace()))
++    }
++
++    fn inherited(&self, key: Key<'gc>) -> Option<&Bucket<'gc>> {
++        self.shared.as_ref()?.bucket(key)
++    }
++
++    /// Makes a shared name an own one, as it's about to change.
++    fn take(&mut self, key: Key<'gc>) {
++        if self.own.bucket(key).is_none()
++            && let Some(bucket) = self.inherited(key).cloned()
++        {
++            *self.own.bucket_mut(key) = bucket;
++        }
++    }
++
++    pub fn get_mut(&mut self, name: QName<'gc>) -> Option<&mut Property> {
++        self.get(name)?;
++        let key = Key::new(name.local_name());
++        self.take(key);
++        let mut bucket = self.own.bucket_mut(key).iter_mut();
++        let found = bucket.find(|(ns, _)| ns.matches_ns(name.namespace()));
++        found.map(|(_, property)| property)
++    }
++
++    pub fn insert(&mut self, name: QName<'gc>, value: Property) {
++        let key = Key::new(name.local_name());
++        // Inserting what already comes first changes nothing, so it can stay shared.
++        if self.own.bucket(key).is_none()
++            && let Some((ns, first)) = self.inherited(key).and_then(|bucket| bucket.first())
++            && ns.exact_version_match(name.namespace())
++            && *first == value
++        {
++            return;
++        }
++        self.take(key);
++        let bucket = self.own.bucket_mut(key);
++        let old = bucket
++            .iter()
++            .position(|(ns, _)| ns.matches_ns(name.namespace()));
++        if let Some(old) = old {
++            bucket.remove(old);
++        }
++        bucket.insert(0, (name.namespace(), value));
++    }
++
++    /// If the result would be the same as `similar`, that is used instead.
++    pub fn build(
++        mut self,
++        similar: Option<TraitTable<'gc>>,
++        mc: &Mutation<'gc>,
++    ) -> TraitTable<'gc> {
++        self.own.shrink_to_fit();
++        let layers = Lock::new(Layers::new(self.own, self.shared, mc));
++        let table = TraitTable(Gc::new(mc, TraitTableData { layers }));
++        match similar {
++            Some(similar) if similar == table => similar,
++            _ => table,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::hash;
++    use crate::string::WStr;
++
++    #[test]
++    fn hash_ignores_how_the_string_is_stored() {
++        for text in ["", "x", "visible", "stageWidth", "getDefinitionByName"] {
++            let wide: Vec<u16> = text.encode_utf16().collect();
++            assert_eq!(
++                hash(WStr::from_units(text.as_bytes())),
++                hash(WStr::from_units(wide.as_slice()))
++            );
++        }
++        assert_ne!(
++            hash(WStr::from_units(b"p1_1")),
++            hash(WStr::from_units(b"p1_2"))
++        );
++    }
++}
 diff --git a/core/src/avm2/vtable.rs b/core/src/avm2/vtable.rs
-index 64e42c5d..739f182e 100644
+index 64e42c5d..e0f15203 100644
 --- a/core/src/avm2/vtable.rs
 +++ b/core/src/avm2/vtable.rs
-@@ -7,7 +7,7 @@ use crate::avm2::property::{Property, PropertyClass};
- use crate::avm2::property_map::PropertyMap;
+@@ -4,10 +4,10 @@ use crate::avm2::metadata::Metadata;
+ use crate::avm2::method::Method;
+ use crate::avm2::object::{ClassObject, FunctionObject};
+ use crate::avm2::property::{Property, PropertyClass};
+-use crate::avm2::property_map::PropertyMap;
  use crate::avm2::scope::ScopeChain;
++use crate::avm2::trait_table::{TraitTable, TraitTableBuilder};
  use crate::avm2::traits::{Trait, TraitKind};
 -use crate::avm2::value::{Value, ValueKey};
 +use crate::avm2::value::Value;
  use crate::avm2::{Class, Multiname, Namespace, QName};
  use crate::context::UpdateContext;
  use crate::string::{AvmString, StringContext};
-@@ -572,18 +572,12 @@ impl<'gc> VTable<'gc> {
+@@ -20,14 +20,14 @@ use std::collections::HashMap;
+ #[collect(no_drop)]
+ pub struct VTable<'gc>(Gc<'gc, VTableData<'gc>>);
+ 
+-#[derive(Collect, Default)]
++#[derive(Collect)]
+ #[collect(no_drop)]
+ struct VTableData<'gc> {
+     scope: Option<ScopeChain<'gc>>,
+ 
+     protected_namespace: Option<Namespace<'gc>>,
+ 
+-    resolved_traits: PropertyMap<'gc, Property>,
++    resolved_traits: TraitTable<'gc>,
+ 
+     /// Use hashmaps for the metadata tables because metadata will rarely be present on traits
+     slot_metadata_table: HashMap<usize, Box<[Metadata<'gc>]>>,
+@@ -72,7 +72,16 @@ impl<'gc> ClassBoundMethod<'gc> {
+ 
+ impl<'gc> VTable<'gc> {
+     pub fn empty(mc: &Mutation<'gc>) -> Self {
+-        VTable(Gc::new(mc, VTableData::default()))
++        let data = VTableData {
++            scope: None,
++            protected_namespace: None,
++            resolved_traits: TraitTable::empty(mc),
++            slot_metadata_table: HashMap::new(),
++            disp_metadata_table: HashMap::new(),
++            slot_table: Box::default(),
++            method_table: Box::default(),
++        };
++        VTable(Gc::new(mc, data))
+     }
+ 
+     /// Builds a new vtable by calculating the flattened list of instance traits
+@@ -89,6 +98,8 @@ impl<'gc> VTable<'gc> {
+             super_class_obj,
+             scope,
+             superclass_vtable,
++            None,
++            mc,
+         )?;
+         Ok(VTable(Gc::new(mc, this)))
+     }
+@@ -101,19 +112,20 @@ impl<'gc> VTable<'gc> {
+         superclass_vtable: Option<Self>,
+         context: &UpdateContext<'gc>,
+     ) -> Result<Self, VTableInitError> {
+-        let mut this = Self::init_vtable(
++        let this = Self::init_vtable(
+             defining_class_def,
+             super_class_obj,
+             scope,
+             superclass_vtable,
++            Some(context),
++            context.gc(),
+         )?;
+-        Self::copy_interface_properties(&mut this, defining_class_def, context);
+ 
+         Ok(VTable(Gc::new(context.gc(), this)))
+     }
+ 
+-    pub fn resolved_traits(self) -> &'gc PropertyMap<'gc, Property> {
+-        &Gc::as_ref(self.0).resolved_traits
++    pub fn resolved_traits(self) -> TraitTable<'gc> {
++        self.0.resolved_traits
+     }
+ 
+     pub fn get_metadata_for_slot(self, slot_id: usize) -> Option<&'gc [Metadata<'gc>]> {
+@@ -183,6 +195,17 @@ impl<'gc> VTable<'gc> {
+         Gc::as_ref(self.0).method_table.get(disp_id)
+     }
+ 
++    pub fn as_ptr(self) -> *const () {
++        Gc::as_ptr(self.0).cast()
++    }
++
++    /// Approximate bytes used by the tables, except for `resolved_traits`.
++    pub fn memory_size(self) -> usize {
++        size_of::<VTableData<'gc>>()
++            + size_of_val(&*self.0.slot_table)
++            + size_of_val(&*self.0.method_table)
++    }
++
+     pub fn slot_count(self) -> usize {
+         self.0.slot_table.len()
+     }
+@@ -218,6 +241,9 @@ impl<'gc> VTable<'gc> {
+         super_class_obj: Option<ClassObject<'gc>>,
+         scope: Option<ScopeChain<'gc>>,
+         superclass_vtable: Option<Self>,
++        // Only needed to copy the properties of the interfaces.
++        context: Option<&UpdateContext<'gc>>,
++        mc: &Mutation<'gc>,
+     ) -> Result<VTableData<'gc>, VTableInitError> {
+         // Let's talk about slot_ids and disp_ids.
+         // Specification is one thing, but reality is another.
+@@ -270,7 +296,8 @@ impl<'gc> VTable<'gc> {
+         // so long-term it's still something we should verify.
+         // (and it's far from the only verification check we lack anyway)
+ 
+-        let mut resolved_traits = PropertyMap::new();
++        let mut resolved_traits =
++            TraitTableBuilder::new(superclass_vtable.map(|vtable| vtable.resolved_traits()), mc);
+         let mut slot_metadata_table = HashMap::new();
+         let mut disp_metadata_table = HashMap::new();
+         let mut slot_table = Vec::new();
+@@ -284,7 +311,6 @@ impl<'gc> VTable<'gc> {
+         let mut force_auto_assign_slots = false;
+ 
+         if let Some(superclass_vtable) = superclass_vtable {
+-            resolved_traits = superclass_vtable.resolved_traits().clone();
+             slot_metadata_table = superclass_vtable.0.slot_metadata_table.clone();
+             disp_metadata_table = superclass_vtable.0.disp_metadata_table.clone();
+             slot_table.extend_from_slice(&superclass_vtable.0.slot_table);
+@@ -522,10 +548,17 @@ impl<'gc> VTable<'gc> {
+             }
+         }
+ 
++        if let Some(context) = context {
++            Self::copy_interface_properties(&mut resolved_traits, defining_class_def, context);
++        }
++        // The objects of a class have the same names as the class itself.
++        let similar = defining_class_def.initialized_vtable();
++        let similar = similar.map(|vtable| vtable.resolved_traits());
++
+         Ok(VTableData {
+             scope,
+             protected_namespace: defining_class_def.protected_namespace(),
+-            resolved_traits,
++            resolved_traits: resolved_traits.build(similar, mc),
+             slot_metadata_table,
+             disp_metadata_table,
+             slot_table: slot_table.into_boxed_slice(),
+@@ -534,7 +567,7 @@ impl<'gc> VTable<'gc> {
+     }
+ 
+     fn copy_interface_properties(
+-        this: &mut VTableData<'gc>,
++        resolved_traits: &mut TraitTableBuilder<'gc>,
+         class: Class<'gc>,
+         context: &UpdateContext<'gc>,
+     ) {
+@@ -548,8 +581,8 @@ impl<'gc> VTable<'gc> {
+                 let interface_name = interface_trait.name();
+                 if !interface_name.namespace().is_public_unnamed() {
+                     let public_name = QName::new(internal_ns, interface_name.local_name());
+-                    if let Some(prop) = this.resolved_traits.get(public_name).copied() {
+-                        this.resolved_traits.insert(interface_name, prop);
++                    if let Some(prop) = resolved_traits.get(public_name).copied() {
++                        resolved_traits.insert(interface_name, prop);
+                     }
+                 }
+             }
+@@ -572,18 +605,12 @@ impl<'gc> VTable<'gc> {
      ) -> FunctionObject<'gc> {
          let full_method = self.get_full_method(disp_id).expect("Valid disp id passed");
  
@@ -1154,7 +1938,7 @@ index 64e42c5d..739f182e 100644
  
      pub fn public_properties(self) -> impl Iterator<Item = (AvmString<'gc>, Property)> {
 diff --git a/core/src/backend/audio.rs b/core/src/backend/audio.rs
-index cd3d0a15..3fb5f55e 100644
+index cd3d0a15..050d80b4 100644
 --- a/core/src/backend/audio.rs
 +++ b/core/src/backend/audio.rs
 @@ -101,6 +101,10 @@ pub trait AudioBackend: Any {
@@ -1168,7 +1952,19 @@ index cd3d0a15..3fb5f55e 100644
      /// Registers MP3 audio from an external source.
      fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError>;
  
-@@ -254,6 +258,10 @@ impl AudioBackend for NullAudioBackend {
+@@ -161,6 +165,11 @@ pub trait AudioBackend: Any {
+     /// This is specifically measured in compressed bytes.
+     fn get_sound_size(&self, sound: SoundHandle) -> Option<u32>;
+ 
++    /// How many sounds are registered, and the bytes used by them.
++    fn sound_memory(&self) -> (usize, usize) {
++        (0, 0)
++    }
++
+     /// Get the sound format that a given sound was added with.
+     fn get_sound_format(&self, sound: SoundHandle) -> Option<&swf::SoundFormat>;
+ 
+@@ -254,6 +263,10 @@ impl AudioBackend for NullAudioBackend {
          }))
      }
  
@@ -1194,7 +1990,7 @@ index 380df739..0f8d0594 100644
  
  /// An audio decoder. Can be used as an `Iterator` to return stereo sample frames.
 diff --git a/core/src/backend/audio/mixer.rs b/core/src/backend/audio/mixer.rs
-index 67eac572..252930b9 100644
+index 67eac572..e8fcc795 100644
 --- a/core/src/backend/audio/mixer.rs
 +++ b/core/src/backend/audio/mixer.rs
 @@ -531,6 +531,11 @@ impl AudioMixer {
@@ -1221,7 +2017,19 @@ index 67eac572..252930b9 100644
          let data = Cursor::new(ArcAsRef(Arc::clone(&sound.data)));
          // Create a stream that decodes and resamples the sound.
          let stream = if sound.skip_sample_frames == 0
-@@ -1074,6 +1082,11 @@ macro_rules! impl_audio_mixer_backend {
+@@ -687,6 +695,11 @@ impl AudioMixer {
+         self.sounds.get(sound).map(|s| s.data.len() as u32)
+     }
+ 
++    pub fn sound_memory(&self) -> (usize, usize) {
++        let bytes = self.sounds.values().map(|sound| sound.data.len());
++        (self.sounds.len(), bytes.sum())
++    }
++
+     pub fn get_sound_format(&self, sound: SoundHandle) -> Option<&swf::SoundFormat> {
+         self.sounds.get(sound).map(|s| &s.format)
+     }
+@@ -1074,6 +1087,11 @@ macro_rules! impl_audio_mixer_backend {
              self.$mixer.register_sound(swf_sound)
          }
  
@@ -1233,6 +2041,18 @@ index 67eac572..252930b9 100644
          #[inline]
          fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
              self.$mixer.register_mp3(data)
+@@ -1131,6 +1149,11 @@ macro_rules! impl_audio_mixer_backend {
+             self.$mixer.get_sound_size(sound)
+         }
+ 
++        #[inline]
++        fn sound_memory(&self) -> (usize, usize) {
++            self.$mixer.sound_memory()
++        }
++
+         #[inline]
+         fn get_sound_format(&self, sound: SoundHandle) -> Option<&swf::SoundFormat> {
+             self.$mixer.get_sound_format(sound)
 diff --git a/core/src/bitmap.rs b/core/src/bitmap.rs
 index be78ffe1..ceeae90d 100644
 --- a/core/src/bitmap.rs
@@ -1244,16 +2064,28 @@ index be78ffe1..ceeae90d 100644
  pub mod turbulence;
  
 diff --git a/core/src/bitmap/bitmap_data.rs b/core/src/bitmap/bitmap_data.rs
-index 851671aa..5882dd76 100644
+index 851671aa..b714a765 100644
 --- a/core/src/bitmap/bitmap_data.rs
 +++ b/core/src/bitmap/bitmap_data.rs
-@@ -1,4 +1,5 @@
+@@ -1,6 +1,8 @@
  use crate::avm2::object::BitmapDataObject;
 +use crate::bitmap::idle_textures::TextureSlot;
  use crate::context::RenderContext;
  use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectWeak, TDisplayObject};
++use crate::heap::PixelMemory;
  use bitflags::bitflags;
-@@ -384,7 +385,7 @@ pub struct BitmapRawData<'gc> {
+ use gc_arena::lock::GcRefLock;
+ use gc_arena::{Collect, Gc, Mutation};
+@@ -369,6 +371,8 @@ pub struct BitmapRawData<'gc> {
+     /// The pixels in the bitmap, stored as a array of pre-multiplied ARGB colour values
+     #[collect(require_static)]
+     pixels: Vec<Color>,
++    #[collect(require_static)]
++    pixel_memory: PixelMemory,
+ 
+     width: u32,
+     height: u32,
+@@ -384,7 +388,7 @@ pub struct BitmapRawData<'gc> {
      /// This is lazily initialized; a value of `None` indicates that
      /// initialization has not yet happened.
      #[collect(require_static)]
@@ -1262,7 +2094,15 @@ index 851671aa..5882dd76 100644
  
      /// The AVM2 side of this `BitmapData`.
      ///
-@@ -429,7 +430,7 @@ mod wrapper {
+@@ -421,6 +425,7 @@ mod wrapper {
+     use crate::avm2::object::BitmapDataObject;
+     use crate::context::RenderContext;
+     use crate::display_object::DisplayObjectWeak;
++    use crate::heap::PixelMemory;
+     use gc_arena::barrier::Write;
+     use gc_arena::lock::GcRefLock;
+     use gc_arena::{Collect, Gc, Mutation};
+@@ -429,7 +434,7 @@ mod wrapper {
      use ruffle_render::commands::CommandHandler;
      use std::cell::Ref;
  
@@ -1271,7 +2111,12 @@ index 851671aa..5882dd76 100644
  
      /// A wrapper type that ensures that we always wait for a pending
      /// GPU -> CPU sync to complete (using `sync_handle`) before accessing
-@@ -481,7 +482,7 @@ mod wrapper {
+@@ -477,11 +482,12 @@ mod wrapper {
+                 mc,
+                 BitmapRawData {
+                     pixels: Vec::new(),
++                    pixel_memory: PixelMemory::new(0),
+                     width: 0,
                      height: 0,
                      transparency: false,
                      disposed: true,
@@ -1280,7 +2125,12 @@ index 851671aa..5882dd76 100644
                      avm2_object: None,
                      display_objects: vec![],
                      dirty_state: DirtyState::Clean,
-@@ -504,7 +505,7 @@ mod wrapper {
+@@ -500,11 +506,12 @@ mod wrapper {
+             let data = self.sync(renderer).borrow();
+             BitmapRawData {
+                 pixels: data.pixels.clone(),
++                pixel_memory: PixelMemory::new(size_of_val(data.pixels.as_slice())),
+                 width: data.width,
                  height: data.height,
                  transparency: data.transparency,
                  disposed: data.disposed,
@@ -1289,7 +2139,7 @@ index 851671aa..5882dd76 100644
                  avm2_object: None,
                  display_objects: vec![],
                  // We have no GPU texture, so there's no need to mark as dirty
-@@ -535,6 +536,7 @@ mod wrapper {
+@@ -535,6 +542,7 @@ mod wrapper {
                          )
                          .expect("Failed to sync BitmapData");
                      write.dirty_state = DirtyState::Clean;
@@ -1297,7 +2147,7 @@ index 851671aa..5882dd76 100644
                      #[cfg(feature = "egui")]
                      write.egui_texture.borrow_mut().take();
                  }
-@@ -724,7 +726,7 @@ impl std::fmt::Debug for BitmapRawData<'_> {
+@@ -724,29 +732,16 @@ impl std::fmt::Debug for BitmapRawData<'_> {
              .field("height", &self.height)
              .field("transparency", &self.transparency)
              .field("disposed", &self.disposed)
@@ -1306,16 +2156,37 @@ index 851671aa..5882dd76 100644
              .finish()
      }
  }
-@@ -740,7 +742,7 @@ impl<'gc> BitmapRawData<'gc> {
-             height,
-             transparency,
-             disposed: false,
+ 
+ impl<'gc> BitmapRawData<'gc> {
+     pub fn new(width: u32, height: u32, transparency: bool, fill_color: u32) -> Self {
+-        Self {
+-            pixels: vec![
+-                Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
+-                width as usize * height as usize
+-            ],
+-            width,
+-            height,
+-            transparency,
+-            disposed: false,
 -            bitmap_handle: None,
-+            texture: TextureSlot::default(),
-             avm2_object: None,
-             display_objects: vec![],
-             dirty_state: DirtyState::Clean,
-@@ -760,7 +762,7 @@ impl<'gc> BitmapRawData<'gc> {
+-            avm2_object: None,
+-            display_objects: vec![],
+-            dirty_state: DirtyState::Clean,
+-            #[cfg(feature = "egui")]
+-            egui_texture: Default::default(),
+-        }
++        let color = Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
++        let pixels = vec![color; width as usize * height as usize];
++        Self::new_with_pixels(width, height, transparency, pixels)
+     }
+ 
+     pub fn new_with_pixels(
+@@ -756,11 +751,12 @@ impl<'gc> BitmapRawData<'gc> {
+         pixels: Vec<Color>,
+     ) -> Self {
+         Self {
++            pixel_memory: PixelMemory::new(size_of_val(pixels.as_slice())),
+             pixels,
              width,
              height,
              transparency,
@@ -1324,16 +2195,17 @@ index 851671aa..5882dd76 100644
              avm2_object: None,
              disposed: false,
              dirty_state: DirtyState::Clean,
-@@ -778,7 +780,7 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -778,7 +774,8 @@ impl<'gc> BitmapRawData<'gc> {
          self.width = 0;
          self.height = 0;
          self.pixels = Vec::new(); // free the CPU pixel buffer
 -        self.bitmap_handle = None;
++        self.pixel_memory = PixelMemory::new(0);
 +        self.texture = TextureSlot::default();
          // There's no longer a handle to update
          self.dirty_state = DirtyState::Clean;
          self.disposed = true;
-@@ -788,8 +790,8 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -788,8 +785,8 @@ impl<'gc> BitmapRawData<'gc> {
          &mut self,
          renderer: &mut dyn RenderBackend,
      ) -> Result<BitmapHandle, ruffle_render::error::Error> {
@@ -1344,7 +2216,7 @@ index 851671aa..5882dd76 100644
          }
  
          let bitmap = Bitmap::new(
-@@ -801,7 +803,8 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -801,7 +798,8 @@ impl<'gc> BitmapRawData<'gc> {
          let bitmap_handle = renderer.register_bitmap(bitmap);
          if let Ok(ref handle) = bitmap_handle {
              self.dirty_state = DirtyState::Clean;
@@ -1354,7 +2226,7 @@ index 851671aa..5882dd76 100644
          }
          bitmap_handle
      }
-@@ -826,6 +829,7 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -826,6 +824,7 @@ impl<'gc> BitmapRawData<'gc> {
          region: PixelRegion,
      ) {
          self.dirty_state = DirtyState::GpuModified(sync_handle, region);
@@ -1558,7 +2430,7 @@ index 8b02cb56..935256a1 100644
      pub root_swf: &'gc mut SwfMovie<'gc>,
  
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index 61b8ae19..bbb27f37 100644
+index 61b8ae19..9ac49f99 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
 @@ -8,6 +8,7 @@ use crate::avm2::{
@@ -1676,6 +2548,33 @@ index 61b8ae19..bbb27f37 100644
      /// This method is called when the parent is removed.
      /// It may be overwritten to inject some implementation-specific behavior.
      fn on_parent_removed(self, _context: &mut UpdateContext<'gc>) {}
+@@ -2917,6 +2950,26 @@ pub trait TDisplayObject<'gc>:
+ 
+ pub enum DisplayObjectPtr {}
+ 
++impl DisplayObject<'_> {
++    /// Approximate bytes used by the object itself, without what it refers to.
++    pub fn memory_size(self) -> usize {
++        match self {
++            Self::Stage(_) => size_of::<stage::StageData<'_>>(),
++            Self::Bitmap(_) => size_of::<bitmap::BitmapGraphicData<'_>>(),
++            Self::Avm1Button(_) => size_of::<avm1_button::Avm1ButtonData<'_>>(),
++            Self::Avm2Button(_) => size_of::<avm2_button::Avm2ButtonData<'_>>(),
++            Self::EditText(_) => size_of::<edit_text::EditTextData<'_>>(),
++            Self::Graphic(_) => size_of::<graphic::GraphicData<'_>>(),
++            Self::MorphShape(_) => size_of::<morph_shape::MorphShapeData<'_>>(),
++            Self::MovieClip(_) => size_of::<movie_clip::MovieClipData<'_>>(),
++            Self::Text(_) => size_of::<text::TextData<'_>>(),
++            Self::TextLine(_) => size_of::<text_line::TextLineData<'_>>(),
++            Self::Video(_) => size_of::<video::VideoData<'_>>(),
++            Self::LoaderDisplay(_) => size_of::<loader_display::LoaderDisplayData<'_>>(),
++        }
++    }
++}
++
+ macro_rules! impl_downcast_methods {
+     ($(
+         $vis:vis fn $fn_name:ident for $variant:ident;
 diff --git a/core/src/display_object/avm2_button.rs b/core/src/display_object/avm2_button.rs
 index 02f3cce0..382bf697 100644
 --- a/core/src/display_object/avm2_button.rs
@@ -1696,7 +2595,7 @@ index 02f3cce0..382bf697 100644
          &self,
          weird_order: bool,
 diff --git a/core/src/display_object/graphic.rs b/core/src/display_object/graphic.rs
-index 63694f87..d4ec6be4 100644
+index 63694f87..cff96df7 100644
 --- a/core/src/display_object/graphic.rs
 +++ b/core/src/display_object/graphic.rs
 @@ -4,6 +4,7 @@ use crate::avm2::{
@@ -1733,7 +2632,33 @@ index 63694f87..d4ec6be4 100644
          };
  
          Graphic(Gc::new(
-@@ -168,6 +173,49 @@ impl<'gc> Graphic<'gc> {
+@@ -111,6 +116,25 @@ impl<'gc> Graphic<'gc> {
+         Self(Gc::new(mc, (*self.0).clone()))
+     }
+ 
++    /// Approximate bytes used by the outlines, which every copy of the graphic shares.
++    pub fn shape_memory_size(self) -> usize {
++        fn styles(styles: &swf::ShapeStyles) -> usize {
++            size_of_val(&*styles.fill_styles) + size_of_val(&*styles.line_styles)
++        }
++
++        let shape = &self.0.shared.get().shape;
++        let changes = shape.shape.iter().filter_map(|record| match record {
++            swf::ShapeRecord::StyleChange(change) => {
++                Some(size_of_val(&**change) + change.new_styles.as_ref().map_or(0, styles))
++            }
++            _ => None,
++        });
++        size_of::<GraphicShared<'gc>>()
++            + styles(&shape.styles)
++            + size_of_val(&*shape.shape)
++            + changes.sum::<usize>()
++    }
++
+     pub fn drawing_mut(&self) -> RefMut<'_, Drawing> {
+         self.0.drawing.get_or_init(Default::default).borrow_mut()
+     }
+@@ -168,6 +192,49 @@ impl<'gc> Graphic<'gc> {
  
          new_handle
      }
@@ -1783,7 +2708,7 @@ index 63694f87..d4ec6be4 100644
  }
  
  impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
-@@ -258,7 +306,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+@@ -258,7 +325,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
              let scale_y = f32::abs(matrix.b + matrix.d);
              let current_scale = ((scale_x * scale_x + scale_y * scale_y) / 2.0).sqrt();
  
@@ -1794,7 +2719,7 @@ index 63694f87..d4ec6be4 100644
  
              context.commands.render_shape(handle, transform)
          }
-@@ -343,4 +393,9 @@ struct GraphicShared<'gc> {
+@@ -343,4 +412,9 @@ struct GraphicShared<'gc> {
  
      #[collect(require_static)]
      scaled_handle: RefCell<TessellationCache>,
@@ -2427,6 +3352,610 @@ index 00000000..d5c3f1fe
 +        assert_eq!(on_screen(200.0), 220.0);
 +    }
 +}
+diff --git a/core/src/font.rs b/core/src/font.rs
+index c2c4a27f..5c333968 100644
+--- a/core/src/font.rs
++++ b/core/src/font.rs
+@@ -5,6 +5,7 @@ mod font_like;
+ mod font_renderer;
+ mod font_set;
+ mod glyph;
++mod smooth;
+ mod text_render_settings;
+ 
+ pub use atlas::{FontAtlas, FontAtlasGlyph, FontAtlases};
+@@ -15,6 +16,8 @@ pub use font_renderer::FontRenderer;
+ pub use font_renderer::FontRendererGlyphSource;
+ pub use font_set::FontSet;
+ pub use glyph::Glyph;
++pub(crate) use smooth::count_frame;
++pub use smooth::set_smooth_text;
+ pub use text_render_settings::TextRenderSettings;
+ 
+ use crate::font::glyph::GlyphRef;
+diff --git a/core/src/font/font_face.rs b/core/src/font/font_face.rs
+index 2717757a..de1991d3 100644
+--- a/core/src/font/font_face.rs
++++ b/core/src/font/font_face.rs
+@@ -1,5 +1,6 @@
+ use crate::drawing::Drawing;
+-use crate::font::{FontMetrics, Glyph};
++use crate::font::smooth::{Outline, SmoothGlyph, new_atlas};
++use crate::font::{FontAtlas, FontMetrics, Glyph};
+ use ruffle_render::shape_utils::{DrawCommand, FillRule};
+ 
+ use std::cell::OnceCell;
+@@ -89,6 +90,7 @@ pub struct FontFace {
+     data: FontFileData,
+     glyphs: Vec<OnceCell<Option<Glyph>>>,
+     font_index: u32,
++    atlas: FontAtlas,
+ 
+     ascender: i32,
+     descender: i32,
+@@ -121,6 +123,7 @@ impl FontFace {
+         Ok(Self {
+             data,
+             font_index,
++            atlas: new_atlas(),
+             glyphs,
+             ascender,
+             descender,
+@@ -167,7 +170,10 @@ impl FontFace {
+                             || drawing.self_bounds(true).width(),
+                             |a| Twips::new(a as i32),
+                         );
+-                        Some(Glyph::from_drawing(character, advance, drawing))
++                        let mut outline = Outline::default();
++                        face.outline_glyph(glyph_id, &mut outline);
++                        let smooth = SmoothGlyph::new(outline, self.scale, self.atlas.clone());
++                        Some(Glyph::from_drawing(character, advance, drawing, smooth))
+                     } else {
+                         let advance = Twips::new(face.glyph_hor_advance(glyph_id)? as i32);
+                         // If we have advance, then this is either an image, SVG or simply missing (ie whitespace)
+diff --git a/core/src/font/glyph.rs b/core/src/font/glyph.rs
+index 1f560e64..cd05090f 100644
+--- a/core/src/font/glyph.rs
++++ b/core/src/font/glyph.rs
+@@ -1,6 +1,7 @@
+ use crate::context::RenderContext;
+ use crate::drawing::Drawing;
+ use crate::font::FontAtlasGlyph;
++use crate::font::smooth::SmoothGlyph;
+ use ruffle_render::backend::null::NullBitmapSource;
+ use ruffle_render::backend::{RenderBackend, ShapeHandle};
+ use ruffle_render::matrix::Matrix;
+@@ -104,6 +105,7 @@ impl GlyphShape {
+ #[derive(Debug, Clone)]
+ pub struct Glyph {
+     shape: GlyphShape,
++    smooth: Option<Box<SmoothGlyph>>,
+     advance: Twips,
+ 
+     // The character this glyph represents.
+@@ -115,6 +117,7 @@ impl Glyph {
+     pub fn empty(character: char) -> Self {
+         Self {
+             shape: GlyphShape::None,
++            smooth: None,
+             advance: Twips::ZERO,
+             character,
+         }
+@@ -123,14 +126,21 @@ impl Glyph {
+     pub fn whitespace(character: char, advance: Twips) -> Self {
+         Self {
+             shape: GlyphShape::None,
++            smooth: None,
+             advance,
+             character,
+         }
+     }
+ 
+-    pub fn from_drawing(character: char, advance: Twips, drawing: Drawing) -> Self {
++    pub fn from_drawing(
++        character: char,
++        advance: Twips,
++        drawing: Drawing,
++        smooth: SmoothGlyph,
++    ) -> Self {
+         Self {
+             shape: GlyphShape::Drawing(Box::new(drawing)),
++            smooth: Some(Box::new(smooth)),
+             advance,
+             character,
+         }
+@@ -140,6 +150,7 @@ impl Glyph {
+         Self {
+             advance: Twips::new(swf_glyph.advance.into()),
+             shape: GlyphShape::Swf(Box::new(RefCell::new(SwfGlyphOrShape::Glyph(swf_glyph)))),
++            smooth: None,
+             character,
+         }
+     }
+@@ -147,6 +158,7 @@ impl Glyph {
+     pub fn from_atlas(character: char, atlas_glyph: FontAtlasGlyph, advance: Twips) -> Self {
+         Self {
+             shape: GlyphShape::AtlasGlyph(atlas_glyph),
++            smooth: None,
+             advance,
+             character,
+         }
+@@ -182,12 +194,21 @@ impl Glyph {
+     }
+ 
+     pub fn renderable(&self, context: &mut RenderContext) -> bool {
+-        self.glyph_render_data(context.renderer).is_some()
++        // Without registering a shape that may not be needed.
++        self.smooth.is_some() || self.glyph_render_data(context.renderer).is_some()
+     }
+ 
+     pub fn render(&self, context: &mut RenderContext) {
+         use ruffle_render::commands::CommandHandler;
+ 
++        if self
++            .smooth
++            .as_ref()
++            .is_some_and(|glyph| glyph.render(context))
++        {
++            return;
++        }
++
+         let Some(render_data) = self.glyph_render_data(context.renderer) else {
+             return;
+         };
+diff --git a/core/src/font/smooth.rs b/core/src/font/smooth.rs
+new file mode 100644
+index 00000000..a6a0b442
+--- /dev/null
++++ b/core/src/font/smooth.rs
+@@ -0,0 +1,447 @@
++//! Draws small text with smooth edges, even when nothing else has them.
++//!
++//! With `StageQuality::Low`, a pixel is either inside of an outline or not. The strokes of small letters
++//! are about as wide as a pixel, so some would come out twice as wide as others, or broken. Here each
++//! letter is drawn once at the size it has on the screen, by how much of each pixel it covers, and
++//! then used as a bitmap.
++
++use crate::context::RenderContext;
++use crate::font::{FontAtlas, FontAtlasGlyph};
++use ruffle_render::bitmap::{Bitmap, BitmapFormat, BitmapSize, PixelSnapping};
++use ruffle_render::commands::CommandHandler;
++use ruffle_render::matrix::Matrix;
++use ruffle_render::transform::Transform;
++use std::cell::RefCell;
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use swf::Twips;
++
++static ENABLED: AtomicBool = AtomicBool::new(false);
++
++/// Whether device fonts are drawn with smooth edges regardless of the quality. Off by default.
++pub fn set_smooth_text(smooth: bool) {
++    ENABLED.store(smooth, Ordering::Relaxed);
++}
++
++static FRAME: AtomicU32 = AtomicU32::new(0);
++
++/// To be called for every frame that is drawn.
++pub fn count_frame() {
++    FRAME.fetch_add(1, Ordering::Relaxed);
++}
++
++/// Where the letters of a font are kept. The texture belongs to the renderer that first draws them.
++pub fn new_atlas() -> FontAtlas {
++    const SIDE: u32 = 512;
++
++    let size = BitmapSize {
++        width: SIDE,
++        height: SIDE,
++    };
++    FontAtlas::new(size, BitmapFormat::Rgba)
++}
++
++/// Letters larger than this look fine as shapes. In pixels, from one line to the next.
++const LARGEST: f32 = 72.0;
++const SMALLEST: f32 = 5.0;
++/// Sizes and positions are rounded to a fraction of a pixel, to use the same bitmap more often.
++const SIZE_STEPS: f32 = 4.0;
++const POSITION_STEPS: f32 = 4.0;
++/// How many sizes and positions to keep of each letter, unless more are in use.
++const KEPT: usize = 12;
++/// How many frames a letter counts as in use for. What was drawn may not have been sent to the GPU yet,
++/// and its place in the atlas can't have something else until then.
++const IN_USE: u32 = 4;
++/// Below 1, pixels that are partly covered count for more. Thin strokes would look faded otherwise.
++const CONTRAST: f32 = 0.7;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Variant {
++    width: u32,
++    height: u32,
++    position: u32,
++}
++
++/// The outline of a letter, as lines. The Y axis points down.
++#[derive(Clone, Debug, Default)]
++pub struct Outline {
++    lines: Vec<[(f32, f32); 2]>,
++    start: (f32, f32),
++    current: (f32, f32),
++}
++
++impl Outline {
++    fn curve(&mut self, point: impl Fn(f32) -> (f32, f32)) {
++        const PARTS: u8 = 6;
++        for part in 1..=PARTS {
++            self.line(point(f32::from(part) / f32::from(PARTS)));
++        }
++    }
++
++    fn line(&mut self, to: (f32, f32)) {
++        self.lines.push([self.current, to]);
++        self.current = to;
++    }
++}
++
++impl ttf_parser::OutlineBuilder for Outline {
++    fn move_to(&mut self, x: f32, y: f32) {
++        self.start = (x, -y);
++        self.current = self.start;
++    }
++
++    fn line_to(&mut self, x: f32, y: f32) {
++        self.line((x, -y));
++    }
++
++    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
++        let (from, y1, y) = (self.current, -y1, -y);
++        self.curve(|t| {
++            let (a, b, c) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t);
++            (a * from.0 + b * x1 + c * x, a * from.1 + b * y1 + c * y)
++        });
++    }
++
++    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
++        let (from, y1, y2, y) = (self.current, -y1, -y2, -y);
++        self.curve(|t| {
++            let s = 1.0 - t;
++            let (a, b, c, d) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
++            (
++                a * from.0 + b * x1 + c * x2 + d * x,
++                a * from.1 + b * y1 + c * y2 + d * y,
++            )
++        });
++    }
++
++    fn close(&mut self) {
++        self.line(self.start);
++    }
++}
++
++/// How much of each pixel an outline covers.
++struct Coverage {
++    width: usize,
++    height: usize,
++    /// Each value is the change from the pixel to its left.
++    changes: Vec<f32>,
++}
++
++impl Coverage {
++    fn new(width: usize, height: usize) -> Self {
++        // A line at the right edge also changes the pixel after it.
++        let changes = vec![0.0; (width + 2) * height];
++        Self {
++            width,
++            height,
++            changes,
++        }
++    }
++
++    fn add_line(&mut self, [from, to]: [(f32, f32); 2]) {
++        if from.1 == to.1 {
++            return;
++        }
++        let (direction, top, bottom) = if from.1 < to.1 {
++            (1.0, from, to)
++        } else {
++            (-1.0, to, from)
++        };
++        let slope = (bottom.0 - top.0) / (bottom.1 - top.1);
++        let last_row = (bottom.1.ceil().max(0.0) as usize).min(self.height);
++        for row in top.1.max(0.0) as usize..last_row {
++            let y0 = top.1.max(row as f32);
++            let y1 = bottom.1.min((row + 1) as f32);
++            if y1 <= y0 {
++                continue;
++            }
++            let limit = self.width as f32;
++            let x0 = (top.0 + (y0 - top.1) * slope).clamp(0.0, limit);
++            let x1 = (top.0 + (y1 - top.1) * slope).clamp(0.0, limit);
++            let (left, right) = if x0 < x1 { (x0, x1) } else { (x1, x0) };
++            let covered = direction * (y1 - y0);
++            let changes = &mut self.changes[row * (self.width + 2)..][..self.width + 2];
++
++            // Everything to the right of the line is covered; of the pixels it goes through, a part is.
++            let first = left as usize;
++            if right <= (first + 1) as f32 {
++                let part = 1.0 - ((left + right) / 2.0 - first as f32);
++                changes[first] += covered * part;
++                changes[first + 1] += covered * (1.0 - part);
++                continue;
++            }
++            let area = |x: f32| {
++                // Of the pixels to the left of `x`, how much the line leaves covered.
++                let x = x.clamp(left, right);
++                (x - left) * (x - left) / (2.0 * (right - left))
++            };
++            let mut before = 0.0;
++            for column in first..=(right as usize).min(self.width) {
++                let end = (column + 1) as f32;
++                let mut total = area(end) - area(column as f32);
++                if end > right {
++                    total += end - right;
++                }
++                changes[column] += covered * (total - before);
++                before = total;
++            }
++            let after = (right as usize).min(self.width) + 1;
++            changes[after] += covered * (1.0 - before);
++        }
++    }
++
++    fn into_bitmap(self) -> Bitmap<'static> {
++        let mut pixels = Vec::with_capacity(self.width * self.height * 4);
++        for row in self.changes.chunks_exact(self.width + 2) {
++            let mut covered = 0.0;
++            for change in &row[..self.width] {
++                covered += change;
++                let alpha = f32::abs(covered).min(1.0).powf(CONTRAST);
++                // White, with the alpha multiplied in.
++                pixels.extend([(alpha * 255.0 + 0.5) as u8; 4]);
++            }
++        }
++        Bitmap::new(
++            self.width as u32,
++            self.height as u32,
++            BitmapFormat::Rgba,
++            pixels,
++        )
++    }
++}
++
++/// A letter that can be drawn at any size.
++#[derive(Clone, Debug)]
++pub struct SmoothGlyph {
++    outline: Outline,
++    /// The units of the outline in the height of a line.
++    scale: f32,
++    atlas: FontAtlas,
++    /// With the frame each was last used in. The last ones used are at the end.
++    variants: RefCell<Vec<(Variant, FontAtlasGlyph, u32)>>,
++}
++
++impl SmoothGlyph {
++    pub fn new(outline: Outline, scale: f32, atlas: FontAtlas) -> Self {
++        Self {
++            outline,
++            scale,
++            atlas,
++            variants: RefCell::default(),
++        }
++    }
++
++    /// Whether the letter was drawn. If not, it has to be drawn as a shape.
++    pub fn render(&self, context: &mut RenderContext) -> bool {
++        // Masks only look at the shape.
++        if !ENABLED.load(Ordering::Relaxed) || context.commands.drawing_mask() {
++            return false;
++        }
++        let transform = context.transform_stack.transform();
++        let Some((variant, x, y)) = self.variant(&transform) else {
++            return false;
++        };
++        let glyph = self.glyph(variant);
++        let Some(handle) = glyph.atlas_handle(context.renderer) else {
++            return false;
++        };
++        let matrix = Matrix::translate(x + glyph.tx(), y + glyph.ty());
++        context.commands.render_bitmap(
++            handle,
++            Transform {
++                matrix,
++                ..transform
++            },
++            false,
++            PixelSnapping::Never,
++            glyph.atlas_region(),
++        );
++        true
++    }
++
++    /// Which bitmap to use, and the pixel to draw it at.
++    fn variant(&self, transform: &Transform) -> Option<(Variant, Twips, Twips)> {
++        let matrix = &transform.matrix;
++        if matrix.b != 0.0 || matrix.c != 0.0 || transform.perspective_projection.is_some() {
++            return None;
++        }
++        let size = |scale: f32| {
++            let pixels = scale * self.scale / Twips::TWIPS_PER_PIXEL as f32;
++            let fits = (SMALLEST..=LARGEST).contains(&pixels);
++            fits.then_some((pixels * SIZE_STEPS).round() as u32)
++        };
++        let (width, height) = (size(matrix.a)?, size(matrix.d)?);
++        let x = (matrix.tx.to_pixels() as f32 * POSITION_STEPS).round() as i32;
++        let steps = POSITION_STEPS as i32;
++        let variant = Variant {
++            width,
++            height,
++            position: x.rem_euclid(steps) as u32,
++        };
++        Some((
++            variant,
++            Twips::from_pixels(f64::from(x.div_euclid(steps))),
++            // Horizontal strokes are the sharpest when every letter is on the same pixel.
++            Twips::from_pixels(matrix.ty.to_pixels().round()),
++        ))
++    }
++
++    fn glyph(&self, variant: Variant) -> FontAtlasGlyph {
++        let frame = FRAME.load(Ordering::Relaxed);
++        let mut variants = self.variants.borrow_mut();
++        let found = variants.iter().rposition(|(other, ..)| *other == variant);
++        let glyph = match found {
++            Some(index) => variants.remove(index).1,
++            None => {
++                while variants.len() >= KEPT && frame.wrapping_sub(variants[0].2) >= IN_USE {
++                    variants.remove(0);
++                }
++                self.draw(variant)
++            }
++        };
++        variants.push((variant, glyph.clone(), frame));
++        glyph
++    }
++
++    fn draw(&self, variant: Variant) -> FontAtlasGlyph {
++        let scale = |size: u32| size as f32 / SIZE_STEPS / self.scale;
++        let (scale_x, scale_y) = (scale(variant.width), scale(variant.height));
++        let offset = variant.position as f32 / POSITION_STEPS;
++        let place = |(x, y): (f32, f32)| (x * scale_x + offset, y * scale_y);
++        let lines: Vec<_> = self
++            .outline
++            .lines
++            .iter()
++            .map(|line| line.map(place))
++            .collect();
++
++        let points = lines.iter().flatten();
++        let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
++        for (x, y) in points {
++            (left, right) = (left.min(*x), right.max(*x));
++            (top, bottom) = (top.min(*y), bottom.max(*y));
++        }
++        if lines.is_empty() {
++            (left, top, right, bottom) = (0.0, 0.0, 1.0, 1.0);
++        }
++        let (left, top) = (left.floor(), top.floor());
++        let width = (right.ceil() - left).max(1.0) as usize;
++        let height = (bottom.ceil() - top).max(1.0) as usize;
++        let mut coverage = Coverage::new(width, height);
++        for line in lines {
++            coverage.add_line(line.map(|(x, y)| (x - left, y - top)));
++        }
++        let (tx, ty) = (
++            Twips::from_pixels(left.into()),
++            Twips::from_pixels(top.into()),
++        );
++        self.atlas.new_glyph(coverage.into_bitmap(), tx, ty)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use ttf_parser::OutlineBuilder;
++
++    fn alphas(coverage: Coverage) -> Vec<f32> {
++        let mut result = Vec::new();
++        for row in coverage.changes.chunks_exact(coverage.width + 2) {
++            let mut covered = 0.0;
++            for change in &row[..coverage.width] {
++                covered += change;
++                result.push((covered.abs() * 1000.0).round() / 1000.0);
++            }
++        }
++        result
++    }
++
++    fn cover(width: usize, height: usize, points: &[(f32, f32)]) -> Vec<f32> {
++        let mut coverage = Coverage::new(width, height);
++        for (i, from) in points.iter().enumerate() {
++            coverage.add_line([*from, points[(i + 1) % points.len()]]);
++        }
++        alphas(coverage)
++    }
++
++    #[test]
++    fn pixels_have_the_part_that_is_covered() {
++        let square = [(0.5, 0.0), (2.25, 0.0), (2.25, 1.5), (0.5, 1.5)];
++        assert_eq!(cover(3, 2, &square), [0.5, 1.0, 0.25, 0.25, 0.5, 0.125]);
++        // The same in the other direction, and touching the right edge.
++        assert_eq!(
++            cover(2, 1, &[(0.0, 1.0), (2.0, 1.0), (2.0, 0.0), (0.0, 0.0)]),
++            [1.0, 1.0]
++        );
++    }
++
++    #[test]
++    fn slanted_lines_cover_the_same_area_as_the_outline() {
++        let triangle = [(0.3, 0.2), (6.9, 3.1), (1.4, 4.8)];
++        let cross = |a: (f32, f32), b: (f32, f32)| a.0 * b.1 - b.0 * a.1;
++        let area = (cross(triangle[0], triangle[1])
++            + cross(triangle[1], triangle[2])
++            + cross(triangle[2], triangle[0]))
++        .abs()
++            / 2.0;
++        let covered = cover(7, 5, &triangle);
++        assert!(
++            (covered.iter().sum::<f32>() - area).abs() < 0.02,
++            "{covered:?}"
++        );
++        assert!(
++            covered.iter().all(|part| (0.0..=1.0).contains(part)),
++            "{covered:?}"
++        );
++    }
++
++    #[test]
++    fn letters_in_use_keep_their_place() {
++        let mut outline = Outline::default();
++        outline.move_to(0.0, 0.0);
++        outline.line_to(10.0, 0.0);
++        outline.line_to(10.0, 10.0);
++        outline.close();
++        let glyph = SmoothGlyph::new(outline, 10.0, new_atlas());
++        let variant = |width| Variant {
++            width,
++            height: 40,
++            position: 0,
++        };
++        let sizes = 40..40 + 2 * KEPT as u32;
++        let regions: Vec<_> = sizes
++            .clone()
++            .map(|size| glyph.glyph(variant(size)).atlas_region())
++            .collect();
++        for (size, region) in sizes.zip(&regions) {
++            assert_eq!(glyph.glyph(variant(size)).atlas_region(), *region);
++        }
++        for _ in 0..IN_USE {
++            count_frame();
++        }
++        glyph.glyph(variant(39));
++        assert_eq!(glyph.variants.borrow().len(), KEPT);
++    }
++
++    #[test]
++    fn holes_are_empty() {
++        let mut outline = Outline::default();
++        for (from, to, back) in [(0.0, 6.0, false), (2.0, 4.0, true)] {
++            let mut points = [(from, from), (to, from), (to, to), (from, to)];
++            if back {
++                points.reverse();
++            }
++            outline.move_to(points[0].0, -points[0].1);
++            for (x, y) in &points[1..] {
++                outline.line_to(*x, -*y);
++            }
++            outline.close();
++        }
++        let mut coverage = Coverage::new(6, 6);
++        for line in outline.lines {
++            coverage.add_line(line);
++        }
++        let alphas = alphas(coverage);
++        assert_eq!(alphas.iter().sum::<f32>(), 32.0);
++        assert_eq!(alphas[2 * 6 + 2], 0.0);
++    }
++}
 diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
 index 560f0c77..79f04f96 100644
 --- a/core/src/frame_lifecycle.rs
@@ -2467,10 +3996,10 @@ index 560f0c77..79f04f96 100644
  /// Broadcast a `frameConstructed` event to all `DisplayObject`s.
 diff --git a/core/src/heap.rs b/core/src/heap.rs
 new file mode 100644
-index 00000000..1a39a6af
+index 00000000..eb3f6a05
 --- /dev/null
 +++ b/core/src/heap.rs
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,158 @@
 +//! Counts the bytes currently allocated, so the player can tell when garbage piles up.
 +//!
 +//! The size of the WebAssembly memory is no substitute: it never shrinks, so garbage that refills
@@ -2574,6 +4103,31 @@ index 00000000..1a39a6af
 +    }
 +}
 +
++static PIXELS: AtomicUsize = AtomicUsize::new(0);
++
++/// Accounts for the pixels that a `BitmapData` keeps in regular memory, for as long as this value
++/// exists. `live_bytes` has them as well.
++#[derive(Debug)]
++pub struct PixelMemory(usize);
++
++impl PixelMemory {
++    pub fn new(bytes: usize) -> Self {
++        PIXELS.fetch_add(bytes, Ordering::Relaxed);
++        Self(bytes)
++    }
++}
++
++impl Drop for PixelMemory {
++    fn drop(&mut self) {
++        PIXELS.fetch_sub(self.0, Ordering::Relaxed);
++    }
++}
++
++/// Bytes used by the pixels of every `BitmapData`, including those waiting to be collected.
++pub fn pixel_bytes() -> usize {
++    PIXELS.load(Ordering::Relaxed)
++}
++
 +/// Approximate bytes used by the textures of bitmaps.
 +pub fn texture_bytes() -> usize {
 +    TEXTURES.load(Ordering::Relaxed)
@@ -2605,7 +4159,7 @@ index 00000000..1a39a6af
 +    CACHES.load(Ordering::Relaxed)
 +}
 diff --git a/core/src/lib.rs b/core/src/lib.rs
-index 25758f83..c4917ada 100644
+index 25758f83..85c765f0 100644
 --- a/core/src/lib.rs
 +++ b/core/src/lib.rs
 @@ -28,6 +28,7 @@ pub mod focus_tracker;
@@ -2624,12 +4178,14 @@ index 25758f83..c4917ada 100644
  mod streams;
  pub mod string;
  mod system_properties;
-@@ -62,6 +64,8 @@ pub use context_menu::ContextMenuItem;
+@@ -62,6 +64,10 @@ pub use context_menu::ContextMenuItem;
  pub use events::PlayerEvent;
  pub use indexmap;
  pub use loader::LoadBehavior;
 +pub use player::forgotten_assets::{AssetCache, AssetQueue, AssetUser, DroppedAssets};
 +pub use player::held_objects::{Argument, HeldObject};
++pub use player::loader_holders::{HeldLoaders, LoaderHolders};
++pub use player::memory_survey::{ClassUsage, MemorySurvey, Usage};
  pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack, TickMode};
  pub use ruffle_common::duration::FloatDuration;
  pub use ruffle_render::backend::ViewportDimensions;
@@ -2906,10 +4462,25 @@ index 8954fb23..42fa9f9e 100644
      pub fn default_font(
          &mut self,
 diff --git a/core/src/loader.rs b/core/src/loader.rs
-index bb2c6afa..4c48bda0 100644
+index bb2c6afa..64fd9e47 100644
 --- a/core/src/loader.rs
 +++ b/core/src/loader.rs
-@@ -495,9 +495,15 @@ impl<'gc> LoadManager<'gc> {
+@@ -246,6 +246,14 @@ impl<'gc> LoadManager<'gc> {
+         handle
+     }
+ 
++    /// The `LoaderInfo` of everything that AVM2 content is loading.
++    pub fn avm2_loader_infos(&self) -> impl Iterator<Item = LoaderInfoObject<'gc>> {
++        self.0.values().filter_map(|loader| match loader.vm_data {
++            MovieLoaderVMData::Avm2 { loader_info, .. } => Some(loader_info),
++            MovieLoaderVMData::Avm1 { .. } => None,
++        })
++    }
++
+     /// Remove a completed loader.
+     /// This is used to remove a loader after the loading or unloading process has completed.
+     pub fn remove_loader(&mut self, handle: LoaderHandle) {
+@@ -495,9 +503,15 @@ impl<'gc> LoadManager<'gc> {
          }
          let handles: Vec<_> = context.load_manager.0.iter().map(|(h, _)| h).collect();
          for handle in handles {
@@ -2928,7 +4499,7 @@ index bb2c6afa..4c48bda0 100644
              {
                  context.load_manager.remove_loader(handle)
              }
-@@ -2248,6 +2254,25 @@ impl<'gc> MovieLoader<'gc> {
+@@ -2248,6 +2262,25 @@ impl<'gc> MovieLoader<'gc> {
          Ok(())
      }
  
@@ -3266,17 +4837,19 @@ index 432b31c3..57573746 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..b9ed26ae 100644
+index 2ff44500..3d41074c 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
-@@ -1,3 +1,6 @@
+@@ -1,3 +1,8 @@
 +pub mod forgotten_assets;
 +pub mod held_objects;
++pub mod loader_holders;
++pub mod memory_survey;
 +
  use crate::DEFAULT_PLAYER_VERSION;
  use crate::avm_rng::AvmRng;
  use crate::avm1::Attribute;
-@@ -7,7 +10,8 @@ use crate::avm1::Value;
+@@ -7,7 +12,8 @@ use crate::avm1::Value;
  use crate::avm1::{Activation, ActivationIdentifier};
  use crate::avm2::object::EventObject as Avm2EventObject;
  use crate::avm2::{
@@ -3286,7 +4859,7 @@ index 2ff44500..b9ed26ae 100644
  };
  use crate::backend::navigator::ErrorResponse;
  use crate::backend::navigator::FetchReason;
-@@ -31,9 +35,9 @@ use crate::context_menu::{
+@@ -31,9 +37,9 @@ use crate::context_menu::{
  };
  use crate::display_object::Avm2MousePick;
  use crate::display_object::{
@@ -3299,7 +4872,7 @@ index 2ff44500..b9ed26ae 100644
  };
  use crate::events::GamepadButton;
  use crate::events::PlayerNotification;
-@@ -78,6 +82,7 @@ use std::fmt;
+@@ -78,6 +84,7 @@ use std::fmt;
  use std::ops::{Deref, DerefMut};
  use std::rc::{Rc, Weak as RcWeak};
  use std::str::FromStr;
@@ -3307,7 +4880,7 @@ index 2ff44500..b9ed26ae 100644
  use std::sync::{Arc, Mutex, Weak};
  use std::time::Duration;
  use swf::{Color, Point, Rectangle, Twips};
-@@ -339,6 +344,21 @@ pub struct Player {
+@@ -339,6 +346,21 @@ pub struct Player {
  
      run_state: RunState,
      needs_render: bool,
@@ -3329,7 +4902,15 @@ index 2ff44500..b9ed26ae 100644
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2332,6 +2352,7 @@ impl Player {
+@@ -2059,6 +2081,7 @@ impl Player {
+ 
+     #[instrument(name = "render", level = "debug", skip_all)]
+     fn render_impl<const DRAW_FRAME: bool>(&mut self) {
++        crate::font::count_frame();
+         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
+ 
+         if invalidated {
+@@ -2332,6 +2355,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -3337,7 +4918,7 @@ index 2ff44500..b9ed26ae 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2443,533 @@ impl Player {
+@@ -2422,11 +2446,533 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -3872,7 +5453,7 @@ index 2ff44500..b9ed26ae 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3670,18 @@ impl PlayerBuilder {
+@@ -3127,6 +3673,18 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -3891,7 +5472,7 @@ index 2ff44500..b9ed26ae 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3934,1017 @@ mod frame_pacing_tests {
+@@ -3379,3 +3937,1017 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -5295,6 +6876,751 @@ index 00000000..e42921ab
 +        })
 +    }
 +}
+diff --git a/core/src/player/loader_holders.rs b/core/src/player/loader_holders.rs
+new file mode 100644
+index 00000000..4a4f892e
+--- /dev/null
++++ b/core/src/player/loader_holders.rs
+@@ -0,0 +1,436 @@
++//! To find out why loaded files stay in memory: looks for what keeps each `Loader` that isn't on the
++//! stage from being collected.
++
++use super::Player;
++use crate::avm2::object::{FunctionObject, LoaderInfoObject, Object, TObject as _};
++use crate::avm2::property::Property;
++use crate::avm2::{Domain, Value};
++use crate::context::UpdateContext;
++use crate::display_object::{DisplayObject, TDisplayObject as _, TDisplayObjectContainer as _};
++use crate::string::AvmString;
++use fnv::FnvHashMap;
++use gc_arena::Mutation;
++use std::collections::HashMap;
++use std::time::Duration;
++use web_time::Instant;
++
++/// What was found by [`Player::loader_holders`].
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct LoaderHolders {
++    /// How many loaders without a parent there are.
++    pub loaders: usize,
++
++    /// Those that nothing seems to hold: they are about to be collected, or are held by something
++    /// that isn't looked at, or the search ended too early.
++    pub unexplained: usize,
++
++    /// How many objects were looked at.
++    pub visited: usize,
++
++    /// Whether the search got to everything it could, or found all of the loaders.
++    pub complete: bool,
++
++    /// The other loaders by what holds them, starting with the most common.
++    pub groups: Vec<HeldLoaders>,
++}
++
++/// Loaders that are held in the same way.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct HeldLoaders {
++    /// The shortest way from something that is never collected to the loader. There may be others.
++    pub path: String,
++    pub count: usize,
++
++    /// The size of the loaded files.
++    pub bytes: usize,
++
++    /// Where the files are from, and how many of each, starting with the most common.
++    pub files: Vec<(String, usize)>,
++}
++
++/// How an object was reached from the previous one.
++#[derive(Clone, Copy)]
++pub(super) enum Step<'gc> {
++    /// Never collected. The text says what it is.
++    Root(&'static str),
++    Slot(usize),
++    Key(AvmString<'gc>),
++    Element,
++    Listener(AvmString<'gc>),
++    /// The object of a bound method.
++    Receiver,
++    /// A variable that a function can see.
++    Scope,
++    Child,
++    Content,
++    LoaderInfo,
++    Loader,
++    Target,
++    /// Something defined in an `ApplicationDomain`.
++    Domain,
++}
++
++pub(super) struct Node<'gc> {
++    pub(super) object: Object<'gc>,
++    parent: u32,
++    step: Step<'gc>,
++}
++
++#[derive(Default)]
++pub(super) struct Search<'gc> {
++    pub(super) nodes: Vec<Node<'gc>>,
++    /// The index in `nodes` of each object, by address.
++    indices: FnvHashMap<usize, u32>,
++}
++
++impl<'gc> Search<'gc> {
++    fn add(&mut self, parent: usize, step: Step<'gc>, object: Object<'gc>) {
++        let next = self.nodes.len() as u32;
++        self.indices.entry(address(object)).or_insert_with(|| {
++            self.nodes.push(Node {
++                object,
++                parent: parent as u32,
++                step,
++            });
++            next
++        });
++    }
++
++    fn add_value(&mut self, parent: usize, step: Step<'gc>, value: Value<'gc>) {
++        if let Value::Object(object) = value {
++            self.add(parent, step, object);
++        }
++    }
++
++    fn add_display(&mut self, parent: usize, step: Step<'gc>, object: DisplayObject<'gc>) {
++        if let Some(object) = object.object2() {
++            self.add(parent, step, object.into());
++        }
++    }
++
++    fn add_domain(&mut self, parent: usize, step: Step<'gc>, domain: Domain<'gc>) {
++        for (_, _, script) in domain.defs().iter() {
++            // Not `Script::globals`, which would run it.
++            self.add(parent, step, script.init().1);
++        }
++    }
++
++    pub(super) fn add_roots(&mut self, context: &UpdateContext<'gc>) {
++        self.add_display(0, Step::Root("stage"), context.stage.into());
++        let movies = context.library.known_movies();
++        let domains = movies
++            .filter_map(|movie| context.library.library_for_movie(movie)?.try_avm2_domain())
++            .chain([
++                context.avm2.stage_domain(),
++                context.avm2.playerglobals_domain(),
++            ]);
++        for domain in domains {
++            self.add_domain(0, Step::Root("static"), domain);
++        }
++        for function in context.timers.avm2_callbacks() {
++            self.add(0, Step::Root("timer"), function.into());
++        }
++        for loader_info in context.load_manager.avm2_loader_infos() {
++            self.add(0, Step::Root("loading"), loader_info.into());
++        }
++    }
++
++    /// Adds everything that the object at `index` keeps in memory.
++    pub(super) fn follow(&mut self, index: usize) {
++        let object = self.nodes[index].object;
++        let base = object.base();
++        for slot in 0..object.vtable().slot_count() {
++            self.add_value(index, Step::Slot(slot), base.get_slot(slot));
++        }
++        for (key, property) in base.values().iter() {
++            use crate::avm2::DynamicKey;
++
++            let step = match key {
++                DynamicKey::String(name) => Step::Key(*name),
++                DynamicKey::Object(key) => {
++                    self.add(index, Step::Element, *key);
++                    Step::Element
++                }
++                DynamicKey::Uint(_) | DynamicKey::WeakObject(_) => Step::Element,
++            };
++            self.add_value(index, step, property.value);
++        }
++
++        if let Some(array) = object.as_array_storage() {
++            for value in array.iter().flatten() {
++                self.add_value(index, Step::Element, value);
++            }
++        } else if let Some(vector) = object.as_vector_storage() {
++            for value in vector.iter() {
++                self.add_value(index, Step::Element, value);
++            }
++        } else if let Some(dispatch) = object.as_dispatch_object() {
++            for (event, function) in dispatch.dispatch().strong_listeners() {
++                self.add(index, Step::Listener(event), function.into());
++            }
++        } else if let Some(function) = object.as_function_object() {
++            let bound = function.executable();
++            if let Some(receiver) = bound.bound_object() {
++                self.add(index, Step::Receiver, receiver);
++            }
++            let (_, scopes, _) = bound.binding();
++            for scope in (0..).map_while(|i| scopes.get(i)) {
++                self.add_value(index, Step::Scope, scope.values());
++            }
++        } else if let Some(info) = object.as_loader_info_object() {
++            if let Some(loader) = info.loader() {
++                self.add(index, Step::Loader, loader.into());
++            }
++            self.add(index, Step::LoaderInfo, info.shared_events());
++            if let Some(content) = content(info) {
++                self.add_display(index, Step::Content, content);
++            }
++        } else if let Some(display) = object.as_display_object() {
++            if let Some(info) = display.loader_info() {
++                self.add(index, Step::LoaderInfo, info.into());
++            }
++            if let Some(container) = display.as_container() {
++                for child in container.iter_render_list() {
++                    self.add_display(index, Step::Child, child);
++                }
++            }
++        } else if let Some(event) = object.as_event() {
++            for target in [event.target(), event.current_target()] {
++                if let Some(target) = target {
++                    self.add(index, Step::Target, target);
++                }
++            }
++        } else if let Some(domain) = object.as_application_domain() {
++            self.add_domain(index, Step::Domain, domain);
++        }
++    }
++
++    /// Like `static > Cache.files[sound/] > File.loader`: each part has the class of an object and
++    /// how it holds the next one.
++    fn path(&self, index: usize, mc: &Mutation<'gc>) -> String {
++        /// Of a longer path, the parts in the middle are left out.
++        const START: usize = 2;
++        const END: usize = 4;
++
++        let mut steps = Vec::new();
++        let mut index = index;
++        let root = loop {
++            let node = &self.nodes[index];
++            if let Step::Root(root) = node.step {
++                break root;
++            }
++            steps.push((self.nodes[node.parent as usize].object, node.step));
++            index = node.parent as usize;
++        };
++
++        let mut parts = vec![root.to_string()];
++        for (holder, step) in steps.into_iter().rev() {
++            let (suffix, continues) = match step {
++                Step::Root(_) => unreachable!("The root is where the path ends"),
++                Step::Slot(slot) => {
++                    // These say nothing: the class and the listener come next.
++                    if is_class(holder, slot) || is_dispatch_list(holder, slot) {
++                        continue;
++                    }
++                    (format!(".{}", slot_name(holder, slot)), false)
++                }
++                Step::Key(key) => (format!("[{}]", folder(&key.to_utf8_lossy())), true),
++                Step::Element => ("[]".to_string(), true),
++                Step::Listener(event) => (format!(" on {event}"), true),
++                Step::Receiver => {
++                    let method = holder.as_function_object().and_then(method_name);
++                    (format!(" {}()", method.unwrap_or_default()), true)
++                }
++                Step::Scope => (" closure".to_string(), true),
++                Step::Child => (".child".to_string(), false),
++                Step::Content => (".content".to_string(), false),
++                Step::LoaderInfo => (".loaderInfo".to_string(), false),
++                Step::Loader => (".loader".to_string(), false),
++                Step::Target => (".target".to_string(), false),
++                Step::Domain => (".domain".to_string(), false),
++            };
++            // An element belongs to the property with the list; the class of the list says nothing.
++            match parts.last_mut() {
++                Some(last) if continues => last.push_str(&suffix),
++                _ => parts.push(format!("{}{suffix}", class_name(holder, mc))),
++            }
++        }
++        if parts.len() > START + END + 1 {
++            parts.splice(START..parts.len() - END, ["...".to_string()]);
++        }
++        parts.join(" > ")
++    }
++}
++
++impl Player {
++    /// Finds what holds the `Loader`s without a parent, looking at up to `max_objects` objects and for
++    /// about as long as `budget`. The content doesn't run meanwhile, and nothing changes.
++    ///
++    /// Objects count until they are collected, so it's best to call this after a full collection.
++    pub fn loader_holders(&mut self, max_objects: usize, budget: Duration) -> LoaderHolders {
++        /// How many objects to look at between looks at the clock.
++        const SLICE: usize = 1024;
++
++        let start = Instant::now();
++        self.mutate_with_update_context(|context| {
++            let mc = context.gc();
++            let loaders: Vec<Object<'_>> = context
++                .orphan_manager
++                .alive(mc)
++                .filter(|orphan| matches!(orphan, DisplayObject::LoaderDisplay(_)))
++                .filter_map(|orphan| Some(orphan.object2()?.into()))
++                .collect();
++            let mut missing: std::collections::HashSet<usize> =
++                loaders.iter().map(|loader| address(*loader)).collect();
++
++            let mut search = Search::default();
++            search.add_roots(context);
++            let mut next = 0;
++            let complete = loop {
++                if next == search.nodes.len() || missing.is_empty() {
++                    break true;
++                }
++                if next >= max_objects || next % SLICE == 0 && start.elapsed() >= budget {
++                    break false;
++                }
++                missing.remove(&address(search.nodes[next].object));
++                search.follow(next);
++                next += 1;
++            };
++
++            let mut result = LoaderHolders {
++                loaders: loaders.len(),
++                visited: next,
++                complete,
++                ..Default::default()
++            };
++            let mut groups: HashMap<String, (usize, usize, HashMap<String, usize>)> =
++                HashMap::new();
++            for loader in loaders {
++                let Some(index) = search.indices.get(&address(loader)) else {
++                    result.unexplained += 1;
++                    continue;
++                };
++                let (file, bytes) = loaded_file(loader);
++                let group = groups.entry(search.path(*index as usize, mc)).or_default();
++                group.0 += 1;
++                group.1 += bytes;
++                *group.2.entry(file).or_default() += 1;
++            }
++            result.groups = groups
++                .into_iter()
++                .map(|(path, (count, bytes, files))| {
++                    let mut files: Vec<_> = files.into_iter().collect();
++                    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
++                    HeldLoaders {
++                        path,
++                        count,
++                        bytes,
++                        files,
++                    }
++                })
++                .collect();
++            result
++                .groups
++                .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
++            result
++        })
++    }
++}
++
++fn address(object: Object<'_>) -> usize {
++    object.as_ptr() as *const () as usize
++}
++
++fn content<'gc>(info: LoaderInfoObject<'gc>) -> Option<DisplayObject<'gc>> {
++    use crate::avm2::object::LoaderStream;
++
++    match info.loader_stream() {
++        LoaderStream::NotYetLoaded(_, content, _) => content,
++        LoaderStream::Swf(_, content) => Some(content),
++    }
++}
++
++/// The folder of the file in a loader, and its size. Those that were loaded from a `ByteArray` have
++/// no address, only a type.
++fn loaded_file(loader: Object<'_>) -> (String, usize) {
++    let info = (0..loader.vtable().slot_count())
++        .filter_map(|slot| loader.base().get_slot(slot).as_object())
++        .find_map(|object| object.as_loader_info_object());
++    let Some(info) = info else {
++        return ("?".to_string(), 0);
++    };
++    let movie = info.loader_stream().movie();
++    let bytes = movie.data().len();
++    let file = if !info.init_event_fired() || bytes == 0 && !movie.is_from_bytes() {
++        "empty".to_string()
++    } else if movie.is_from_bytes() {
++        format!("bytes:{:?}", info.content_type_hide_before_init())
++    } else {
++        folder(movie.url())
++    };
++    (file, bytes)
++}
++
++/// The folder of an address, without the server. Nothing for other texts, which may be anything.
++fn folder(address: &str) -> String {
++    let address = address.split('?').next().unwrap_or_default();
++    let path = match address.split_once("://") {
++        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
++        None => address,
++    };
++    path.rsplit_once('/')
++        .map(|(folder, _)| format!("{folder}/"))
++        .unwrap_or_default()
++}
++
++pub(super) fn class_name<'gc>(object: Object<'gc>, mc: &Mutation<'gc>) -> String {
++    let class = match object.as_class_object() {
++        Some(class) => class.inner_class_definition(),
++        None => object.instance_class(),
++    };
++    let name = class.name().to_qualified_name(mc).to_string();
++    match name.rsplit([':', '.']).next() {
++        Some(name) if !name.is_empty() => name.to_string(),
++        // The variables of a function that others inside of it use.
++        _ => "locals".to_string(),
++    }
++}
++
++/// The name of a method that is bound to an object. Most files come without the names in the methods
++/// themselves, but the class has them.
++fn method_name(function: FunctionObject<'_>) -> Option<String> {
++    let bound = function.executable();
++    let vtable = bound.bound_object()?.vtable();
++    vtable
++        .resolved_traits()
++        .iter()
++        .find(|(_, _, property)| match property {
++            Property::Method { disp_id } => vtable.get_method(*disp_id) == Some(bound.as_method()),
++            _ => false,
++        })
++        .map(|(name, _, _)| name.to_string())
++}
++
++fn slot_name(object: Object<'_>, slot: usize) -> String {
++    let vtable = object.vtable();
++    let name = vtable
++        .resolved_traits()
++        .iter()
++        .find(|(_, _, property)| match property {
++            Property::Slot { slot_id } | Property::ConstSlot { slot_id } => *slot_id == slot,
++            _ => false,
++        })
++        .map(|(name, _, _)| name.to_string());
++    name.unwrap_or_default()
++}
++
++fn is_class(object: Object<'_>, slot: usize) -> bool {
++    let value = object.base().get_slot(slot).as_object();
++    value.is_some_and(|value| value.as_class_object().is_some())
++}
++
++fn is_dispatch_list(object: Object<'_>, slot: usize) -> bool {
++    let value = object.base().get_slot(slot).as_object();
++    value.is_some_and(|value| value.as_dispatch_object().is_some())
++}
+diff --git a/core/src/player/memory_survey.rs b/core/src/player/memory_survey.rs
+new file mode 100644
+index 00000000..cc2ce919
+--- /dev/null
++++ b/core/src/player/memory_survey.rs
+@@ -0,0 +1,297 @@
++//! To find out what fills the memory: adds up the size of everything that the content can reach, by
++//! kind.
++
++use super::Player;
++use super::loader_holders::{Search, class_name};
++use crate::avm2::object::{Object, ScriptObjectData, TObject as _};
++use crate::avm2::script::TranslationUnit;
++use crate::avm2::{Class, Value};
++use crate::character::Character;
++use crate::context::UpdateContext;
++use crate::display_object::{DisplayObject, TDisplayObject as _, TDisplayObjectContainer as _};
++use fnv::{FnvHashMap, FnvHashSet};
++use std::collections::HashMap;
++use std::time::Duration;
++use web_time::Instant;
++
++/// How many there are of something, and the bytes they take. The bytes are approximate.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Usage {
++    pub count: usize,
++    pub bytes: usize,
++}
++
++impl Usage {
++    fn add(&mut self, bytes: usize) {
++        self.count += 1;
++        self.bytes += bytes;
++    }
++}
++
++/// Objects of the same class.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct ClassUsage {
++    pub name: String,
++    pub usage: Usage,
++}
++
++/// What was found by [`Player::memory_survey`].
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct MemorySurvey {
++    /// The files, decompressed.
++    pub movies: Usage,
++    /// The sounds, as they are in the files.
++    pub sounds: Usage,
++    /// The files with code inside of the movies.
++    pub code: Usage,
++    /// The methods that were used so far, with their code prepared to run.
++    pub methods: Usage,
++    /// The classes, without their tables.
++    pub classes: Usage,
++    /// The lists with everything that a class has, including what it inherits.
++    pub class_tables: Usage,
++    /// The outlines of the drawings in the libraries of the movies.
++    pub shapes: Usage,
++    /// What is or could be on the stage, without its script side.
++    pub display_objects: Usage,
++    pub strings: Usage,
++    /// The contents of every `ByteArray`.
++    pub byte_arrays: Usage,
++    /// The script objects, with their properties and elements.
++    pub objects: Usage,
++
++    /// Whether the search got to every object it could.
++    pub complete: bool,
++
++    /// `objects` by class, starting with those that take the most.
++    pub by_class: Vec<ClassUsage>,
++}
++
++impl MemorySurvey {
++    /// All of the bytes that were found.
++    pub fn total(&self) -> usize {
++        let Self {
++            movies,
++            sounds,
++            code,
++            methods,
++            classes,
++            class_tables,
++            shapes,
++            display_objects,
++            strings,
++            byte_arrays,
++            objects,
++            complete: _,
++            by_class: _,
++        } = self;
++        [
++            movies,
++            sounds,
++            code,
++            methods,
++            classes,
++            class_tables,
++            shapes,
++            display_objects,
++            strings,
++            byte_arrays,
++            objects,
++        ]
++        .iter()
++        .map(|usage| usage.bytes)
++        .sum()
++    }
++}
++
++/// What was already counted, by address.
++#[derive(Default)]
++struct Seen<'gc> {
++    strings: FnvHashSet<usize>,
++    classes: FnvHashSet<usize>,
++    tables: FnvHashSet<usize>,
++    units: FnvHashSet<usize>,
++    objects: FnvHashMap<usize, (Class<'gc>, Object<'gc>, Usage)>,
++}
++
++impl<'gc> Seen<'gc> {
++    fn count_value(&mut self, value: Value<'gc>, survey: &mut MemorySurvey) {
++        if let Value::String(string) = value {
++            let (address, bytes) = string.memory();
++            if self.strings.insert(address as usize) {
++                survey.strings.add(bytes);
++            }
++        }
++    }
++
++    fn count_object(&mut self, object: Object<'gc>, survey: &mut MemorySurvey) {
++        let base = object.base();
++        let mut bytes = size_of::<ScriptObjectData<'gc>>() + base.values().memory_size();
++        for slot in 0..object.vtable().slot_count() {
++            self.count_value(base.get_slot(slot), survey);
++            bytes += size_of::<Value<'gc>>();
++        }
++        for (key, property) in base.values().iter() {
++            if let crate::avm2::DynamicKey::String(key) = key {
++                self.count_value((*key).into(), survey);
++            }
++            self.count_value(property.value, survey);
++        }
++        if let Some(array) = object.as_array_storage() {
++            bytes += array.memory_size();
++            for value in array.iter().flatten() {
++                self.count_value(value, survey);
++            }
++        } else if let Some(vector) = object.as_vector_storage() {
++            bytes += vector.storage().capacity() * size_of::<Value<'gc>>();
++            for value in vector.iter() {
++                self.count_value(value, survey);
++            }
++        } else if let Some(array) = object.as_bytearray() {
++            survey.byte_arrays.add(array.len());
++        } else if let Some(display) = object.as_display_object() {
++            survey.display_objects.add(display.memory_size());
++            // The others have a script side of their own.
++            for child in display
++                .as_container()
++                .iter()
++                .flat_map(|c| c.iter_render_list())
++            {
++                if child.object2().is_none() {
++                    self.count_plain_display(child, survey);
++                }
++            }
++        }
++
++        survey.objects.add(bytes);
++        let class = object.instance_class();
++        let (_, _, usage) = self.objects.entry(class.as_ptr() as usize).or_insert((
++            class,
++            object,
++            Usage::default(),
++        ));
++        usage.add(bytes);
++    }
++
++    fn count_plain_display(&mut self, display: DisplayObject<'gc>, survey: &mut MemorySurvey) {
++        survey.display_objects.add(display.memory_size());
++    }
++
++    fn count_class(&mut self, class: Class<'gc>, survey: &mut MemorySurvey) {
++        for class in [Some(class), class.c_class(), class.i_class()] {
++            let Some(class) = class else { continue };
++            if !self.classes.insert(class.as_ptr() as usize) {
++                continue;
++            }
++            survey.classes.add(class.memory_size());
++            for table in class.vtables() {
++                if self.tables.insert(table.as_ptr() as usize) {
++                    survey.class_tables.add(table.memory_size());
++                    for (names, bytes) in table.resolved_traits().memory() {
++                        if self.tables.insert(names as usize) {
++                            survey.class_tables.bytes += bytes;
++                        }
++                    }
++                }
++            }
++            if let Some(unit) = class.translation_unit() {
++                self.count_unit(unit, survey);
++            }
++        }
++    }
++
++    fn count_unit(&mut self, unit: TranslationUnit<'gc>, survey: &mut MemorySurvey) {
++        if !self.units.insert(std::rc::Rc::as_ptr(&unit.abc()) as usize) {
++            return;
++        }
++        survey.code.add(unit.memory_size());
++        for method in unit.loaded_methods() {
++            let (info, code) = method.memory_size();
++            survey.methods.add(info + code);
++        }
++        for class in unit.loaded_classes() {
++            self.count_class(class, survey);
++        }
++    }
++
++    fn count_libraries(&mut self, context: &UpdateContext<'gc>, survey: &mut MemorySurvey) {
++        for movie in context.library.known_movies() {
++            survey.movies.add(movie.data().len());
++            let Some(library) = context.library.library_for_movie(movie) else {
++                continue;
++            };
++            for character in library.characters().values() {
++                if let Character::Graphic(graphic) = character {
++                    survey.shapes.add(graphic.shape_memory_size());
++                }
++            }
++            if let Some(domain) = library.try_avm2_domain() {
++                for (_, _, script) in domain.defs().iter() {
++                    self.count_unit(script.translation_unit(), survey);
++                }
++            }
++        }
++        for (_, _, script) in context.avm2.playerglobals_domain().defs().iter() {
++            self.count_unit(script.translation_unit(), survey);
++        }
++    }
++}
++
++impl Player {
++    /// Adds up what is in memory, looking at up to `max_objects` objects and for about as long as
++    /// `budget`. The content doesn't run meanwhile, and nothing changes.
++    ///
++    /// The pixels aren't here: `heap::pixel_bytes` always knows them.
++    pub fn memory_survey(&mut self, max_objects: usize, budget: Duration) -> MemorySurvey {
++        /// How many objects to look at between looks at the clock.
++        const SLICE: usize = 1024;
++
++        let start = Instant::now();
++        self.mutate_with_update_context(|context| {
++            let mut survey = MemorySurvey::default();
++            let mut seen = Seen::default();
++            let (count, bytes) = context.audio.sound_memory();
++            survey.sounds = Usage { count, bytes };
++            seen.count_libraries(context, &mut survey);
++
++            let mut search = Search::default();
++            search.add_roots(context);
++            let mut next = 0;
++            survey.complete = loop {
++                if next == search.nodes.len() {
++                    break true;
++                }
++                if next >= max_objects || next % SLICE == 0 && start.elapsed() >= budget {
++                    break false;
++                }
++                seen.count_object(search.nodes[next].object, &mut survey);
++                search.follow(next);
++                next += 1;
++            };
++
++            // Classes may outlive the library of their movie.
++            let objects: Vec<_> = seen.objects.values().copied().collect();
++            let mut by_class: HashMap<String, Usage> = HashMap::new();
++            for (class, object, usage) in objects {
++                seen.count_class(class, &mut survey);
++                let name = match object.as_class_object() {
++                    // Each of these is the only object of its class.
++                    Some(_) => "Class".to_string(),
++                    None => class_name(object, context.gc()),
++                };
++                let total = by_class.entry(name).or_default();
++                total.count += usage.count;
++                total.bytes += usage.bytes;
++            }
++            survey.by_class = by_class
++                .into_iter()
++                .map(|(name, usage)| ClassUsage { name, usage })
++                .collect();
++            survey.by_class.sort_by(|a, b| {
++                let order = b.usage.bytes.cmp(&a.usage.bytes);
++                order.then_with(|| a.name.cmp(&b.name))
++            });
++            survey
++        })
++    }
++}
 diff --git a/core/src/stats.rs b/core/src/stats.rs
 new file mode 100644
 index 00000000..92580a1d
@@ -5426,6 +7752,27 @@ index 633fc1f0..7e830ea5 100644
                      FlvTagData::Script(script_data) if !is_lookahead_tag => {
                          self.flv_script_tag(context, script_data, tag_needs_preloading);
                      }
+diff --git a/core/src/timer.rs b/core/src/timer.rs
+index a5c5b56a..36e3caf5 100644
+--- a/core/src/timer.rs
++++ b/core/src/timer.rs
+@@ -356,6 +356,16 @@ impl<'gc> Timers<'gc> {
+         }
+     }
+ 
++    /// The AVM2 functions that the active timers will call.
++    pub fn avm2_callbacks(&self) -> impl Iterator<Item = Avm2FunctionObject<'gc>> {
++        self.timers
++            .values()
++            .filter_map(|timer| match &timer.0.callback {
++                TimerCallback::Avm2Callback { closure, .. } => *closure,
++                _ => None,
++            })
++    }
++
+     pub fn remove_all(&mut self) {
+         self.timers.clear();
+         self.ids.clear();
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
 index 3846b637..745016ee 100644
 --- a/render/wgpu/src/backend.rs

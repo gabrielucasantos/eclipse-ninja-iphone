@@ -1,7 +1,7 @@
 //! Pede ao servidor, com os comandos do próprio jogo, o que a melhor comp precisa e o jogo só carregaria ao
 //! abrir as telas dele. São só consultas, uma de cada vez.
 
-use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, TimeDoRanking, principal};
+use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, Ninja, TimeDoRanking, principal};
 use crate::jogo::{
     DADOS_DA_AJUDA, DADOS_DO_NINJA, LISTA_DAS_TATICAS, LISTA_DOS_NINJAS, MODELO_DAS_TATICAS, MODELO_DOS_NINJAS,
     MODELO_DOS_TALENTOS, NINJAS_DO_JOGADOR, ajudas_liberadas,
@@ -19,11 +19,18 @@ const NINJAS_POR_PEDIDO: usize = 20;
 const PLUGIN_DO_RANKING: &str = "com.tencent.morefun.naruto.plugin.rank.command::RequestRankInfoCommand";
 /// `RankTypeDef.RANK_BATTLE`, a Batalha de Ranking, entre os jogadores do mesmo servidor.
 const RANKING: [Argument; 2] = [Argument::Number(30.0), Argument::Text("RANK.CURRENT_SERVER")];
-const MELHORES: f64 = 10.0;
-/// Quantos dos que estão logo acima do jogador.
-const ACIMA: f64 = 3.0;
+const MELHORES: f64 = 20.0;
+/// Quantos do nível do jogador, além dos melhores, e até quantos níveis de diferença.
+const DO_NIVEL: usize = 5;
+const NIVEIS_DE_DIFERENCA: f64 = 5.0;
 /// `ProtoGetOtherPlayerInfoType.DETAIL`: a mesma consulta de quando se abre o time de outro jogador.
 const VER_O_TIME: f64 = 2.0;
+/// `NinjaSourceType.ARENA_THEME`: os ninjas que o Teste do Ápice empresta.
+const DO_APICE: f64 = 24.0;
+/// O time e o depósito, sem a formação.
+const APICE: [Argument; 3] = [Argument::Number(DO_APICE), Argument::Number(3.0), Argument::Number(-1.0)];
+/// O servidor manda o preço em fichas no tempo de teste do ninja: um dia, em milésimos, por ficha.
+const UMA_FICHA: f64 = 86_400_000.0;
 /// Com menos times que isso, o uso não diz nada.
 const TIMES_NO_MINIMO: usize = 3;
 
@@ -32,6 +39,8 @@ pub type Dados = Vec<Vec<f64>>;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Passo {
+    /// Os ninjas emprestados no Teste do Ápice e o preço de cada um.
+    Apice,
     Ninjas,
     /// Os atributos dos que vieram sem eles, pelo número de cada um na conta.
     Detalhes(Vec<f64>),
@@ -71,18 +80,22 @@ pub struct Pedidos {
     pub detalhes: HashMap<u32, Dados>,
     pub ajudas: Option<Vec<(u32, u32)>>,
     times: Vec<TimeDoRanking>,
+    pub apice: Option<Vec<(Ninja, u32)>>,
     /// Se tudo o que é da conta do jogador respondeu.
     pub completo: bool,
 }
 
 impl Pedidos {
-    pub fn novo(da_conta: bool, do_ranking: bool) -> Self {
+    pub fn novo(da_conta: bool, do_ranking: bool, do_apice: bool) -> Self {
         let mut fila = VecDeque::new();
         if da_conta {
             fila.extend([Passo::Ninjas, Passo::Taticas, Passo::Talentos, Passo::Ajuda]);
         }
         if do_ranking {
             fila.extend([Passo::PluginDoRanking, Passo::Ranking]);
+        }
+        if do_apice {
+            fila.push_front(Passo::Apice);
         }
         Self {
             fila,
@@ -91,6 +104,7 @@ impl Pedidos {
             detalhes: HashMap::new(),
             ajudas: None,
             times: Vec::new(),
+            apice: None,
             completo: da_conta,
         }
     }
@@ -98,6 +112,7 @@ impl Pedidos {
     pub fn andamento(&self) -> &'static str {
         match self.atual.as_ref().map(|atual| &atual.passo).or(self.fila.front()) {
             Some(passo) if passo.do_ranking() => "Vendo os times do ranking…",
+            Some(Passo::Apice) => "Vendo os ninjas do Teste do Ápice…",
             Some(Passo::Taticas | Passo::Talentos | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
             _ => "Pedindo seus ninjas ao jogo…",
         }
@@ -198,6 +213,7 @@ impl Pedidos {
                 // Com o tipo 0 o jogo baixa o plugin e não pede nada ao servidor.
                 pedir(player, "rank.command::RequestRankDataCommand", &[numero(0.0), RANKING[1]])
             }
+            Passo::Apice => pedir(player, "ninja.command::RequestFormationTroopCommand", &APICE),
             Passo::Ranking => pedir(player, PLUGIN_DO_RANKING, &RANKING),
             Passo::Time([uin, personagem, servidor]) => {
                 let jogador = [numero(*uin), numero(*personagem), numero(*servidor), numero(VER_O_TIME)];
@@ -237,22 +253,41 @@ impl Pedidos {
                 self.ajudas = (!lista.is_empty()).then(|| ajudas_liberadas(&lista));
             }
             Passo::Ranking => {
-                let lista = ler("model.list", &["order", "key.uin", "key.roleId", "key.svrId"]);
+                let lista = ler("model.list", &["order", "key.uin", "key.roleId", "key.svrId", "level"]);
                 let meu = ler("model.rank", &["order"]);
                 let meu = meu.first().and_then(|dados| dados[0].first()).copied().unwrap_or(0.0);
-                self.fila.extend(quem_ver(&lista, meu).into_iter().map(Passo::Time));
+                // Com a conta guardada só o ranking é pedido, e o nível ainda não foi lido.
+                let nivel = self.nivel.or_else(|| nivel_do_jogador(player)).map_or(0.0, f64::from);
+                self.fila.extend(quem_ver(&lista, meu, nivel).into_iter().map(Passo::Time));
             }
             Passo::Time(_) => {
                 let ninjas = ler("data.ninjaInfos", &["id", "sequence"]);
+                let fichas = ler("data.ninjaInfos", &DADOS_DO_NINJA);
                 let casas = ler("data.formationInfo.arranges", &["sequence", "location"]);
                 let formacao = ler("data.formationInfo", &["id"]);
                 let formacao = formacao.first().and_then(|dados| dados[0].first()).map_or(0, |id| *id as u32);
                 let mut time = do_time(&ninjas, &casas, formacao);
+                time.fichas = fichas.iter().filter_map(|dados| Ninja::do_jogo(dados)).filter(|ninja| ninja.id > 0).collect();
                 let talentos = ler("data", &["roleTalentAwakenSkill", "roleTalentCommonSkill", "roleTalentSkill"]);
                 time.talentos = talentos.into_iter().flatten().flatten().map(|id| id as u32).filter(|id| *id > 0).collect();
                 if !time.ninjas.is_empty() {
                     self.times.push(time);
                 }
+            }
+            Passo::Apice => {
+                let mut todos: Vec<(Ninja, u32)> = Vec::new();
+                for lista in ["packageNinjas", "storageNinjas"] {
+                    let precos = ler(lista, &["tryOutLeftCd"]);
+                    for (dados, preco) in ler(lista, &DADOS_DO_NINJA).iter().zip(&precos) {
+                        let fichas = (preco[0].first().copied().unwrap_or(0.0) / UMA_FICHA).round() as u32;
+                        if let Some(ninja) = Ninja::do_jogo(dados)
+                            && todos.iter().all(|(outro, _)| outro.id != ninja.id)
+                        {
+                            todos.push((ninja, fichas));
+                        }
+                    }
+                }
+                self.apice = (!todos.is_empty()).then_some(todos);
             }
             Passo::Taticas | Passo::Talentos | Passo::PluginDoRanking => {}
         }
@@ -260,15 +295,13 @@ impl Pedidos {
 
     /// Descobre o nível do jogador e pede os atributos que faltam.
     fn ver_ninjas(&mut self, player: &mut Player) {
-        let lista = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &["id", "level", "sequence", "detail.attack.value"]);
+        self.nivel = nivel_do_jogador(player);
+        let lista = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &["id", "sequence", "detail.attack.value"]);
         let mut faltam = Vec::new();
         for dados in lista.unwrap_or_default() {
             let numero = |i: usize| dados[i].first().copied().unwrap_or(0.0);
-            if principal(numero(0) as u32).is_some() {
-                self.nivel = Some(numero(1) as u32);
-            }
-            if numero(2) > 0.0 && numero(3) <= 0.0 {
-                faltam.push(numero(2));
+            if numero(1) > 0.0 && numero(2) <= 0.0 {
+                faltam.push(numero(1));
             }
         }
         for parte in faltam.chunks(NINJAS_POR_PEDIDO).rev() {
@@ -298,17 +331,30 @@ fn tem_o_plugin(player: &mut Player) -> bool {
     player.read_list(PLUGIN_DO_RANKING, "", &[]).is_some()
 }
 
-/// Os primeiros do ranking e os que estão logo acima do jogador, que fica em `meu`; 0 é fora do ranking.
-fn quem_ver(lista: &[Dados], meu: f64) -> Vec<[f64; 3]> {
-    let mut quem = Vec::new();
-    for dados in lista {
-        let [posicao, uin, personagem, servidor] = [0, 1, 2, 3].map(|i| dados[i].first().copied().unwrap_or(0.0));
-        let perto = posicao < meu && posicao >= meu - ACIMA;
-        if uin > 0.0 && posicao >= 1.0 && posicao != meu && (posicao <= MELHORES || perto) {
-            quem.push([uin, personagem, servidor]);
-        }
+/// O nível do personagem principal, que é o da conta.
+fn nivel_do_jogador(player: &mut Player) -> Option<u32> {
+    let lista = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &["id", "level"])?;
+    let dados = lista.iter().find(|dados| dados[0].first().is_some_and(|id| principal(*id as u32).is_some()))?;
+    dados[1].first().map(|nivel| *nivel as u32)
+}
+
+/// Os primeiros do ranking e alguns do `nivel` do jogador, que fica em `meu`; 0 é fora do ranking. Se a lista veio
+/// sem os níveis, em vez destes vão os que estão logo acima dele.
+fn quem_ver(lista: &[Dados], meu: f64, nivel: f64) -> Vec<[f64; 3]> {
+    let numero = |dados: &Dados, i: usize| dados.get(i).and_then(|valores| valores.first()).copied().unwrap_or(0.0);
+    let outros = lista.iter().filter(|dados| numero(dados, 0) >= 1.0 && numero(dados, 0) != meu && numero(dados, 1) > 0.0);
+    let (mut quem, mut resto): (Vec<_>, Vec<_>) = outros.partition(|dados| numero(dados, 0) <= MELHORES);
+    let da_posicao = |dados: &Dados| (numero(dados, 0) - meu).abs();
+    if nivel > 0.0 && lista.iter().any(|dados| numero(dados, 4) > 0.0) {
+        let diferenca = |dados: &Dados| (numero(dados, 4) - nivel).abs();
+        resto.retain(|dados| diferenca(dados) <= NIVEIS_DE_DIFERENCA);
+        resto.sort_by(|a, b| diferenca(a).total_cmp(&diferenca(b)).then(da_posicao(a).total_cmp(&da_posicao(b))));
+    } else {
+        resto.retain(|dados| numero(dados, 0) < meu);
+        resto.sort_by(|a, b| da_posicao(a).total_cmp(&da_posicao(b)));
     }
-    quem
+    quem.extend(resto.into_iter().take(DO_NIVEL));
+    quem.into_iter().map(|dados| [1, 2, 3].map(|i| numero(dados, i))).collect()
 }
 
 /// Os ninjas que estão em uma casa; se as casas não vieram, todos. `ninjas` traz o ninja e o número dele na conta;
@@ -392,13 +438,13 @@ pub mod tests {
     fn pede_tudo_sem_abrir_nenhuma_tela() {
         let player = jogo();
         let mut player = player.lock().unwrap();
-        let mut pedidos = Pedidos::novo(true, true);
+        let mut pedidos = Pedidos::novo(true, true, false);
         tudo(&mut pedidos, &mut player, RAPIDO);
         let registro = chamar(&mut player, "registro(0)");
         let (conta, times) = registro.split_once(" ranking:30:RANK.CURRENT_SERVER ").expect(&registro);
         assert_eq!(conta, "ninjas:1:true detalhes:20 detalhes:5 taticas:1 talentos ajuda:1");
-        // Os dez primeiros e os três logo acima do vigésimo.
-        let esperados = (1..=10).chain(17..=19).map(|i| format!("{i}/1/7/2")).collect::<Vec<_>>();
+        // Os vinte primeiros, sem o próprio jogador, que é o vigésimo.
+        let esperados = (1..=19).map(|i| format!("{i}/1/7/2")).collect::<Vec<_>>();
         assert_eq!(times, esperados.join(" "));
         assert!(pedidos.completo);
         assert_eq!(pedidos.detalhes.len(), 25);
@@ -406,7 +452,8 @@ pub mod tests {
         assert_eq!(pedidos.ajudas, Some(vec![(11, 4)]));
         // O terceiro recusou; o principal e quem está fora do time não contam.
         let times = pedidos.times().unwrap();
-        assert_eq!(times.len(), 12);
+        assert_eq!(times.len(), 18);
+        assert_eq!(times[0].fichas.iter().map(|ninja| ninja.id).collect::<Vec<_>>(), [10_000_201, 20, 30, 101, 99]);
         assert_eq!(times[0].ninjas, [(20, Some(0)), (30, Some(4)), (101, Some(2))]);
         assert_eq!((times[0].principal, times[0].formacao), (Some((10_000_201, Some(8))), 9));
         assert_eq!(times[0].talentos, [111, 101, 116, 621]);
@@ -421,16 +468,35 @@ pub mod tests {
     }
 
     #[test]
+    fn enfrenta_gente_do_nivel_do_jogador() {
+        let lista = |niveis: fn(i32) -> f64| -> Vec<Dados> {
+            (1..=60).map(|i| vec![vec![f64::from(i)], vec![f64::from(100 + i)], vec![1.0], vec![7.0], vec![niveis(i)]]).collect()
+        };
+        let extras = |lista: &[Dados], meu, nivel| -> Vec<f64> {
+            let quem = quem_ver(lista, meu, nivel);
+            assert!((1..=20).all(|i| quem[i - 1][0] == (100 + i) as f64));
+            quem[20..].iter().map(|dados| dados[0] - 100.0).collect()
+        };
+        // Os que estão logo acima são fracos; os do nível dele estão espalhados.
+        let mistura = lista(|i| match i { 25 | 40 => 69.0, 50 => 71.0, 58 => 64.0, 30 => 75.0, _ => 45.0 });
+        assert_eq!(extras(&mistura, 45.0, 69.0), [40.0, 25.0, 50.0, 58.0]);
+        // Fora do ranking também vale, e nunca passam de cinco.
+        assert_eq!(extras(&lista(|_| 69.0), 0.0, 69.0), [21.0, 22.0, 23.0, 24.0, 25.0]);
+        // Sem os níveis, os de logo acima.
+        assert_eq!(extras(&lista(|_| 0.0), 45.0, 69.0), [44.0, 43.0, 42.0, 41.0, 40.0]);
+    }
+
+    #[test]
     fn nao_pede_o_que_o_jogo_ja_tem_nem_o_que_o_nivel_nao_libera() {
         let player = jogo();
         let mut player = player.lock().unwrap();
         // Já há dois ninjas e a lista se diz pronta, mas faltam os outros.
         chamar(&mut player, "abrir(39)");
-        let mut pedidos = Pedidos::novo(true, false);
+        let mut pedidos = Pedidos::novo(true, false, false);
         tudo(&mut pedidos, &mut player, RAPIDO);
         assert_eq!(chamar(&mut player, "registro(0)"), "ninjas:1:true detalhes:20 detalhes:5 talentos");
         assert!(pedidos.completo && pedidos.ajudas.is_none() && pedidos.detalhes.len() == 25);
-        tudo(&mut Pedidos::novo(true, false), &mut player, RAPIDO);
+        tudo(&mut Pedidos::novo(true, false, false), &mut player, RAPIDO);
         assert!(chamar(&mut player, "registro(0)").ends_with("detalhes:5 talentos ninjas:1:true detalhes:20 detalhes:5"));
     }
 
@@ -440,7 +506,7 @@ pub mod tests {
         let player = jogo();
         let mut player = player.lock().unwrap();
         chamar(&mut player, "calar(8)");
-        let mut pedidos = Pedidos::novo(true, true);
+        let mut pedidos = Pedidos::novo(true, true, false);
         let levou = tudo(&mut pedidos, &mut player, RAPIDO);
         assert!(levou > PRAZO && levou < PRAZO * 2, "{levou:?}");
         assert!(pedidos.completo && pedidos.ajudas.is_some());
@@ -450,7 +516,7 @@ pub mod tests {
         let player = jogo();
         let mut player = player.lock().unwrap();
         chamar(&mut player, "calar(0)");
-        let mut pedidos = Pedidos::novo(true, false);
+        let mut pedidos = Pedidos::novo(true, false, false);
         assert!(tudo(&mut pedidos, &mut player, RAPIDO) < PRAZO * 4 + PRAZO_DO_PLUGIN);
         assert!(!pedidos.completo);
     }

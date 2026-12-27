@@ -38,8 +38,8 @@ struct Luta {
     /// Muda a cada luta, quase sempre.
     numero: f64,
     tipo: i32,
-    /// Na tela do resultado, se venceu.
-    resultado: Option<bool>,
+    /// Já está na tela do resultado.
+    terminou: bool,
     automatico: Botao,
     veloz: Botao,
 }
@@ -122,9 +122,6 @@ pub struct Automatico {
     /// Desde quando não há o que esperar das lutas.
     parado: Option<Instant>,
     lutas: u32,
-    vitorias: u32,
-    derrotas: u32,
-    contou: bool,
     /// A luta que estava na tela já tinha resultado.
     acabou: bool,
     falhas: u32,
@@ -154,7 +151,7 @@ impl Automatico {
     }
 
     fn recontar(&mut self) {
-        (self.lutas, self.vitorias, self.derrotas, self.contou, self.parado) = (0, 0, 0, false, None);
+        (self.lutas, self.parado) = (0, None);
     }
 
     pub fn andar(&mut self, player: &mut Player, agora: Instant) {
@@ -183,28 +180,22 @@ impl Automatico {
 
     fn decidir(&mut self, visao: Visao, agora: Instant) -> Vec<Acao> {
         let numero = visao.luta.map(|luta| luta.numero);
-        let resultado = visao.luta.and_then(|luta| luta.resultado);
+        let terminou = visao.luta.is_some_and(|luta| luta.terminou);
         // Quando outra pessoa do time emenda as lutas, o jogo deixa todas com o mesmo número.
-        let recomecou = std::mem::replace(&mut self.acabou, resultado.is_some()) && numero.is_some() && resultado.is_none();
+        let recomecou = std::mem::replace(&mut self.acabou, terminou) && numero.is_some() && !terminou;
         if numero != self.numero || recomecou {
             self.numero = numero;
             self.desde = numero.map(|_| agora);
-            self.contou = false;
             self.automatico.outra_luta();
             self.veloz.values_mut().for_each(Controle::outra_luta);
             self.lutas += u32::from(numero.is_some());
         }
-        if let Some(venceu) = resultado
-            && !std::mem::replace(&mut self.contou, true)
-        {
-            *(if venceu { &mut self.vitorias } else { &mut self.derrotas }) += 1;
-        }
-        self.conferir_fim(visao.luta.is_none() || resultado.is_some(), visao.lutando && resultado.is_none(), agora);
+        self.conferir_fim(visao.luta.is_none() || terminou, visao.lutando && !terminou, agora);
 
         let Some(luta) = visao.luta.filter(|_| self.desde.is_some_and(|desde| agora - desde >= ASSENTAR)) else {
             return Vec::new();
         };
-        if luta.resultado.is_some() {
+        if luta.terminou {
             return Vec::new();
         }
         let automatico = self.automatico.decidir(luta.automatico, self.ligado).map(Acao::Automatico);
@@ -221,20 +212,8 @@ impl Automatico {
         if agora - desde < if vem_outra { PRESO } else { PARADO } {
             return;
         }
-        let conta = |quantas: u32, uma: &str, varias: &str| {
-            (quantas > 0).then(|| format!("{quantas} {}", if quantas == 1 { uma } else { varias }))
-        };
-        let conta = [conta(self.vitorias, "vitória", "vitórias"), conta(self.derrotas, "derrota", "derrotas")];
-        let conta: Vec<_> = conta.into_iter().flatten().collect();
-        self.aviso = Some(if conta.is_empty() {
-            "As lutas acabaram.".into()
-        } else {
-            format!("As lutas acabaram: {}.", conta.join(" e "))
-        });
-        let contou = self.contou;
+        self.aviso = Some("As lutas acabaram.".into());
         self.recontar();
-        // A tela do resultado pode continuar aberta: essa luta já entrou na conta.
-        self.contou = contou;
     }
 }
 
@@ -242,14 +221,14 @@ impl Automatico {
 fn ver(player: &mut Player) -> Option<Visao> {
     let numero = |lido: &[Vec<Vec<f64>>], i: usize| lido.first().and_then(|dados| dados[i].first()).copied();
     let sim = |lido: &[Vec<Vec<f64>>], i: usize| numero(lido, i).is_some_and(|valor| valor > 0.0);
-    let situacao = player.read_list(SITUACAO.0, SITUACAO.1, &["isFighting", "isWin", "startTime", "isWatch"]).unwrap_or_default();
+    let situacao = player.read_list(SITUACAO.0, SITUACAO.1, &["isFighting", "startTime", "isWatch"]).unwrap_or_default();
     let mut visao = Visao { luta: None, lutando: sim(&situacao, 0) };
     if !player.is_on_stage(LUTA) {
         return Some(visao);
     }
     let dados = player.read_list(DADOS, "singleton", &["fightType", "isReplay", "isSharedReplaying", "isAutoChallenge"])?;
     // Assistir não é lutar.
-    if sim(&dados, 1) || sim(&dados, 2) || sim(&situacao, 3) {
+    if sim(&dados, 1) || sim(&dados, 2) || sim(&situacao, 2) {
         return Some(visao);
     }
     let tipo = numero(&dados, 0)? as i32;
@@ -273,9 +252,9 @@ fn ver(player: &mut Player) -> Option<Visao> {
     let aberta = sim(&tela, 0) && sim(&tela, 1);
     let ligado = sim(&tela, 4);
     visao.luta = Some(Luta {
-        numero: numero(&situacao, 2).unwrap_or_default(),
+        numero: numero(&situacao, 1).unwrap_or_default(),
         tipo,
-        resultado: (!resultado.is_empty()).then(|| sim(&situacao, 1)),
+        terminou: !resultado.is_empty(),
         automatico: Botao {
             pode: aberta && sim(&tela, 2) && !sim(&tela, 3) && sim(&regras, 0),
             ligado,
@@ -294,12 +273,12 @@ mod tests {
     const LIGADO: Botao = Botao { pode: true, ligado: true, vem: false };
 
     fn luta(numero: f64, automatico: Botao, veloz: Botao) -> Visao {
-        Visao { luta: Some(Luta { numero, tipo: 5, resultado: None, automatico, veloz }), lutando: true }
+        Visao { luta: Some(Luta { numero, tipo: 5, terminou: false, automatico, veloz }), lutando: true }
     }
 
-    fn fim(numero: f64, venceu: bool) -> Visao {
+    fn fim(numero: f64) -> Visao {
         let mut visao = luta(numero, LIGADO, LIGADO);
-        visao.luta.as_mut().unwrap().resultado = Some(venceu);
+        visao.luta.as_mut().unwrap().terminou = true;
         visao
     }
 
@@ -390,22 +369,24 @@ mod tests {
         let (mut modo, mut passar) = novo();
         for _ in 0..2 {
             passar(&mut modo, 1, luta(-1.0, LIGADO, LIGADO));
-            passar(&mut modo, 5, fim(-1.0, true));
+            passar(&mut modo, 5, fim(-1.0));
         }
         passar(&mut modo, 1, luta(-1.0, LIGADO, LIGADO));
         modo.ligar(false);
         modo.ligar(true);
         passar(&mut modo, 1, luta(-1.0, LIGADO, LIGADO));
-        passar(&mut modo, 1, fim(-1.0, true));
-        passar(&mut modo, 8, fim(-1.0, true));
-        assert_eq!(modo.aviso().as_deref(), Some("As lutas acabaram: 1 vitória."));
+        passar(&mut modo, 1, fim(-1.0));
+        assert_eq!(modo.lutas, 1);
+        passar(&mut modo, 8, fim(-1.0));
+        assert_eq!(modo.aviso().as_deref(), Some("As lutas acabaram."));
         let (mut modo, mut passar) = novo();
         for _ in 0..2 {
             passar(&mut modo, 1, luta(-1.0, LIGADO, LIGADO));
-            passar(&mut modo, 5, fim(-1.0, true));
+            passar(&mut modo, 5, fim(-1.0));
         }
-        passar(&mut modo, 8, fim(-1.0, true));
-        assert_eq!(modo.aviso().as_deref(), Some("As lutas acabaram: 2 vitórias."));
+        assert_eq!(modo.lutas, 2);
+        passar(&mut modo, 8, fim(-1.0));
+        assert_eq!(modo.aviso().as_deref(), Some("As lutas acabaram."));
     }
 
     #[test]
@@ -415,17 +396,17 @@ mod tests {
         passar(&mut modo, 30, fora(false));
         assert_eq!(modo.aviso(), None);
         passar(&mut modo, 1, luta(1.0, LIGADO, LIGADO));
-        passar(&mut modo, 30, fim(1.0, true));
+        passar(&mut modo, 30, fim(1.0));
         // O exame segue sozinho em 3 segundos, e a próxima demora a abrir.
         passar(&mut modo, 3, fora(true));
         passar(&mut modo, 20, fora(true));
         passar(&mut modo, 1, luta(2.0, LIGADO, LIGADO));
-        passar(&mut modo, 30, fim(2.0, false));
+        passar(&mut modo, 30, fim(2.0));
         assert_eq!(modo.aviso(), None);
-        passar(&mut modo, 8, fim(2.0, false));
-        assert_eq!(modo.aviso().as_deref(), Some("As lutas acabaram: 1 vitória e 1 derrota."));
+        passar(&mut modo, 8, fim(2.0));
+        assert_eq!(modo.aviso().as_deref(), Some("As lutas acabaram."));
         // Fechar a tela do resultado não avisa de novo.
-        passar(&mut modo, 60, fim(2.0, false));
+        passar(&mut modo, 60, fim(2.0));
         passar(&mut modo, 1, fora(false));
         passar(&mut modo, 60, fora(false));
         assert_eq!(modo.aviso(), None);
@@ -470,7 +451,7 @@ mod tests {
         passar(&mut modo, &mut player, 5);
         chamar(&mut player, "vencer(0)");
         passar(&mut modo, &mut player, 10);
-        assert_eq!(modo.aviso().as_deref(), Some("As lutas acabaram: 1 vitória."));
+        assert_eq!(modo.aviso().as_deref(), Some("As lutas acabaram."));
         chamar(&mut player, "fechar(0)");
         passar(&mut modo, &mut player, 60);
         assert_eq!(modo.aviso(), None);
