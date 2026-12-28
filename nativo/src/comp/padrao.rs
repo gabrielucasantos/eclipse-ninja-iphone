@@ -167,6 +167,7 @@ pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Result<Montagem, String>
         let meu = principal(*id).is_some();
         let retrato_do_meu = || conta.ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(*id, |ninja| ninja.id);
         Membro {
+            id: if meu { retrato_do_meu() } else { *id },
             nome: if meu { "Seu personagem".into() } else { nome(*id) },
             casa: *casa,
             retrato: retrato(if meu { retrato_do_meu() } else { *id }),

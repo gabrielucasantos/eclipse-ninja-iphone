@@ -2,6 +2,7 @@
 //!
 //! Todas as funções `en_…` são chamadas da thread principal, menos `en_som`, que é da thread de áudio.
 
+pub mod aplicar;
 pub mod arquivos;
 pub mod automatico;
 pub mod carregadores;
@@ -13,6 +14,8 @@ pub mod nitidez;
 pub mod ocupacao;
 pub mod pedidos;
 pub mod rede;
+pub mod registro;
+pub mod travadas;
 pub mod video;
 
 use arquivos::{Antecipado, Armazem, Publicacao, Trabalho};
@@ -291,9 +294,12 @@ pub fn abrir(desenho: Box<dyn RenderBackend>, tamanho: Tamanho) -> Result<(), St
 pub extern "C" fn en_quadro() -> *mut c_char {
     let motivo = com_jogo(|jogo| {
         jogo.quadro();
-        jogo.conexao.caiu.load(Relaxed).then(|| jogo.conexao.motivo())
+        jogo.conexao.caiu.load(Relaxed).then(|| {
+            let troca = jogo.aplicar.as_ref().and_then(aplicar::Aplicar::interrompida);
+            [Some(jogo.conexao.motivo()), troca].into_iter().flatten().collect::<Vec<_>>().join(" ")
+        })
     });
-    motivo.flatten().map_or(std::ptr::null_mut(), |motivo| devolver(motivo.to_owned()))
+    motivo.flatten().map_or(std::ptr::null_mut(), devolver)
 }
 
 /// Liga ou desliga o modo automático, que só mexe nos botões de luta do próprio jogo.
@@ -518,7 +524,7 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
         return;
     };
     let conta = comp::Conta { patente, ..conta };
-    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, apice: _, patente: _, em_luta } = &conta;
+    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, apice: _, patente: _, registro: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
         "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; bolsa: {:?}; em luta: {em_luta}",
@@ -604,6 +610,32 @@ pub extern "C" fn en_comp() -> *mut c_char {
             devolver(serde_json::json!({ "montagem": montagem, "imagens": imagens }).to_string())
         }
     }
+}
+
+/// Põe um time na formação do jogo; anda com os quadros e sai em `en_aplicacao`. `patente` é a do Teste do Ápice, de 0
+/// Genin a 5 Sábio, ou -1 para a formação normal.
+/// `time` são quatro `ninja:casa` separados por vírgula.
+/// # Safety
+/// `time` deve ser um texto C válido.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn en_aplicar(patente: i32, time: *const c_char) {
+    let time = unsafe { ler(time) };
+    let posto = |posto: &str| posto.split_once(':').and_then(|(id, casa)| Some((id.parse().ok()?, casa.parse().ok()?)));
+    let time = time.split(',').filter_map(posto).collect();
+    let onde = u32::try_from(patente).map_or(aplicar::Onde::Normal, aplicar::Onde::Apice);
+    com_jogo(|jogo| {
+        // Uma troca no meio não pode ser abandonada.
+        if jogo.aplicar.as_ref().is_none_or(aplicar::Aplicar::acabou) {
+            jogo.aplicar = Some(aplicar::Aplicar::novo(onde, time));
+        }
+    });
+}
+
+/// Em JSON, `andamento`, `feito` ou `erro`, com o que dizer ao jogador; nulo se nada foi pedido.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_aplicacao() -> *mut c_char {
+    let estado = com_jogo(|jogo| jogo.aplicar.as_ref().map(|aplicar| serde_json::json!(aplicar.estado).to_string()));
+    estado.flatten().map_or(std::ptr::null_mut(), devolver)
 }
 
 /// Baixa os arquivos antes de jogar: todos, ou todos menos lutas e animações de história.

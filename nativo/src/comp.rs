@@ -4,6 +4,7 @@
 //! A conta de verdade é do servidor. Aqui a luta é simulada com as fichas do jogo, com os bônus que os
 //! textos das passivas descrevem e com as regras do simulador de correntes da tela de talentos.
 
+use crate::registro::{self, PVP, Registro, Tres};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read};
@@ -17,7 +18,7 @@ const TALENTOS: &str = "config/skill/talentskillconfigcfg.xml";
 pub const ARQUIVOS: [&str; 4] = [HABILIDADES, DOS_NINJAS, NINJAS, TALENTOS];
 
 /// O principal e mais três.
-const TAMANHO_DO_TIME: usize = 4;
+pub const TAMANHO_DO_TIME: usize = 4;
 /// O chakra chega a 20 na primeira rodada, 40 na segunda, até o limite.
 const CHAKRA_POR_RODADA: i32 = 20;
 const CHAKRA_MAXIMO: i32 = 100;
@@ -864,6 +865,8 @@ pub struct Conta {
     pub apice: Option<Vec<(Ninja, u32)>>,
     /// A patente escolhida no Teste do Ápice, de 0 (Genin) a 5 (Sábio).
     pub patente: usize,
+    /// As lutas dele no PvP e no Teste do Ápice.
+    pub registro: Registro,
     /// No meio de uma luta o app não pede nada ao servidor.
     pub em_luta: bool,
 }
@@ -1361,6 +1364,9 @@ struct Busca<'a> {
     fortes: Vec<Time>,
     /// A força de cada unidade no PvP de todos os servidores, de 0 a 1. Vazio fora do PvP.
     mundo: Vec<f64>,
+    /// Quanto cada unidade ajuda nas lutas do jogador, e os times que já perderam demais. Vazio sem lutas.
+    ajuda: Vec<f64>,
+    reprovados: Vec<Tres>,
 }
 
 /// O ranking no PvP.
@@ -1489,7 +1495,7 @@ struct Copia {
     da_classe: bool,
 }
 
-fn vez_da_casa(casa: usize) -> usize {
+pub fn vez_da_casa(casa: usize) -> usize {
     ORDEM_DAS_CASAS.iter().position(|outra| *outra == casa).unwrap_or(ORDEM_DAS_CASAS.len())
 }
 
@@ -1721,9 +1727,9 @@ impl<'a> Busca<'a> {
         // O outro time também bate: quem aguenta o dobro bate por mais tempo.
         let forca = dano * self.vida(time);
         let Some(uso) = self.uso.as_ref().filter(|_| forca > 0.0) else {
-            return forca;
+            return forca * (1.0 + self.aprendido(time)).max(1e-6);
         };
-        PESO_DO_RANKING * uso.acordo(&time.ordem) + (1.0 - PESO_DO_RANKING) * forca / uso.maior_forca
+        self.aprendido(time) + PESO_DO_RANKING * uso.acordo(&time.ordem) + (1.0 - PESO_DO_RANKING) * forca / uso.maior_forca
             + PESO_DO_MUNDO * self.no_mundo(&time.ordem)
             + PESO_DA_CASA * acordo
             + PESO_DOS_TALENTOS * uso.talentos_pesados.acordo(self.escolhidos(time), self.talentos.linhas.len())
@@ -1732,6 +1738,79 @@ impl<'a> Busca<'a> {
     /// A força média dos três no PvP de todos os servidores.
     fn no_mundo(&self, ordem: &[usize]) -> f64 {
         ordem.iter().filter_map(|&quem| self.mundo.get(quem)).sum::<f64>() / (TAMANHO_DO_TIME - 1) as f64
+    }
+
+    fn aprender(&mut self, registro: &Registro, campo: usize) {
+        let ajuda = registro.ajuda_de_cada(campo);
+        self.ajuda = self.unidades.iter().map(|unidade| ajuda.get(&unidade.id).copied().unwrap_or(0.0)).collect();
+        self.reprovados = registro.reprovados(campo);
+    }
+
+    /// Quanto as lutas do jogador somam à chance de o time vencer. O que já perdeu demais sai da conta.
+    fn aprendido(&self, time: &Time) -> f64 {
+        const REPROVADO: f64 = 10.0;
+        if self.ajuda.is_empty() {
+            return 0.0;
+        }
+        let ajuda: f64 = time.ordem.iter().filter_map(|&quem| self.ajuda.get(quem)).sum();
+        if self.reprovados.contains(&self.tres(time)) { ajuda - REPROVADO } else { ajuda }
+    }
+
+    /// Os ninjas do time, sem o principal, como o registro os guarda.
+    fn tres(&self, time: &Time) -> Tres {
+        let mut ids = time.ordem.iter().filter(|&&quem| quem != self.principal).map(|&quem| self.unidades[quem].id);
+        registro::tres(std::array::from_fn(|_| ids.next().unwrap_or(0)))
+    }
+
+    /// O que as lutas dele dizem deste time.
+    fn contar_as_lutas(&self, time: &Time, registro: &Registro, campo: usize) -> String {
+        let vezes = |quantas: usize| if quantas == 1 { "1 luta".to_owned() } else { format!("{quantas} lutas") };
+        let mut texto = match registro.placar(campo, self.tres(time)) {
+            (_, 0) if self.reprovados.is_empty() => " Você ainda não lutou com este time: o app anota cada luta sozinho e aprende com ela.".to_owned(),
+            (_, 0) => " Time novo, no lugar do que estava perdendo.".to_owned(),
+            (vitorias, total) => format!(" Com este time você venceu {vitorias} de {}.", vezes(total)),
+        };
+        let nome = |id: u32| self.unidades.iter().find(|unidade| unidade.id == id).map(|unidade| unidade.nome);
+        let (melhor, pior) = registro.extremos(campo);
+        if let Some(nome) = melhor.and_then(nome) {
+            texto += &format!(" Nas suas lutas, quem mais ajuda é {nome}.");
+        }
+        if let Some(nome) = pior.and_then(nome) {
+            texto += &format!(" Quem mais atrapalha é {nome}.");
+        }
+        texto
+    }
+
+    fn minhas_lutas(&self, time: &Time, registro: &Registro, campo: usize) -> Option<[usize; 2]> {
+        let (vitorias, total) = registro.placar(campo, self.tres(time));
+        (total > 0).then_some([vitorias, total])
+    }
+
+    /// Os mesmos ninjas, se o jogador ainda tem todos, com a melhor ordem, talentos e ajuda para eles.
+    fn manter(&self, time: Tres, desistiu: &(dyn Fn() -> bool + Sync)) -> Option<Time> {
+        let achar = |id: u32| self.unidades[..self.disponiveis].iter().position(|unidade| unidade.id == id);
+        let tres = [achar(time[0])?, achar(time[1])?, achar(time[2])?];
+        let valor = |time: &Time| self.adversarios.as_ref().map_or_else(|| self.nota(time), |contra| self.valor(time, contra).0);
+        let saidas: Vec<Time> = (0..TAMANHO_DO_TIME).filter_map(|vez| {
+            let mut ordem = tres.to_vec();
+            ordem.insert(vez, self.principal);
+            let talentos = self.talentos.linhas.iter().map(|_| 0).collect();
+            let ajuda = (!self.ajudas.is_empty()).then_some(0);
+            let time = Time { ordem: ordem.try_into().ok()?, talentos, ajuda, esotericas: [true; TAMANHO_DO_TIME], invocacao: None };
+            self.permitido(&time).then(|| self.arrumar(time))
+        }).collect();
+        let achados = em_partes(&saidas, |saida| {
+            let (mut melhor, mut maior) = (saida.clone(), valor(saida));
+            while !desistiu() {
+                let vizinhos = self.vizinhos(&melhor).into_iter().filter(|novo| self.tres(novo) == time);
+                match vizinhos.map(|novo| (valor(&novo), novo)).max_by(|a, b| a.0.total_cmp(&b.0)) {
+                    Some((nota, novo)) if nota > maior + 1e-9 => (maior, melhor) = (nota, novo),
+                    _ => break,
+                }
+            }
+            (maior, melhor)
+        });
+        achados.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, time)| time)
     }
 
     /// Dois do mesmo personagem não entram juntos.
@@ -1819,7 +1898,7 @@ impl<'a> Busca<'a> {
         let acordo = self.uso.as_ref().map_or(0.0, |uso| {
             uso.acordo(&time.ordem) + uso.talentos_pesados.acordo(self.escolhidos(time), self.talentos.linhas.len())
         });
-        (esperadas / adversarios.quantos() as f64 + PESO_NA_FINAL * acordo + MUNDO_NA_FINAL * self.no_mundo(&time.ordem), esperadas)
+        (esperadas / adversarios.quantos() as f64 + PESO_NA_FINAL * acordo + MUNDO_NA_FINAL * self.no_mundo(&time.ordem) + self.aprendido(time), esperadas)
     }
 
     /// Os que mais vencem os times do ranking, com quantas lutas cada um venceria. Metade dos finalistas joga como
@@ -1899,7 +1978,7 @@ impl<'a> Busca<'a> {
         achados.retain(|(time, nota)| {
             let mut ninjas = time.ordem.to_vec();
             ninjas.sort_unstable();
-            let novo = *nota > 0.0 && !vistos.contains(&ninjas);
+            let novo = *nota != 0.0 && !vistos.contains(&ninjas);
             if novo {
                 vistos.push(ninjas);
             }
@@ -1912,6 +1991,8 @@ impl<'a> Busca<'a> {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Membro {
+    /// Para aplicar no jogo.
+    pub id: u32,
     pub nome: String,
     /// De 0 a 8, por linhas; a coluna da direita é a da frente.
     pub casa: usize,
@@ -1975,6 +2056,8 @@ pub struct Sugestao {
     pub times_do_ranking: usize,
     /// O que mais o jogador precisa saber.
     pub observacao: String,
+    /// Quantas ele venceu e quantas lutou com este time no PvP ou na patente do Ápice, se já lutou.
+    pub minhas_lutas: Option<[usize; 2]>,
     /// As lutas contra os times do ranking, só no PvP.
     pub placar: Option<Lutas>,
     /// Na ordem de ação.
@@ -2067,10 +2150,25 @@ pub fn montar(
     if aba == Aba::Padrao {
         return padrao::montar(fichas, &conta);
     }
-    let (busca, aviso) = preparar(fichas, conta, &[], aba, desistiu)?;
-    let melhores = if aba == Aba::Pvp { busca.vencedores(PARTIDAS, desistiu) } else { busca.melhores(desistiu) };
-    let maior = melhores.first().ok_or(NENHUM_TIME)?.1;
-    let sugestoes = melhores.iter().map(|(time, nota)| busca.descrever(time, (*nota / maior).min(1.0))).collect();
+    let registro = conta.registro.clone();
+    let (mut busca, aviso) = preparar(fichas, conta, &[], aba, desistiu)?;
+    let primeiro = |times: Vec<(Time, f64)>| times.into_iter().next().map(|(time, _)| time).ok_or(NENHUM_TIME);
+    let sugestao = if aba == Aba::Pvp {
+        busca.aprender(&registro, PVP);
+        // Enquanto o que ele já usou vence o bastante, é o mesmo.
+        let mantido = registro.aprovados(PVP).into_iter().find_map(|time| busca.manter(time, desistiu));
+        let time = match mantido {
+            Some(time) => time,
+            None => primeiro(busca.vencedores(PARTIDAS, desistiu))?,
+        };
+        let mut sugestao = busca.descrever(&time, 1.0);
+        sugestao.observacao = format!("{} {}", busca.contar_as_lutas(&time, &registro, PVP).trim(), sugestao.observacao);
+        sugestao.minhas_lutas = busca.minhas_lutas(&time, &registro, PVP);
+        sugestao
+    } else {
+        busca.descrever(&primeiro(busca.melhores(desistiu))?, 1.0)
+    };
+    let sugestoes = vec![sugestao];
     Ok(Montagem { titulo: aba.regra().titulo, aviso, sugestoes, evolucao: None, padrao: None })
 }
 
@@ -2085,7 +2183,7 @@ fn preparar<'a>(
 ) -> Result<(Busca<'a>, Option<String>), String> {
     // Na aba Evoluir são várias buscas, e bastam mais curtas.
     let (voltas, aba) = if aba == Aba::Evoluir { (1, Aba::Pvp) } else { (PARTIDAS, aba) };
-    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, apice: _, patente: _, em_luta } = conta;
+    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, apice: _, patente: _, registro: _, em_luta } = conta;
     let tente = if em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
     let ninjas = &ninjas[..];
     let escala = Escala::nova(fichas, ninjas);
@@ -2200,6 +2298,8 @@ fn preparar<'a>(
         uso: None,
         fortes: Vec::new(),
         mundo: Vec::new(),
+        ajuda: Vec::new(),
+        reprovados: Vec::new(),
     };
     // Dois da mesma pessoa não entram juntos.
     let mut maiores: Vec<usize> = Vec::new();
@@ -2331,6 +2431,7 @@ impl Busca<'_> {
         });
         let ninjas = (0..TAMANHO_DO_TIME).map(|posicao| {
             Membro {
+                id: self.unidades[time.ordem[posicao]].id,
                 nome: nome(posicao).to_owned(),
                 casa: postos.casas[posicao],
                 retrato: retrato(self.unidades[time.ordem[posicao]].id),
@@ -2433,6 +2534,7 @@ impl Busca<'_> {
             usados: usados.collect(),
             times_do_ranking: self.uso.as_ref().map_or(0, |uso| uso.times),
             observacao: format!("{}{do_ranking}", self.aba.regra().recado),
+            minhas_lutas: None,
             placar,
             ninjas: ninjas.collect(),
             esotericas,
@@ -2540,7 +2642,7 @@ mod tests {
         let times: Vec<_> = [(14, "Genin"), (17, "Chunin"), (20, "Jonin"), (23, "Kage"), (26, "Super Kage"), (30, "Sábio")].into_iter().enumerate().map(|(patente, (limite, nome))| {
             let montagem = montar(&fichas, Conta { patente, ..minha.clone() }, Aba::Apice, &|| false).unwrap();
             assert_eq!(montagem.titulo, format!("Teste do Ápice · {nome}"));
-            assert!((1..=SUGESTOES).contains(&montagem.sugestoes.len()));
+            assert_eq!(montagem.sugestoes.len(), 1);
             for sugestao in &montagem.sugestoes {
                 let preco = |nome: &str| ninjas.iter().position(|(_, outro, _)| *outro == nome).map_or(0, |i| precos[i]);
                 let gasto: u32 = sugestao.ninjas.iter().map(|ninja| preco(&ninja.nome)).sum();
@@ -2559,9 +2661,69 @@ mod tests {
         let com_o_forte = |i: usize| times[i].ninjas.iter().any(|ninja| ninja.nome == "Forte");
         assert!(!com_o_forte(0) && com_o_forte(5));
         assert!(!Aba::Apice.com_ranking());
+        // O que as lutas dele ensinam muda o time.
+        let com = |lutas: &[(usize, [u32; 3], &[u32], bool)]| {
+            let registro = Registro::de_teste(lutas);
+            let sugestao = montar(&fichas, Conta { patente: 5, registro, ..minha.clone() }, Aba::Apice, &|| false).unwrap().sugestoes.remove(0);
+            let mut nomes: Vec<_> = sugestao.ninjas.iter().map(|ninja| ninja.nome.clone()).filter(|nome| ninjas.iter().any(|(_, outro, _)| !outro.is_empty() && outro == nome)).collect();
+            nomes.sort();
+            (nomes, sugestao.observacao)
+        };
+        let id = |nome: &str| ninjas.iter().find(|(_, outro, _)| *outro == nome).unwrap().0;
+        let (primeiro, texto) = com(&[]);
+        assert!(texto.contains("ainda não lutou com este time"), "{texto}");
+        let dele: [u32; 3] = std::array::from_fn(|i| id(&primeiro[i]));
+        // Perdeu duas: outro time, e o que perdeu não volta.
+        let (novo, texto) = com(&[(5, dele, &[], false), (5, dele, &[], false)]);
+        assert!(novo != primeiro && texto.contains("Time novo"), "{novo:?} {texto}");
+        // Venceu com um fraco: continua com ele, mesmo que a simulação prefira outro, e só naquela patente.
+        let (mantido, texto) = com(&[(5, [20, 30, 40], &[], true), (5, [20, 30, 40], &[], false)]);
+        assert_eq!(mantido, ["A", "B", "C"]);
+        assert!(texto.contains("você venceu 1 de 2 lutas"), "{texto}");
+        assert_ne!(com(&[(0, [20, 30, 40], &[], true)]).0, ["A", "B", "C"]);
+        // O forte perde com qualquer colega: sai do time, e a folha diz por quê.
+        let (sem_ele, texto) = com(&[
+            (5, [20, 30, 80], &[], false), (5, [20, 40, 80], &[], false), (5, [30, 50, 80], &[], false), (5, [40, 50, 80], &[], false),
+            (5, [50, 60, 80], &[], false), (5, [20, 60, 80], &[], false), (4, [20, 30, 50], &[], true), (4, [20, 40, 60], &[], true),
+        ]);
+        assert!(!sem_ele.contains(&"Forte".to_owned()) && texto.contains("Quem mais atrapalha é Forte"), "{sem_ele:?} {texto}");
         // Sem a lista do evento não dá para adivinhar os preços.
         let erro = montar(&fichas, Conta { apice: None, ..minha }, Aba::Apice, &|| false).unwrap_err();
         assert!(erro.contains("Teste do Ápice"), "{erro}");
+    }
+
+    /// Vem uma comp só: a que ele já provou, e outra quando ela perde demais. Vale com e sem o ranking.
+    #[test]
+    fn no_pvp_aprende_com_as_lutas_dele() {
+        let ninjas: [(u32, &str, &[u32]); 7] = [
+            (10_000_101, "", &[]), (20, "A", &[6]), (30, "B", &[6]), (40, "C", &[6]), (50, "D", &[6]), (60, "E", &[6]), (70, "F", &[6]),
+        ];
+        let fichas = fichas(&HABILIDADES, &ninjas, &[6]);
+        let mut meus = meus(&ninjas.map(|(id, ..)| id));
+        for (i, ninja) in meus.iter_mut().enumerate() {
+            ninja.vida = Some(100.0 + 10.0 * i as f64);
+        }
+        for ranking in [None, Some(vec![sem_casas(vec![20, 30, 40]); 5])] {
+            let com = |lutas: &[(usize, [u32; 3], &[u32], bool)]| {
+                let conta = Conta { registro: Registro::de_teste(lutas), ranking: ranking.clone(), ..conta(meus.clone()) };
+                let montagem = montar(&fichas, conta, Aba::Pvp, &|| false).unwrap();
+                assert_eq!(montagem.sugestoes.len(), 1);
+                let sugestao = montagem.sugestoes[0].clone();
+                let mut ids: Vec<u32> = sugestao.ninjas.iter().filter_map(|membro| ninjas[1..].iter().find(|(_, nome, _)| *nome == membro.nome)).map(|(id, ..)| *id).collect();
+                ids.sort_unstable();
+                (<[u32; 3]>::try_from(ids).unwrap(), sugestao)
+            };
+            let (primeiro, sugestao) = com(&[]);
+            assert!(sugestao.minhas_lutas.is_none() && sugestao.observacao.starts_with("Você ainda não lutou"), "{}", sugestao.observacao);
+            let (novo, _) = com(&[(PVP, primeiro, &[], false), (PVP, primeiro, &[], false)]);
+            assert_ne!(novo, primeiro);
+            let outro = if primeiro == [50, 60, 70] { [20, 30, 40] } else { [50, 60, 70] };
+            let (mantido, sugestao) = com(&[(PVP, outro, &[], true), (PVP, outro, &[], false)]);
+            assert_eq!((mantido, sugestao.minhas_lutas), (outro, Some([1, 2])));
+            // As do Ápice não contam aqui, e um time com um ninja que ele não tem não volta.
+            assert_eq!(com(&[(1, outro, &[], true)]).0, primeiro);
+            assert!(com(&[(PVP, [20, 30, 99], &[], true)]).1.minhas_lutas.is_none());
+        }
     }
 
     #[test]
@@ -2771,7 +2933,7 @@ mod tests {
     }
 
     fn busca<'a>(fichas: &'a Fichas, unidades: Vec<Unidade<'a>>, principal: usize, talentos: Talentos) -> Busca<'a> {
-        Busca { aba: Aba::Forca, fichas, disponiveis: unidades.len(), adversarios: None, fortes: Vec::new(), unidades, principal, talentos, taticas: Vec::new(), taticas_iguais: Vec::new(), ajudas: Vec::new(), sem_tatica: String::new(), sem_ajuda: String::new(), uso: None, mundo: Vec::new() }
+        Busca { aba: Aba::Forca, fichas, disponiveis: unidades.len(), adversarios: None, fortes: Vec::new(), unidades, principal, talentos, taticas: Vec::new(), taticas_iguais: Vec::new(), ajudas: Vec::new(), sem_tatica: String::new(), sem_ajuda: String::new(), uso: None, mundo: Vec::new(), ajuda: Vec::new(), reprovados: Vec::new() }
     }
 
     fn na_forca(fichas: &Fichas, conta: Conta) -> Result<Montagem, String> {

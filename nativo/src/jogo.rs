@@ -1,7 +1,9 @@
 //! O jogo rodando no Ruffle: arquivos vindos do armazém do app, conexões pelo túnel, som e teclado.
 
+use crate::aplicar::Aplicar;
 use crate::arquivos::{ORIGEM, Publicacao};
 use crate::automatico::Automatico;
+use crate::registro::Anotador;
 use crate::comp::pacotes::Bolsa;
 use crate::comp::{Aba, Conta, Ninja, Talentos, Tatica, TimeDoRanking, principal};
 use crate::conta::{Conexao, Sessao, tunel};
@@ -10,6 +12,7 @@ use crate::esquecidos;
 use crate::nitidez::Nitidez;
 use crate::ocupacao;
 use crate::pedidos::{Dados, Pedidos};
+use crate::travadas::{Contas, Passos, Travadas};
 use async_channel::{Receiver, Sender};
 use futures::executor::{LocalPool, LocalSpawner};
 use futures::task::LocalSpawnExt;
@@ -35,7 +38,7 @@ use ruffle_core::loader::Error;
 use ruffle_core::socket::{SocketAction, SocketHandle};
 use ruffle_core::{
     FloatDuration, Player, PlayerBuilder, PlayerEvent, StageAlign, StageScaleMode, TickMode, ViewportDimensions,
-    impl_audio_mixer_backend, swf,
+    impl_audio_mixer_backend, stall_sampler, swf,
 };
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::quality::StageQuality;
@@ -347,6 +350,10 @@ pub struct Jogo {
     /// Quando a tela de luta apareceu pela última vez, e se ela está lá agora.
     ultima_luta: Instant,
     luta_aberta: bool,
+    /// As lutas do PvP e do Teste do Ápice, uma lista por conta.
+    anotador: Anotador,
+    /// A formação que está sendo posta no jogo, ou como acabou a última.
+    pub aplicar: Option<Aplicar>,
     carregando: bool,
     /// Quantas limpezas de memória inteiras já foram conferidas.
     limpezas: u32,
@@ -365,6 +372,7 @@ pub struct Jogo {
     /// Conta o tempo em voltas de `VOLTA`, e quando começou a atual.
     voltas: u32,
     volta: Instant,
+    travadas: Travadas,
     pub automatico: Automatico,
 }
 
@@ -632,6 +640,7 @@ impl Jogo {
         let conexao = Arc::new(Conexao::default());
         let arquivo_das_ajudas = publicacao.armazem.ao_lado(&format!("ajuda-ninja-{}.json", sessao.apelido()));
         let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("times-do-ranking-3-{}.json", sessao.apelido()));
+        let anotador = Anotador::novo(publicacao.armazem.ao_lado(&format!("lutas-{}.json", sessao.apelido())));
         let mixer = AudioMixer::new(2, crate::AMOSTRAS_POR_SEGUNDO);
         let som = mixer.proxy();
         let base = Url::parse(&format!("{}/", publicacao.base(sessao.uin))).map_err(|e| e.to_string())?;
@@ -681,7 +690,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), automatico: Automatico::default() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), automatico: Automatico::default() }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador. Vazio antes de entrar no mundo.
@@ -720,7 +729,7 @@ impl Jogo {
         let bolsa = ler_a_bolsa(&mut player);
         drop(player);
         let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
-        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), bolsa, apice: self.apice.clone(), patente: 0, em_luta: self.em_luta }
+        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), bolsa, apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }
     }
 
     /// Começa a pedir ao servidor o que falta para a melhor comp. Continua em `andar_pedidos`.
@@ -789,6 +798,8 @@ impl Jogo {
     }
 
     pub fn quadro(&mut self) {
+        let (contas, comeco) = (Contas::agora(), Instant::now());
+        stall_sampler::begin();
         // As tarefas travam o player por conta própria: rodam antes de ele ser travado aqui.
         self.tarefas.run_until_stalled();
         let agora = Instant::now();
@@ -810,6 +821,9 @@ impl Jogo {
         }
         if !self.de_fundo && ver_janelas {
             self.enquadrar();
+            if self.luta_aberta {
+                self.anotador.olhar(&mut self.player.lock().unwrap());
+            }
             if self.ajudas_vistas.elapsed() >= INTERVALO_DA_AJUDA {
                 self.guardar_ajudas();
             }
@@ -817,6 +831,9 @@ impl Jogo {
         // Em segundo plano há só um quadro por segundo.
         if ver_janelas || self.de_fundo {
             self.automatico.andar(&mut self.player.lock().unwrap(), agora);
+            if let Some(aplicar) = &mut self.aplicar {
+                aplicar.andar(&mut self.player.lock().unwrap(), self.em_luta || self.luta_aberta, agora);
+            }
         }
         if ver_janelas {
             self.soltar_esquecidos();
@@ -837,7 +854,9 @@ impl Jogo {
             player.set_memory_is_short(livre < POR_UM_FIO);
         }
         let mut player = self.player.lock().unwrap();
+        let antes_do_jogo = Instant::now();
         player.tick(FloatDuration::from_secs(passou.as_secs_f64()));
+        let visto = stall_sampler::end();
         if self.de_fundo {
             return;
         }
@@ -848,6 +867,13 @@ impl Jogo {
             self.quadros += 1;
             self.desenho += pronto.elapsed();
         }
+        let passos = Passos {
+            tarefas: agora - comeco,
+            app: antes_do_jogo - agora,
+            jogo: pronto - antes_do_jogo,
+            desenho: pronto.elapsed(),
+        };
+        self.travadas.conferir(&mut player, passos, contas, visto, livre_agora());
         drop(player);
         if self.ritmo.0.elapsed() >= INTERVALO_DO_RITMO {
             self.conferir_ritmo();
@@ -922,6 +948,8 @@ impl Jogo {
         let aberta = player.is_on_stage(LUTA);
         if aberta {
             self.ultima_luta = Instant::now();
+        } else if self.luta_aberta {
+            self.anotador.fechou();
         }
         let entre_lutas = self.em_luta
             && !aberta

@@ -36,6 +36,9 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
   `Dictionary` e o `useWeakReference` do `addEventListener` eram ignorados;
 - depois de uma coleta que liberou pouco, a próxima demora mais, a não ser que a memória esteja no fim
   (`full_gc_backoff`);
+- `stall_sampler.rs` olha a pilha de chamadas do jogo quando um quadro demora, para o registro dizer que função travou
+  (`nativo/src/travadas.rs`). Nos quadros normais, custa só a leitura de uma marca a cada chamada;
+- `Player::addresses_on_stage` diz que arquivos as animações na tela usam, para descobrir o golpe da hora;
 - `Player::orphan_classes` diz de que tipo elas são, para o registro do app;
 - `Player::loader_holders` acha o caminho mais curto do que nunca sai da memória até cada `Loader` fora da tela, para o
   registro dizer quem o prende (`player/loader_holders.rs`). Só observa, e para o jogo enquanto procura;

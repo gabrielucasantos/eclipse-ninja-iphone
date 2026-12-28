@@ -69,7 +69,7 @@ index 369c5cc3..b75eccd0 100644
  
  impl Deref for SwfMovie<'_> {
 diff --git a/core/src/avm2.rs b/core/src/avm2.rs
-index b500c9c0..933a7e81 100644
+index b500c9c0..b16f79df 100644
 --- a/core/src/avm2.rs
 +++ b/core/src/avm2.rs
 @@ -68,6 +68,7 @@ pub mod script;
@@ -159,6 +159,25 @@ index b500c9c0..933a7e81 100644
      /// Dispatch an event on all objects in the current execution list.
      ///
      /// `on_type` specifies a class or interface constructor whose instances,
+@@ -640,11 +676,17 @@ impl<'gc> Avm2<'gc> {
+ 
+     /// Pushes an executable on the call stack
+     pub fn push_call(&self, mc: &Mutation<'gc>, method: Method<'gc>) {
+-        self.call_stack.borrow_mut(mc).push(method)
++        if crate::stall_sampler::wanted() {
++            crate::stall_sampler::sample(&self.call_stack.borrow());
++        }
++        self.call_stack.borrow_mut(mc).push(method);
+     }
+ 
+     /// Pops an executable off the call stack
+     pub fn pop_call(&self, mc: &Mutation<'gc>) {
++        if crate::stall_sampler::wanted() {
++            crate::stall_sampler::sample(&self.call_stack.borrow());
++        }
+         self.call_stack.borrow_mut(mc).pop();
+     }
+ 
 diff --git a/core/src/avm2/array.rs b/core/src/avm2/array.rs
 index c4906ade..4ce87349 100644
 --- a/core/src/avm2/array.rs
@@ -182,6 +201,27 @@ index c4906ade..4ce87349 100644
      /// Get the length of the array.
      pub fn length(&self) -> usize {
          match &self {
+diff --git a/core/src/avm2/call_stack.rs b/core/src/avm2/call_stack.rs
+index 53a05f44..92ab9b5f 100644
+--- a/core/src/avm2/call_stack.rs
++++ b/core/src/avm2/call_stack.rs
+@@ -56,6 +56,16 @@ impl<'gc> CallStack<'gc> {
+         }
+     }
+ 
++    /// The name of each function in the stack, from the outside in.
++    pub fn names(&self) -> Vec<String> {
++        let name = |method: &Method<'gc>| {
++            let mut name = WString::new();
++            display_function(&mut name, *method);
++            name.to_utf8_lossy().into_owned()
++        };
++        self.stack.iter().map(name).collect()
++    }
++
+     pub fn is_empty(&self) -> bool {
+         self.stack.is_empty()
+     }
 diff --git a/core/src/avm2/class.rs b/core/src/avm2/class.rs
 index 438da116..35c1a36a 100644
 --- a/core/src/avm2/class.rs
@@ -4323,7 +4363,7 @@ index 00000000..eb3f6a05
 +    CACHES.load(Ordering::Relaxed)
 +}
 diff --git a/core/src/lib.rs b/core/src/lib.rs
-index 25758f83..85c765f0 100644
+index 25758f83..f188e7c6 100644
 --- a/core/src/lib.rs
 +++ b/core/src/lib.rs
 @@ -28,6 +28,7 @@ pub mod focus_tracker;
@@ -4334,15 +4374,16 @@ index 25758f83..85c765f0 100644
  mod html;
  mod input;
  mod library;
-@@ -40,6 +41,7 @@ pub mod pixel_bender;
+@@ -40,6 +41,8 @@ pub mod pixel_bender;
  mod player;
  mod shared_object;
  pub mod socket;
++pub mod stall_sampler;
 +pub mod stats;
  mod streams;
  pub mod string;
  mod system_properties;
-@@ -62,6 +64,10 @@ pub use context_menu::ContextMenuItem;
+@@ -62,6 +65,10 @@ pub use context_menu::ContextMenuItem;
  pub use events::PlayerEvent;
  pub use indexmap;
  pub use loader::LoadBehavior;
@@ -5001,7 +5042,7 @@ index 432b31c3..57573746 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..bf238b0e 100644
+index 2ff44500..b415c3c1 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -1,3 +1,8 @@
@@ -5066,7 +5107,17 @@ index 2ff44500..bf238b0e 100644
  
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
-@@ -2059,6 +2081,7 @@ impl Player {
+@@ -2021,7 +2043,8 @@ impl Player {
+             ),
+             LoadBehavior::Blocking => (ExecutionLimit::none(), false),
+         };
+-        let preload_finished = self.preload(&mut execution_limit);
++        let preload_finished =
++            crate::stats::PRELOAD.measure(|| self.preload(&mut execution_limit));
+ 
+         if !preload_finished && !may_execute_while_streaming {
+             return;
+@@ -2059,6 +2082,7 @@ impl Player {
  
      #[instrument(name = "render", level = "debug", skip_all)]
      fn render_impl<const DRAW_FRAME: bool>(&mut self) {
@@ -5074,7 +5125,7 @@ index 2ff44500..bf238b0e 100644
          let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
  
          if invalidated {
-@@ -2332,6 +2355,7 @@ impl Player {
+@@ -2332,6 +2356,7 @@ impl Player {
                  timers,
                  current_context_menu,
                  needs_render: &mut this.needs_render,
@@ -5082,7 +5133,7 @@ index 2ff44500..bf238b0e 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2446,535 @@ impl Player {
+@@ -2422,11 +2447,535 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -5619,7 +5670,29 @@ index 2ff44500..bf238b0e 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3675,18 @@ impl PlayerBuilder {
+@@ -2459,14 +3008,17 @@ impl Player {
+     /// Update all AVM-based timers (such as created via setInterval).
+     /// Returns the approximate amount of time until the next timer tick.
+     pub fn update_timers(&mut self, dt: FloatDuration) {
+-        self.time_til_next_timer =
+-            self.mutate_with_update_context(|context| Timers::update_timers(context, dt));
++        self.time_til_next_timer = crate::stats::TIMERS.measure(|| {
++            self.mutate_with_update_context(|context| Timers::update_timers(context, dt))
++        });
+     }
+ 
+     /// Update connected Sockets.
+     pub fn update_sockets(&mut self) {
+-        self.mutate_with_update_context(|context| {
+-            Sockets::update_sockets(context);
++        crate::stats::SOCKETS.measure(|| {
++            self.mutate_with_update_context(|context| {
++                Sockets::update_sockets(context);
++            })
+         })
+     }
+ 
+@@ -3127,6 +3679,18 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -5638,7 +5711,7 @@ index 2ff44500..bf238b0e 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3939,1017 @@ mod frame_pacing_tests {
+@@ -3379,3 +3943,1022 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -5720,7 +5793,12 @@ index 2ff44500..bf238b0e 100644
 +    path: &str,
 +) -> Result<Vec<Avm2Value<'gc>>, crate::avm2::Error<'gc>> {
 +    let mut values = vec![start];
-+    for part in path.split('.').filter(|part| !part.is_empty()) {
++    let mut in_text = false;
++    let parts = path.split(|c| {
++        in_text ^= c == '\'';
++        c == '.' && !in_text
++    });
++    for part in parts.filter(|part| !part.is_empty()) {
 +        let mut next = Vec::new();
 +        for value in values {
 +            let value = follow_part(activation, value, part)?;
@@ -6658,10 +6736,10 @@ index 2ff44500..bf238b0e 100644
 +}
 diff --git a/core/src/player/forgotten_assets.rs b/core/src/player/forgotten_assets.rs
 new file mode 100644
-index 00000000..18154f81
+index 00000000..14f80ab9
 --- /dev/null
 +++ b/core/src/player/forgotten_assets.rs
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,309 @@
 +//! For content that keeps the files it loads in a cache, and only lets go of those that nothing uses
 +//! by its own count. Whatever forgets to say that it's done keeps its files there forever, so this
 +//! looks for what really uses them.
@@ -6824,6 +6902,20 @@ index 00000000..18154f81
 +        self.collect_dropped(result)
 +    }
 +
++    /// The addresses of the files that the objects of these classes on the stage use, without repeating
++    /// them: pairs of a class and the name of the property with the address, public or not.
++    pub fn addresses_on_stage(&mut self, users: &[(&str, &str)]) -> Vec<String> {
++        self.mutate_with_update_context(|context| {
++            let objects = with_descendants(vec![context.stage.into()]);
++            let domain = context.avm2.stage_domain();
++            let mut activation = Activation::from_domain(context, domain);
++            let addresses = addresses_of(&mut activation, users, objects).unwrap_or_default();
++            let mut addresses: Vec<_> = addresses.into_iter().collect();
++            addresses.sort();
++            addresses
++        })
++    }
++
 +    /// What was dropped is still in memory: a full collection is worth it now.
 +    fn collect_dropped(&mut self, result: Option<DroppedAssets>) -> Option<DroppedAssets> {
 +        self.needs_gc |= result.as_ref().is_some_and(|result| result.dropped > 0);
@@ -6912,8 +7004,17 @@ index 00000000..18154f81
 +    activation: &mut Activation<'_, 'gc>,
 +    users: &[(&str, &str)],
 +) -> Result<HashSet<String>, Error<'gc>> {
++    let objects = display_objects(activation.context);
++    addresses_of(activation, users, objects)
++}
++
++fn addresses_of<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    users: &[(&str, &str)],
++    objects: Vec<DisplayObject<'gc>>,
++) -> Result<HashSet<String>, Error<'gc>> {
 +    let mut addresses = HashSet::new();
-+    for object in display_objects(activation.context) {
++    for object in objects {
 +        let Some(object) = object.object2() else {
 +            continue;
 +        };
@@ -6935,6 +7036,10 @@ index 00000000..18154f81
 +fn display_objects<'gc>(context: &UpdateContext<'gc>) -> Vec<DisplayObject<'gc>> {
 +    let mut objects: Vec<_> = context.orphan_manager.alive(context.gc()).collect();
 +    objects.push(context.stage.into());
++    with_descendants(objects)
++}
++
++fn with_descendants(mut objects: Vec<DisplayObject<'_>>) -> Vec<DisplayObject<'_>> {
 +    let mut next = 0;
 +    while let Some(object) = objects.get(next).copied() {
 +        if let Some(container) = object.as_container() {
@@ -7787,12 +7892,199 @@ index 00000000..cc2ce919
 +        })
 +    }
 +}
+diff --git a/core/src/stall_sampler.rs b/core/src/stall_sampler.rs
+new file mode 100644
+index 00000000..eded394e
+--- /dev/null
++++ b/core/src/stall_sampler.rs
+@@ -0,0 +1,181 @@
++//! To find out what the content was doing when the player stalls: while an update takes too long, looks
++//! at the call stack of AVM2 every few milliseconds.
++//!
++//! Another thread keeps the time, so all that a call costs otherwise is reading a flag. Only the thread of
++//! the player can read the stack, so it does right before the next call begins or the current one ends.
++//! Until then the stack was the same, so all of the time since the previous look belongs to it.
++
++use crate::avm2::CallStack;
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::{LazyLock, Once};
++use std::time::Duration;
++use web_time::Instant;
++
++/// How long an update may take before it's looked at.
++const PATIENCE: Duration = Duration::from_millis(150);
++const PERIOD: Duration = Duration::from_millis(20);
++/// Enough for more than ten seconds.
++const MAX_SAMPLES: usize = 600;
++
++static WANTED: AtomicBool = AtomicBool::new(false);
++/// When the current update began, in milliseconds since `BASE`; 0 between updates.
++static BEGAN: AtomicU64 = AtomicU64::new(0);
++static BASE: LazyLock<Instant> = LazyLock::new(Instant::now);
++
++thread_local! {
++    static SAMPLES: RefCell<Vec<Sample>> = const { RefCell::new(Vec::new()) };
++}
++
++struct Sample {
++    /// When it was taken, like `BEGAN`.
++    at: u64,
++    /// The functions in the stack, from the outside in. Empty while no function of the content runs.
++    names: Vec<String>,
++}
++
++/// What was seen during an update. All times are in milliseconds.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Stall {
++    pub total: u64,
++    pub samples: usize,
++    /// The time when no function of the content was running, such as while loading files.
++    pub outside: u64,
++    /// The functions that took the most by themselves, without those that they called.
++    pub innermost: Vec<(String, u64)>,
++    /// From the outside in, the calls that more than half of the time went through.
++    pub path: Vec<(String, u64)>,
++}
++
++fn now() -> u64 {
++    BASE.elapsed().as_millis() as u64 + 1
++}
++
++/// To be called before an update.
++pub fn begin() {
++    static START: Once = Once::new();
++    START.call_once(|| {
++        LazyLock::force(&BASE);
++        // Without it there are just no samples.
++        let _ = std::thread::Builder::new()
++            .name("stall sampler".into())
++            .spawn(|| {
++                loop {
++                    std::thread::sleep(PERIOD);
++                    let began = BEGAN.load(Relaxed);
++                    if began != 0 && now().saturating_sub(began) >= PATIENCE.as_millis() as u64 {
++                        WANTED.store(true, Relaxed);
++                    }
++                }
++            });
++    });
++    SAMPLES.with_borrow_mut(Vec::clear);
++    WANTED.store(false, Relaxed);
++    BEGAN.store(now(), Relaxed);
++}
++
++/// To be called after an update. Returns nothing if it was quick.
++pub fn end() -> Option<Stall> {
++    let began = BEGAN.swap(0, Relaxed);
++    WANTED.store(false, Relaxed);
++    let samples = SAMPLES.take();
++    let end = now();
++    let slow = began != 0 && end.saturating_sub(began) >= PATIENCE.as_millis() as u64;
++    slow.then(|| summarize(began, &samples, end))
++}
++
++/// Whether it's time to look at the call stack.
++#[inline(always)]
++pub(crate) fn wanted() -> bool {
++    WANTED.load(Relaxed)
++}
++
++#[cold]
++pub(crate) fn sample(stack: &CallStack<'_>) {
++    WANTED.store(false, Relaxed);
++    SAMPLES.with_borrow_mut(|samples| {
++        if samples.len() < MAX_SAMPLES {
++            let names = stack.names();
++            samples.push(Sample { at: now(), names });
++        }
++    });
++}
++
++fn summarize(began: u64, samples: &[Sample], end: u64) -> Stall {
++    let mut timed: Vec<(&[String], u64)> = Vec::new();
++    let mut last = began;
++    for sample in samples {
++        timed.push((&sample.names, sample.at.saturating_sub(last)));
++        last = sample.at;
++    }
++    // Nothing was called since the last one.
++    timed.push((&[], end.saturating_sub(last)));
++
++    let total = end.saturating_sub(began);
++    let outside = timed.iter().filter(|(names, _)| names.is_empty());
++    let outside = outside.map(|(_, time)| time).sum();
++    let mut innermost = add_up(timed.iter().map(|(names, time)| (names.last(), *time)));
++    innermost.truncate(5);
++
++    let mut path = Vec::new();
++    while let Some((name, time)) = add_up(timed.iter().map(|(names, time)| (names.first(), *time)))
++        .into_iter()
++        .next()
++        .filter(|(_, time)| time * 2 > total)
++    {
++        timed.retain(|(names, _)| names.first() == Some(&name));
++        for (names, _) in &mut timed {
++            *names = &names[1..];
++        }
++        path.push((name, time));
++    }
++    Stall {
++        total,
++        samples: samples.len(),
++        outside,
++        innermost,
++        path,
++    }
++}
++
++/// The time of each name, starting with the longest.
++fn add_up<'a>(times: impl Iterator<Item = (Option<&'a String>, u64)>) -> Vec<(String, u64)> {
++    let mut sums: HashMap<&String, u64> = HashMap::new();
++    for (name, time) in times {
++        if let Some(name) = name {
++            *sums.entry(name).or_default() += time;
++        }
++    }
++    let mut sums: Vec<_> = sums.into_iter().map(|(n, t)| (n.clone(), t)).collect();
++    sums.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
++    sums
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn time_goes_to_the_stack_that_was_there() {
++        let samples = [(200, "a b c d"), (220, "a b c e"), (900, "a b c d"), (920, "a b f"), (950, "")]
++            .map(|(at, names)| Sample {
++                at,
++                names: names.split_whitespace().map(String::from).collect(),
++            });
++        let stall = summarize(50, &samples, 1000);
++        let named = |list: &[(&str, u64)]| -> Vec<_> {
++            list.iter().map(|(n, t)| (n.to_string(), *t)).collect()
++        };
++        assert_eq!((stall.total, stall.samples, stall.outside), (950, 5, 80));
++        assert_eq!(stall.path, named(&[("a", 870), ("b", 870), ("c", 850), ("d", 830)]));
++        assert_eq!(stall.innermost, named(&[("d", 830), ("e", 20), ("f", 20)]));
++    }
++
++    #[test]
++    fn a_quick_update_is_no_stall() {
++        begin();
++        assert_eq!(end(), None);
++        assert_eq!(end(), None);
++    }
++}
 diff --git a/core/src/stats.rs b/core/src/stats.rs
 new file mode 100644
-index 00000000..92580a1d
+index 00000000..00cc5918
 --- /dev/null
 +++ b/core/src/stats.rs
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,58 @@
 +//! Adds up where the time of the content's logic goes, so that an app can tell what slows it down.
 +
 +use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -7839,6 +8131,13 @@ index 00000000..92580a1d
 +pub static ORPHANS: Timer = Timer::new();
 +/// The collector's work in small steps, as opposed to `heap::collection_millis`.
 +pub static INCREMENTAL_GC: Timer = Timer::new();
++
++/// Loading the root movie, before each frame.
++pub static PRELOAD: Timer = Timer::new();
++/// Intervals, timeouts and the `Timer` class.
++pub static TIMERS: Timer = Timer::new();
++/// What arrives from the network through sockets, and what the content does with it.
++pub static SOCKETS: Timer = Timer::new();
 +
 +/// How many display objects without a parent there were at the end of the last frame.
 +pub static ORPHAN_COUNT: AtomicU64 = AtomicU64::new(0);

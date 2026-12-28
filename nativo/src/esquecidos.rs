@@ -4,6 +4,9 @@
 
 use ruffle_core::{AssetCache, AssetQueue, AssetUser, DroppedAssets, Player};
 
+/// As animações das lutas e dos personagens, e onde cada uma guarda o endereço do arquivo.
+pub const ANIMACAO: (&str, &str) = ("com.tencent.morefun.naruto.mmefile.render::MmeAssetRender", "url");
+
 const ARQUIVOS: AssetCache = AssetCache {
     class: "com.tencent.morefun.framework.net::MultiThreadLoader",
     entries: "_map",
@@ -11,7 +14,7 @@ const ARQUIVOS: AssetCache = AssetCache {
     uses: "referCount",
     users: &[
         AssetUser { class: "com.tencent.morefun.naruto.plugin.exui.base::Image", manager: "_loader", url: "_url" },
-        AssetUser { class: "com.tencent.morefun.naruto.mmefile.render::MmeAssetRender", manager: "loaderManager", url: "url" },
+        AssetUser { class: ANIMACAO.0, manager: "loaderManager", url: ANIMACAO.1 },
     ],
 };
 
@@ -114,6 +117,12 @@ mod tests {
             "de_dois2,de_outro2,derivada1,devolvida0,efeito1,efeito_esquecido1,esquecida1,janela_fechada1,na_tela1"
         );
         assert_eq!(ler(&mut player, "animacoes(0)"), "a_mostrar,mostrada,pulada,trocada");
+
+        // Só conta o que está na tela: `efeito_esquecido` e `esquecida` já saíram dela.
+        let imagem = ("com.tencent.morefun.naruto.plugin.exui.base::Image", "_url");
+        assert_eq!(player.addresses_on_stage(&[ANIMACAO]), ["efeito"]);
+        let na_tela = player.addresses_on_stage(&[imagem]);
+        assert!(na_tela.contains(&"na_tela".to_string()) && !na_tela.contains(&"esquecida".to_string()), "{na_tela:?}");
 
         // Até a limpeza, o que foi esquecido ainda está na memória.
         player.request_full_collection();
