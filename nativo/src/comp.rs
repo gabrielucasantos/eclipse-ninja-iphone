@@ -31,6 +31,8 @@ const AGUA: u32 = 6;
 mod apice;
 mod duelo;
 pub mod evoluir;
+mod meta;
+pub mod pacotes;
 
 /// Onde o time vai lutar, na ordem dos botões da tela.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,6 +110,9 @@ pub const NIVEL_DAS_TATICAS: u32 = 40;
 pub const NIVEL_DA_AJUDA: u32 = 56;
 /// Quanto da nota no PvP vem de usar os ninjas mais usados no ranking; o resto é a simulação.
 const PESO_DO_RANKING: f64 = 0.7;
+/// Quanto soma à nota a força dos ninjas no PvP de todos os servidores. Pesa pouco: quem vence no topo de um servidor
+/// novo não é quem vence no dos antigos. Serve para não esquecer um ninja forte que poucos do servidor já têm.
+const PESO_DO_MUNDO: f64 = 0.2;
 /// Quanto da parte do ranking vem de os ninjas jogarem juntos lá; o resto é o uso de cada um.
 const PESO_DAS_DUPLAS: f64 = 0.5;
 /// Quanto soma à nota do PvP o ranking concordar com todas as casas: um ninja fora do lugar custa perto do que
@@ -127,6 +132,8 @@ const FINALISTAS: usize = 40;
 const AJUSTADOS: usize = 8;
 /// Quanto jogar como o topo soma na final, onde vencer todas as lutas vale 1.
 const PESO_NA_FINAL: f64 = 0.1;
+/// O mesmo para a força dos ninjas no PvP de todos os servidores.
+const MUNDO_NA_FINAL: f64 = 0.2;
 /// A busca divide o trabalho; o jogo continua aberto atrás.
 const LINHAS_DE_EXECUCAO: usize = 4;
 /// A ordem em que as casas agem: elas vão de 0 a 8, por linhas, e a coluna da direita é a da frente.
@@ -378,6 +385,8 @@ pub struct Fichas {
     talentos: HashMap<u32, Vec<Vec<u32>>>,
     /// De onde vem cada ninja; vazio fora da aba Evoluir.
     origens: HashMap<u32, evoluir::Origem>,
+    /// Só na aba Evoluir, e só se os arquivos vieram.
+    pub pacotes: Option<pacotes::Catalogo>,
 }
 
 type Linha = HashMap<String, Vec<String>>;
@@ -825,6 +834,8 @@ pub struct Conta {
     /// Os números da ajuda ninja liberados e o nível de cada um.
     pub ajudas: Option<Vec<(u32, u32)>>,
     pub ranking: Option<Vec<TimeDoRanking>>,
+    /// Só é pedida para a aba Evoluir.
+    pub bolsa: Option<pacotes::Bolsa>,
     /// Os ninjas que o Teste do Ápice empresta e o preço de cada um em fichas.
     pub apice: Option<Vec<(Ninja, u32)>>,
     /// A patente escolhida no Teste do Ápice, de 0 (Genin) a 5 (Sábio).
@@ -1061,8 +1072,8 @@ struct Resultado {
     perseguicoes: u32,
     /// A corrente mais longa: quem começou, com o quê, e os que perseguiram.
     corrente: Vec<Passo>,
-    /// Quem chegou a soltar a esotérica.
-    soltaram: [bool; TAMANHO_DO_TIME],
+    /// As rodadas em que cada um soltou a esotérica, uma por bit.
+    soltaram: [u16; TAMANHO_DO_TIME],
 }
 
 impl<'a> Luta<'a> {
@@ -1200,7 +1211,7 @@ impl<'a> Luta<'a> {
                 self.chakra -= habilidade.chakra;
                 self.prontas[quem] = rodada + habilidade.recarga.max(1);
                 ataca = habilidade.imediata;
-                self.resultado.soltaram[quem] = true;
+                self.resultado.soltaram[quem] |= 1 << rodada;
                 self.atacar(quem, i, rodada);
                 self.acontecer(Quando::Esoterica, Some(quem), rodada);
                 if self.aba == Aba::Pvp && habilidade.apoio.ataque_extra {
@@ -1324,6 +1335,8 @@ struct Busca<'a> {
     adversarios: Option<duelo::Adversarios<'a>>,
     /// Os melhores sem olhar o que o ranking usa: também disputam as lutas.
     fortes: Vec<Time>,
+    /// A força de cada unidade no PvP de todos os servidores, de 0 a 1. Vazio fora do PvP.
+    mundo: Vec<f64>,
 }
 
 /// O ranking no PvP.
@@ -1587,8 +1600,14 @@ impl<'a> Busca<'a> {
             return forca;
         };
         PESO_DO_RANKING * uso.acordo(&time.ordem) + (1.0 - PESO_DO_RANKING) * forca / uso.maior_forca
+            + PESO_DO_MUNDO * self.no_mundo(&time.ordem)
             + PESO_DA_CASA * acordo
             + PESO_DOS_TALENTOS * uso.talentos.acordo(self.escolhidos(time), self.talentos.linhas.len())
+    }
+
+    /// A força média dos três no PvP de todos os servidores.
+    fn no_mundo(&self, ordem: &[usize]) -> f64 {
+        ordem.iter().filter_map(|&quem| self.mundo.get(quem)).sum::<f64>() / (TAMANHO_DO_TIME - 1) as f64
     }
 
     /// Dois do mesmo personagem não entram juntos.
@@ -1673,7 +1692,7 @@ impl<'a> Busca<'a> {
         let acordo = self.uso.as_ref().map_or(0.0, |uso| {
             uso.acordo(&time.ordem) + uso.talentos.acordo(self.escolhidos(time), self.talentos.linhas.len())
         });
-        (esperadas / adversarios.quantos() as f64 + PESO_NA_FINAL * acordo, esperadas)
+        (esperadas / adversarios.quantos() as f64 + PESO_NA_FINAL * acordo + MUNDO_NA_FINAL * self.no_mundo(&time.ordem), esperadas)
     }
 
     /// Os que mais vencem os times do ranking, com quantas lutas cada um venceria. Metade dos finalistas joga como
@@ -1770,8 +1789,15 @@ pub struct Membro {
     /// De 0 a 8, por linhas; a coluna da direita é a da frente.
     pub casa: usize,
     pub retrato: String,
-    /// A esotérica que ele deve usar.
-    pub esoterica: Option<String>,
+}
+
+/// Uma esotérica e as rodadas em que ela deve sair, a contar de 1.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Vez {
+    pub nome: String,
+    pub retrato: String,
+    pub esoterica: String,
+    pub rodadas: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1826,6 +1852,10 @@ pub struct Sugestao {
     pub placar: Option<Lutas>,
     /// Na ordem de ação.
     pub ninjas: Vec<Membro>,
+    /// Na ordem de soltar.
+    pub esotericas: Vec<Vez>,
+    /// As que é melhor não soltar; vazio se não há.
+    pub sobre_as_esotericas: String,
     pub talentos: Vec<Item>,
     /// A que persegue com o principal: a equipada ou, onde todas estão liberadas, a escolhida.
     pub invocacao: Option<Item>,
@@ -1923,7 +1953,7 @@ fn preparar<'a>(
 ) -> Result<(Busca<'a>, Option<String>), String> {
     // Na aba Evoluir são várias buscas, e bastam mais curtas.
     let (voltas, aba) = if aba == Aba::Evoluir { (1, Aba::Pvp) } else { (PARTIDAS, aba) };
-    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, apice: _, patente: _, em_luta } = conta;
+    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, apice: _, patente: _, em_luta } = conta;
     let tente = if em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
     let ninjas = &ninjas[..];
     let escala = Escala::nova(fichas, ninjas);
@@ -2023,6 +2053,7 @@ fn preparar<'a>(
         sem_ajuda,
         uso: None,
         fortes: Vec::new(),
+        mundo: Vec::new(),
     };
     // Dois da mesma pessoa não entram juntos.
     let mut maiores: Vec<usize> = Vec::new();
@@ -2048,6 +2079,7 @@ fn preparar<'a>(
         let sem_ranking = busca.procurar(FINALISTAS, voltas, desistiu);
         let maior_forca = sem_ranking.first().ok_or(NENHUM_TIME)?.1;
         busca.fortes = sem_ranking.into_iter().map(|(time, _)| time).collect();
+        busca.mundo = busca.unidades.iter().map(|unidade| meta::META.forca_de(unidade.id)).collect();
         busca.uso = Some(Uso { vezes, times: ranking.len(), maior, maior_forca, duplas, maior_dupla, casas, talentos: topo });
     }
     Ok((busca, aviso))
@@ -2078,6 +2110,33 @@ fn item(habilidade: &Habilidade) -> Item {
 }
 
 impl Busca<'_> {
+    /// Qual esotérica soltar primeiro e em que rodadas, e o que dizer das que é melhor guardar.
+    fn guia(&self, time: &Time, soltaram: &[u16; TAMANHO_DO_TIME]) -> (Vec<Vez>, String) {
+        let habilidades = self.habilidades(time);
+        let (mut vezes, mut guardam) = (Vec::new(), Vec::new());
+        for (posicao, &quem) in time.ordem.iter().enumerate() {
+            let Some(esoterica) = habilidades[posicao].iter().find(|h| h.tipo == 2) else {
+                continue;
+            };
+            let nome = if quem == self.principal { "Seu personagem" } else { self.unidades[quem].nome };
+            let rodadas = 0..self.aba.regra().rodadas;
+            let rodadas: Vec<usize> = rodadas.filter(|rodada| soltaram[posicao] >> rodada & 1 == 1).map(|rodada| rodada + 1).collect();
+            let Some(&primeira) = rodadas.first() else {
+                guardam.push(nome);
+                continue;
+            };
+            let vez = Vez { nome: nome.to_owned(), retrato: retrato(self.unidades[quem].id), esoterica: esoterica.nome.clone(), rodadas };
+            // As imediatas saem antes de qualquer ataque da rodada.
+            vezes.push(((primeira, !esoterica.imediata, posicao), vez));
+        }
+        vezes.sort_by_key(|(quando, _)| *quando);
+        let sobre = match &guardam[..] {
+            [] => String::new(),
+            nomes => format!("Não solte a de: {}. O chakra rende mais nas outras.", nomes.join(", ")),
+        };
+        (vezes.into_iter().map(|(_, vez)| vez).collect(), sobre)
+    }
+
     fn descrever(&self, time: &Time, nota: f64) -> Sugestao {
         let nome = |posicao: usize| match time.ordem[posicao] {
             quem if quem == self.principal => "Seu personagem",
@@ -2085,6 +2144,7 @@ impl Busca<'_> {
         };
         let habilidades = self.habilidades(time);
         let resultado = self.lutar(time);
+        let (esotericas, sobre_as_esotericas) = self.guia(time, &resultado.soltaram);
         let postos = self.postar(&self.taticas, time, &resultado);
         // Sem ganho, a folha diz que nenhuma serve.
         let com_ajuda = |ajuda| self.dano(&Time { ajuda, ..time.clone() });
@@ -2099,12 +2159,10 @@ impl Busca<'_> {
             },
         });
         let ninjas = (0..TAMANHO_DO_TIME).map(|posicao| {
-            let esoterica = habilidades[posicao].iter().find(|h| h.tipo == 2);
             Membro {
                 nome: nome(posicao).to_owned(),
                 casa: postos.casas[posicao],
                 retrato: retrato(self.unidades[time.ordem[posicao]].id),
-                esoterica: esoterica.filter(|_| resultado.soltaram[posicao]).map(|h| h.nome.clone()),
             }
         });
         let talentos = self.talentos.linhas.iter().zip(&time.talentos).filter_map(|(linha, &i)| linha.get(i));
@@ -2130,6 +2188,9 @@ impl Busca<'_> {
             if !nas_casas.is_empty() {
                 texto += &format!(" Na mesma casa no ranking: {}.", nas_casas.join(", "));
             }
+            // Só os fortes: um tier baixo lá fora não diz que o ninja é ruim neste servidor.
+            let fortes = time.ordem.iter().filter_map(|&quem| Some((self.unidades[quem].nome, *self.mundo.get(quem)?)));
+            texto += &meta::tiers(fortes.filter(|(_, forca)| *forca >= meta::FORTE));
             texto + &self.talentos_do_topo(uso, time)
         });
         let mut sobre_a_tatica = match postos.tatica {
@@ -2194,6 +2255,8 @@ impl Busca<'_> {
             observacao: format!("{}{do_ranking}", self.aba.regra().recado),
             placar,
             ninjas: ninjas.collect(),
+            esotericas,
+            sobre_as_esotericas,
             talentos: talentos.filter_map(|id| self.fichas.habilidades.get(id)).map(item).collect(),
             sobre_a_invocacao: match invocacao {
                 Some(_) if time.invocacao.is_some() => "Todas estão liberadas aqui: esta é a que mais rende neste time.",
@@ -2512,7 +2575,7 @@ mod tests {
     }
 
     fn busca<'a>(fichas: &'a Fichas, unidades: Vec<Unidade<'a>>, principal: usize, talentos: Talentos) -> Busca<'a> {
-        Busca { aba: Aba::Forca, fichas, disponiveis: unidades.len(), adversarios: None, fortes: Vec::new(), unidades, principal, talentos, taticas: Vec::new(), taticas_iguais: Vec::new(), ajudas: Vec::new(), sem_tatica: String::new(), sem_ajuda: String::new(), uso: None }
+        Busca { aba: Aba::Forca, fichas, disponiveis: unidades.len(), adversarios: None, fortes: Vec::new(), unidades, principal, talentos, taticas: Vec::new(), taticas_iguais: Vec::new(), ajudas: Vec::new(), sem_tatica: String::new(), sem_ajuda: String::new(), uso: None, mundo: Vec::new() }
     }
 
     fn na_forca(fichas: &Fichas, conta: Conta) -> Result<Montagem, String> {
@@ -2980,6 +3043,20 @@ mod tests {
     }
 
     #[test]
+    fn o_guia_diz_qual_esoterica_sai_primeiro() {
+        let fichas = fichas(&HABILIDADES, &[(10_000_101, "", &[]), (20, "A", &[2]), (30, "B", &[3])], &[1, 1, 1, 1]);
+        let mut esoterica = habilidade(2);
+        esoterica.nome = "E".into();
+        let mut unidades: Vec<_> = fortes(&[10_000_101, 20, 30, 20]).iter().filter_map(|n| Unidade::nova(&fichas, n, SEM_ESCALA)).collect();
+        unidades.iter_mut().skip(1).for_each(|unidade| unidade.habilidades = vec![&esoterica]);
+        let busca = busca(&fichas, unidades, 0, Talentos::default());
+        let time = Time { ordem: [1, 2, 0, 3], talentos: vec![0], ajuda: None, esotericas: [true; 4], invocacao: None };
+        let (vezes, sobre) = busca.guia(&time, &[0b100, 0b1001, 0, 0]);
+        assert_eq!(vezes.iter().map(|vez| (&*vez.nome, &vez.rodadas[..])).collect::<Vec<_>>(), [("B", &[1, 4][..]), ("A", &[3][..])]);
+        assert_eq!(sobre, "Não solte a de: A. O chakra rende mais nas outras.");
+    }
+
+    #[test]
     fn a_luta_tem_dois_lados() {
         let ninjas: [(u32, &str, &[u32]); 5] = [(10_000_101, "", &[]), (20, "A", &[2, 6]), (30, "B", &[3, 6]), (40, "C", &[4, 6]), (50, "D", &[6])];
         let fichas = com_vida(fichas(&HABILIDADES, &ninjas, &[6, 1, 6, 6]));
@@ -3147,6 +3224,32 @@ mod tests {
     }
 
     #[test]
+    fn diz_o_que_pegar_nos_pacotes() {
+        let ninjas: [(u32, &str, &[u32]); 6] =
+            [(10_000_101, "", &[]), (20, "A", &[2]), (30, "B", &[3]), (40, "C", &[4]), (50, "D", &[6]), (60, "E", &[])];
+        let mut fichas = com_vida(fichas(&HABILIDADES, &ninjas, &[6, 1, 6, 6]));
+        fichas.pacotes = Some(pacotes::testes::catalogo());
+        let com = |topo: Vec<TimeDoRanking>, itens: &[(u32, u32)], cartas: &[(u32, u32)]| {
+            let itens = itens.iter().map(|(id, quantos)| (*id, *quantos, String::new())).collect();
+            let bolsa = Some(pacotes::Bolsa { itens, cartas: cartas.to_vec() });
+            let conta = Conta { ranking: Some(topo), bolsa, ..conta(fortes(&[10_000_101, 20, 30, 50])) };
+            montar(&fichas, conta, Aba::Evoluir, &|| false).unwrap().evolucao.unwrap()
+        };
+        // O C fecha a corrente e é a escolha; o E não ajuda. Vale mesmo se o ranking não usa o C.
+        for time in [[20, 30, 40], [20, 30, 50]] {
+            let evolucao = com(topo_com(time, &[1]), &[(1, 2), (3, 1)], &[(400, 25)]);
+            let [resgate] = &evolucao.resgates[..] else { panic!("{evolucao:#?}") };
+            assert_eq!((&*resgate.nome, resgate.recruta, &*resgate.como), ("C", true, "Escolha em 2 pacotes Um: fica com 85 de 80 fragmentos."));
+            assert!(evolucao.sobre_os_resgates.contains("Outros pacotes (1)"), "{}", evolucao.sobre_os_resgates);
+            assert_eq!(evolucao.alvos.len(), usize::from(time[2] == 40));
+        }
+        let evolucao = com(topo_com([20, 30, 40], &[1]), &[(1, 1)], &[(400, 25)]);
+        assert!(!evolucao.resgates[0].recruta && evolucao.sobre_os_resgates.starts_with("Nada na bolsa fecha"));
+        assert!(evolucao.alvos[0].origem.ends_with("Você tem 25 de 80 fragmentos."), "{evolucao:#?}");
+        assert!(com(topo_com([20, 30, 40], &[1]), &[(3, 1)], &[]).resgates.is_empty());
+    }
+
+    #[test]
     fn diz_se_vale_trocar_de_principal() {
         // Só o 201 começa a corrente que os ninjas do jogador perseguem.
         let ninjas: [(u32, &str, &[u32]); 5] = [(10_000_101, "[Azul]", &[]), (10_000_201, "[Rubro]", &[]), (20, "A", &[2]), (30, "B", &[3]), (40, "C", &[4])];
@@ -3174,13 +3277,20 @@ mod tests {
         let formacao = evolucao.formacao.as_ref().unwrap();
         let mut time = formacao.time.clone();
         time.sort_unstable();
-        assert_eq!(time, ["A", "B", "C", "Seu personagem"]);
+        assert_eq!(time, ["A", "Azul", "B", "C"]);
+        // No time de cada um joga ele, e não o do jogador.
+        assert!(evolucao.principais.iter().all(|principal| principal.time.contains(&principal.nome)), "{evolucao:#?}");
         let [rubro, azul] = [false, true].map(|atual| evolucao.principais.iter().find(|principal| principal.atual == atual).unwrap());
         assert_eq!(azul.na_formacao, Some(formacao.vence));
         assert!(rubro.na_formacao.unwrap() > formacao.vence, "{evolucao:#?}");
         // Montar o melhor time nunca pode sair pior do que ficar com a formação.
         assert!(evolucao.principais.iter().all(|principal| principal.vence >= principal.na_formacao.unwrap()));
         assert!(evolucao.hoje >= formacao.vence);
+        for principal in &evolucao.principais {
+            let mesma = ["A", "B", "C"].iter().all(|nome| principal.time.iter().any(|outro| outro == nome));
+            assert_eq!(principal.mesma_formacao, mesma, "{principal:#?}");
+            assert!(!mesma || principal.na_formacao == Some(principal.vence));
+        }
         // Formação incompleta, ou com um ninja que a lista não tem: não há com o que comparar.
         assert!(com(&[20, 30]).formacao.is_none() && com(&[20, 30, 99]).formacao.is_none());
     }

@@ -923,7 +923,11 @@ final class CompViewController: UIViewController {
             let nome: String
             let casa: Int
             let retrato: String
-            let esoterica: String?
+        }
+        /// Uma esotérica e as rodadas em que ela deve sair.
+        struct Vez: Decodable {
+            let nome, retrato, esoterica: String
+            let rodadas: [Int]
         }
         struct Elo: Decodable {
             let quem: String
@@ -960,6 +964,9 @@ final class CompViewController: UIViewController {
         let observacao: String
         let placar: Placar?
         let ninjas: [Membro]
+        /// Na ordem de soltar.
+        let esotericas: [Vez]
+        let sobreAsEsotericas: String
         let talentos: [Item]
         /// A que persegue com o principal, e de onde ela veio.
         let invocacao: Item?
@@ -976,10 +983,11 @@ final class CompViewController: UIViewController {
         let corrente: [Elo]
 
         enum CodingKeys: String, CodingKey {
-            case nota, dano, usados, observacao, placar, ninjas, talentos, invocacao, tatica, casas, ajuda, corrente
+            case nota, dano, usados, observacao, placar, ninjas, esotericas, talentos, invocacao, tatica, casas, ajuda, corrente
             case perseguicoesPorRodada = "perseguicoes_por_rodada"
             case timesDoRanking = "times_do_ranking"
             case sobreATatica = "sobre_a_tatica"
+            case sobreAsEsotericas = "sobre_as_esotericas"
             case sobreAInvocacao = "sobre_a_invocacao"
             case sobreAAjuda = "sobre_a_ajuda"
             case ajudaEvoluir = "ajuda_evoluir"
@@ -1000,12 +1008,15 @@ final class CompViewController: UIViewController {
             let usam: Int
             /// Com os ninjas da formação de hoje, trocando só o personagem.
             let naFormacao: Double?
+            /// Se o melhor time dele tem os mesmos ninjas da formação de hoje.
+            let mesmaFormacao: Bool
             let vence: Double
             let time: [String]
 
             enum CodingKeys: String, CodingKey {
                 case nome, retrato, atual, usam, vence, time
                 case naFormacao = "na_formacao"
+                case mesmaFormacao = "mesma_formacao"
             }
         }
         struct Formacao: Decodable {
@@ -1018,13 +1029,22 @@ final class CompViewController: UIViewController {
         let timeDeHoje: [String]
         let alvos: [Alvo]
         let sobreOsAlvos: String
+        /// O que pegar com o que está na bolsa.
+        struct Resgate: Decodable {
+            let nome, retrato, como: String
+            let recruta: Bool
+            let ganho: Double
+        }
+        let resgates: [Resgate]
+        let sobreOsResgates: String
         let principais: [Principal]
         let sobreOPrincipal: String
 
         enum CodingKeys: String, CodingKey {
-            case hoje, lutas, formacao, alvos, principais
+            case hoje, lutas, formacao, alvos, resgates, principais
             case timeDeHoje = "time_de_hoje"
             case sobreOsAlvos = "sobre_os_alvos"
+            case sobreOsResgates = "sobre_os_resgates"
             case sobreOPrincipal = "sobre_o_principal"
         }
     }
@@ -1299,12 +1319,13 @@ final class CompViewController: UIViewController {
     static func provar(_ pasta: URL) {
         let elo = #"{"quem": "Gaara [Fifth Kazekage]", "habilidade": {"nome": "Enterro de areia", "icone": ""}, "depois": "Flutuação Alta"}"#
         let ninjas = zip(["Seu personagem", "Onoki [Third Tsuchikage]", "Gaara [Fifth Kazekage]", "Darui"], [2, 5, 8, 1]).map {
-            #"{"nome": "\#($0)", "casa": \#($1), "retrato": "", "esoterica": "Estilo de Partículas - Jutsu Desmantelamento Atômico"}"#
+            #"{"nome": "\#($0)", "casa": \#($1), "retrato": ""}"#
         }
+        let vez = #"{"nome": "Onoki [Third Tsuchikage]", "retrato": "", "esoterica": "Estilo de Partículas - Jutsu Desmantelamento Atômico", "rodadas": [1, 3, 5]}"#
         let talento = #"{"nome": "Jutsu Multiclones das Sombras", "icone": ""}"#
         let partes: [String] = [
             #"{"nota": 100, "perseguicoes_por_rodada": 6.5, "dano": [9, 88, 3], "times_do_ranking": 13, "observacao": "A nota conta dano e vida.", "placar": {"vitorias": 1, "com_os_atributos": 0, "times": [{"ninjas": ["Azure Fang", "Gaara [Fifth Kazekage]", "Darui", "Onoki"], "venceu": true}, {"ninjas": ["Scarlet Blaze", "Darui", "Onoki", "Guren"], "venceu": false}]}, "#,
-            #""usados": [{"nome": "Gaara [Fifth Kazekage]", "times": 11}, {"nome": "Darui", "times": 6}], "ninjas": [\#(ninjas.joined(separator: ","))], "#,
+            #""usados": [{"nome": "Gaara [Fifth Kazekage]", "times": 11}, {"nome": "Darui", "times": 6}], "ninjas": [\#(ninjas.joined(separator: ","))], "esotericas": [\#(vez), \#(vez), \#(vez)], "sobre_as_esotericas": "Não solte a de: Darui. O chakra rende mais nas outras.", "#,
             #""talentos": [\#(Array(repeating: talento, count: 5).joined(separator: ","))], "invocacao": \#(talento), "sobre_a_invocacao": "A que você tem equipada.", "#,
             #""tatica": "Formação do Lobo", "casas": ["", "", "", "+1270 ataque", "+1270 ataque", "+1270 ataque", "", "", "+40 ninjutsu +5% vida"], "sobre_a_tatica": "+12% de ataque, em média, em 4 casas", "sobre_a_ajuda": "A que mais rende hoje, no nível 4.", "ajuda_evoluir": {"nome": "Kotetsu", "icone": ""}, "sobre_evoluir": "Ela no nível 8 daria +20% de dano (hoje está no 1).", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#,
             #""corrente": [\#(Array(repeating: elo, count: 7).joined(separator: ","))]}"#,
@@ -1312,11 +1333,12 @@ final class CompViewController: UIViewController {
         let json = partes.joined()
         guard let sugestao = try? JSONDecoder().decode(Sugestao.self, from: Data(json.utf8)) else { return }
         try? png(FolhaDaComp("PvP", sugestao, imagens: [:])).write(to: pasta.appendingPathComponent("comp.png"))
-        let time = #"["Seu personagem", "Onoki [Third Tsuchikage]", "Gaara [Fifth Kazekage]", "Darui"]"#
+        let time = #"["Azure Fang", "Onoki [Third Tsuchikage]", "Gaara [Fifth Kazekage]", "Darui"]"#
         let alvo = #"{"nome": "Gaara [Fifth Kazekage]", "retrato": "", "origem": "Fragmentos nas instâncias de elite.", "usam": 9, "ganho": 3.4, "time": \#(time)}"#
-        let principal = #"{"nome": "Scarlet Blaze", "retrato": "", "atual": false, "usam": 8, "na_formacao": 10.4, "vence": 12.6, "time": \#(time)}"#
-        let meu = #"{"nome": "Azure Fang", "retrato": "", "atual": true, "usam": 3, "na_formacao": 8.1, "vence": 9.2, "time": \#(time)}"#
-        let evolucao = #"{"formacao": {"time": \#(time), "vence": 8.1}, "hoje": 9.2, "lutas": 24, "time_de_hoje": \#(time), "alvos": [\#(alvo), \#(alvo)], "sobre_os_alvos": "Comece pelo primeiro.", "principais": [\#(principal), \#(meu)], "sobre_o_principal": "Vale testar Scarlet Blaze."}"#
+        let principal = #"{"nome": "Scarlet Blaze", "retrato": "", "atual": false, "usam": 8, "na_formacao": 10.4, "mesma_formacao": false, "vence": 12.6, "time": ["Scarlet Blaze", "Onoki [Third Tsuchikage]", "Guren", "Darui"]}"#
+        let meu = #"{"nome": "Azure Fang", "retrato": "", "atual": true, "usam": 3, "na_formacao": 9.2, "mesma_formacao": true, "vence": 9.2, "time": \#(time)}"#
+        let resgate = #"{"nome": "Gaara [Fifth Kazekage]", "retrato": "", "como": "Escolha em 2 pacotes 2026 Slot Machine Lucky Pack III: fica com 85 de 80 fragmentos.", "recruta": true, "ganho": 3.4}"#
+        let evolucao = #"{"formacao": {"time": \#(time), "vence": 9.2}, "hoje": 9.2, "lutas": 24, "time_de_hoje": \#(time), "alvos": [\#(alvo), \#(alvo)], "sobre_os_alvos": "Comece pelo primeiro.", "resgates": [\#(resgate)], "sobre_os_resgates": "Comece pelo primeiro: com o que está na sua bolsa já dá para recrutar.", "principais": [\#(principal), \#(meu)], "sobre_o_principal": "Vale testar Scarlet Blaze."}"#
         if let evolucao = try? JSONDecoder().decode(Evolucao.self, from: Data(evolucao.utf8)) {
             try? png(FolhaDaComp("Evoluir", evolucao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-evoluir.png"))
         }
@@ -1566,7 +1588,7 @@ private final class FolhaDaComp: UIView {
     init(_ titulo: String, _ evolucao: CompViewController.Evolucao, imagens: [String: UIImage]) {
         self.imagens = imagens
         super.init(frame: .zero)
-        montar(titulo, [alvos(evolucao)], [principais(evolucao), hoje(evolucao)])
+        montar(titulo, [resgates(evolucao), alvos(evolucao)], [principais(evolucao), hoje(evolucao)])
     }
 
     private func montar(_ titulo: String, _ aEsquerda: [UIView], _ aDireita: [UIView]) {
@@ -1632,6 +1654,19 @@ private final class FolhaDaComp: UIView {
         String(format: "%.1f", valor).replacingOccurrences(of: ".", with: ",")
     }
 
+    private func resgates(_ evolucao: CompViewController.Evolucao) -> UIView {
+        let linhas = evolucao.resgates.enumerated().map { i, resgate -> UIView in
+            let ganho = letra("+\(decimal(resgate.ganho))", 17, peso: .black, cor: Tinta.dourado)
+            apertar(ganho)
+            let recruta = letra("Já dá para recrutar", 10, peso: .bold, cor: Tinta.ciano)
+            var partes = [letra(resgate.nome, 12, peso: .bold), letra(resgate.como, 10, cor: Tinta.cinza)]
+            if resgate.recruta { partes.append(recruta) }
+            let textos = coluna(partes, 1)
+            return linha([numero(i + 1), figura(resgate.retrato, 38, redonda: true), textos, ganho])
+        }
+        return painel("O QUE PEGAR NOS SEUS PACOTES", [letra(evolucao.sobreOsResgates, 11)] + linhas)
+    }
+
     private func alvos(_ evolucao: CompViewController.Evolucao) -> UIView {
         let linhas = evolucao.alvos.enumerated().map { i, alvo -> UIView in
             let ganho = letra("+\(decimal(alvo.ganho))", 17, peso: .black, cor: Tinta.dourado)
@@ -1659,7 +1694,8 @@ private final class FolhaDaComp: UIView {
                 let texto = principal.atual ? "Sua formação: \(decimal(comEla))" : "Na sua formação: \(decimal(comEla)) (\(mudou))"
                 partes.append(letra(texto, 11, peso: .bold))
             }
-            partes.append(letra("Melhor time: \(resumo(principal.time)). \(emTimes(principal.usam))", 10, cor: Tinta.cinza))
+            let time = principal.mesmaFormacao ? "Já é o melhor time dele" : "Melhor time dele"
+            partes.append(letra("\(time): \(resumo(principal.time)). \(emTimes(principal.usam))", 10, cor: Tinta.cinza))
             let textos = coluna(partes, 1)
             return linha([figura(principal.retrato, 32, redonda: true), textos, vence])
         }
@@ -1668,16 +1704,27 @@ private final class FolhaDaComp: UIView {
     }
 
     private func hoje(_ evolucao: CompViewController.Evolucao) -> UIView {
-        let vence = "Com os ninjas de hoje, o melhor time venceria \(decimal(evolucao.hoje)) de \(evolucao.lutas) lutas:"
-        var partes: [UIView]
-        if let formacao = evolucao.formacao {
-            let dela = "A sua formação de hoje, com os melhores talentos, venceria \(decimal(formacao.vence)) de \(evolucao.lutas) lutas:"
-            partes = [letra(dela, 11), letra(formacao.time.joined(separator: ", "), 11, peso: .bold)]
-        } else {
-            partes = [letra("O jogo não disse quais são os três ninjas da sua formação: a comparação parte do melhor time.", 11, cor: Tinta.cinza)]
+        let lutas = { (vence: Double) in "\(self.decimal(vence)) de \(evolucao.lutas) lutas" }
+        let negrito = { (time: [String]) in self.letra(time.joined(separator: ", "), 11, peso: .bold) }
+        guard let formacao = evolucao.formacao else {
+            return painel("PONTO DE PARTIDA", [
+                letra("O jogo não disse quais são os três ninjas da sua formação: a comparação parte do melhor time com os que você tem, que venceria \(lutas(evolucao.hoje)):", 11),
+                negrito(evolucao.timeDeHoje),
+            ])
         }
-        partes += [letra(vence, 11), letra(evolucao.timeDeHoje.joined(separator: ", "), 11, peso: .bold)]
-        return painel("PONTO DE PARTIDA", partes)
+        // A melhor já montada: repetir o mesmo time só confundiria.
+        if evolucao.principais.contains(where: { $0.atual && $0.mesmaFormacao }) {
+            return painel("PONTO DE PARTIDA", [
+                letra("Você já usa o melhor time para os ninjas que tem. Com os melhores talentos, venceria \(lutas(formacao.vence)):", 11),
+                negrito(formacao.time),
+            ])
+        }
+        return painel("PONTO DE PARTIDA", [
+            letra("A formação que você usa hoje, com os melhores talentos, venceria \(lutas(formacao.vence)):", 11),
+            negrito(formacao.time),
+            letra("Trocando os ninjas pelos melhores que você tem, venceria \(lutas(evolucao.hoje)):", 11),
+            negrito(evolucao.timeDeHoje),
+        ])
     }
 
     private func confrontos(_ placar: CompViewController.Sugestao.Placar) -> [UIView] {
@@ -1723,13 +1770,16 @@ private final class FolhaDaComp: UIView {
             let nova = evoluir.nome == sugestao.ajuda?.nome ? nil : evoluir
             paineis.append(painel("AJUDA NINJA QUE VALE EVOLUIR", ajuda(nova, sugestao.sobreEvoluir)))
         }
-        let usam = sugestao.ninjas.filter { $0.esoterica != nil }
-        if !usam.isEmpty {
-            let linhas = usam.map { ninja in
-                let nomes = coluna([letra(ninja.nome, 11.5, peso: .bold), letra(ninja.esoterica ?? "", 10.5, cor: Tinta.cinza)], 0)
-                return linha([figura(ninja.retrato, 28, redonda: true), nomes])
+        if !sugestao.esotericas.isEmpty {
+            let linhas = sugestao.esotericas.enumerated().map { i, vez -> UIView in
+                let numero = letra("\(i + 1)", 15, peso: .heavy, cor: Tinta.dourado)
+                apertar(numero)
+                let rodadas = (vez.rodadas.count > 1 ? "Rodadas " : "Rodada ") + vez.rodadas.map(String.init).joined(separator: ", ")
+                let nomes = coluna([letra(vez.nome, 11.5, peso: .bold), letra(vez.esoterica, 10.5, cor: Tinta.cinza), letra(rodadas, 10.5, cor: Tinta.dourado)], 0)
+                return linha([numero, figura(vez.retrato, 28, redonda: true), nomes])
             }
-            paineis.append(painel("QUEM SOLTA A ESOTÉRICA", linhas))
+            let guardar: [UIView] = sugestao.sobreAsEsotericas.isEmpty ? [] : [letra(sugestao.sobreAsEsotericas, 10.5, cor: Tinta.cinza)]
+            paineis.append(painel("QUAL ESOTÉRICA SOLTAR PRIMEIRO", linhas + guardar))
         }
         return paineis
     }

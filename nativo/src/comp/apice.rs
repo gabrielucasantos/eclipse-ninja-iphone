@@ -1,8 +1,10 @@
 //! O Teste do Ápice: o jogo empresta todos os ninjas no nível 100 com a mesma vida, e cada patente tem um limite de
 //! fichas. Para a patente que o jogador escolhe, procura os times que mais vencem os outros bons que cabem no mesmo
-//! limite. Lá não valem tática nem ajuda ninja, e o ranking, que é de outro modo, não entra na conta.
+//! limite. Lá não valem tática nem ajuda ninja, e o ranking do servidor, limitado pelo que cada um tem, não entra na
+//! conta. Quem é forte no PvP vem de `meta.txt`: a simulação sozinha escolhe quem fecha a corrente, e não quem vence.
 
 use super::duelo::{Adversario, Adversarios, Lado};
+use super::meta::META;
 use super::*;
 
 /// O título da folha e o limite de cada uma.
@@ -28,9 +30,17 @@ const BARATO: u32 = 4;
 const SAIDAS: usize = 12;
 const RIVAIS: usize = 8;
 const VOLTAS: usize = 3;
+/// De quantos times sai a busca de cada uma das outras sugestões.
+const SAIDAS_DAS_OUTRAS: usize = 4;
 /// O multiplicador de dano de cada golpe fica no servidor, e a simulação não o vê. Quem o jogo cobra mais caro costuma
 /// ser mais forte do que ela diz: quanto vale cada ficha.
 const DA_FICHA: f64 = 0.01;
+/// Quanto pesam a força dos três no PvP e jogarem juntos de verdade, onde vencer todas as lutas vale 1. O tier pesa mais:
+/// a simulação exagera quem só persegue.
+const DO_PVP: f64 = 2.0;
+const JUNTOS: f64 = 0.15;
+/// Quantos dos times de verdade entram na busca e lutam contra os outros.
+const DE_VERDADE: usize = 8;
 /// As invocações nas fichas de habilidades. O evento libera todas.
 const INVOCACOES: std::ops::RangeInclusive<u32> = 20_000_611..=20_000_666;
 
@@ -43,6 +53,9 @@ struct Escolha {
 
 struct Apice<'a> {
     busca: Busca<'a>,
+    /// A força de cada unidade no PvP, e os times de verdade que dá para montar com elas.
+    forca: Vec<f64>,
+    de_verdade: Vec<[usize; 3]>,
     precos: Vec<u32>,
     /// As unidades com o bônus de cada natureza; a primeira é sem nenhum.
     reforcadas: Vec<Vec<Unidade<'a>>>,
@@ -64,7 +77,18 @@ impl<'a> Apice<'a> {
     /// O que ordena os times.
     fn valor(&self, escolha: &Escolha, rivais: &Adversarios) -> f64 {
         let dos_ninjas: u32 = escolha.time.ordem.iter().map(|&quem| self.precos[quem]).sum();
-        self.vence(escolha, rivais) + DA_FICHA * f64::from(dos_ninjas)
+        let forca: f64 = escolha.time.ordem.iter().map(|&quem| self.forca[quem]).sum();
+        let conjunto = match self.juntos(&escolha.time.ordem) {
+            3 => JUNTOS,
+            2 => JUNTOS / 2.0,
+            _ => 0.0,
+        };
+        self.vence(escolha, rivais) + DA_FICHA * f64::from(dos_ninjas) + DO_PVP * forca / (TAMANHO_DO_TIME - 1) as f64 + conjunto
+    }
+
+    /// Quantos deles, no máximo, estão num mesmo time de verdade.
+    fn juntos(&self, ordem: &[usize]) -> usize {
+        self.de_verdade.iter().map(|time| time.iter().filter(|quem| ordem.contains(quem)).count()).max().unwrap_or(0)
     }
 
     /// Que parte das lutas o time vence.
@@ -126,10 +150,10 @@ impl<'a> Apice<'a> {
         todos
     }
 
-    fn melhorar(&self, mut escolha: Escolha, limite: u32, rivais: &Adversarios, desistiu: &(dyn Fn() -> bool + Sync)) -> (Escolha, f64) {
+    fn melhorar(&self, mut escolha: Escolha, limite: u32, rivais: &Adversarios, serve: &(dyn Fn(&Escolha) -> bool + Sync), desistiu: &(dyn Fn() -> bool + Sync)) -> (Escolha, f64) {
         let mut valor = self.valor(&escolha, rivais);
         while !desistiu() {
-            let valores = self.vizinhos(&escolha, limite).into_iter().map(|novo| {
+            let valores = self.vizinhos(&escolha, limite).into_iter().filter(|novo| serve(novo)).map(|novo| {
                 let valor = self.valor(&novo, rivais);
                 (novo, valor)
             });
@@ -142,8 +166,8 @@ impl<'a> Apice<'a> {
     }
 
     /// Do melhor ao pior, sem repetir os mesmos ninjas.
-    fn melhorar_todos(&self, saidas: Vec<Escolha>, limite: u32, rivais: &Adversarios, desistiu: &(dyn Fn() -> bool + Sync)) -> Vec<(Escolha, f64)> {
-        let mut achados = em_partes(&saidas, |escolha| self.melhorar(escolha.clone(), limite, rivais, desistiu));
+    fn melhorar_todos(&self, saidas: Vec<Escolha>, limite: u32, rivais: &Adversarios, serve: &(dyn Fn(&Escolha) -> bool + Sync), desistiu: &(dyn Fn() -> bool + Sync)) -> Vec<(Escolha, f64)> {
+        let mut achados = em_partes(&saidas, |escolha| self.melhorar(escolha.clone(), limite, rivais, serve, desistiu));
         achados.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut vistos: Vec<Vec<usize>> = Vec::new();
         achados.retain(|(escolha, _)| {
@@ -161,34 +185,54 @@ impl<'a> Apice<'a> {
         Adversario::pronto(unidades, self.busca.habilidades(&escolha.time))
     }
 
-    /// Os melhores times do limite, e quanto cada um vence dos outros bons do mesmo limite.
+    /// Os melhores times do limite, com ao menos dois ninjas diferentes entre um e outro, e o valor de cada um.
     fn procurar(&self, limite: u32, desistiu: &(dyn Fn() -> bool + Sync)) -> Vec<(Escolha, f64)> {
         let passo = (self.candidatos.len() / SAIDAS).max(1);
-        let saidas: Vec<Escolha> = (0..self.candidatos.len())
+        // Nos times de verdade o principal costuma ser o último.
+        let de_verdade = self.de_verdade.iter().filter_map(|tres| self.time(tres, TAMANHO_DO_TIME - 1));
+        let de_verdade: Vec<Escolha> = de_verdade.filter(|escolha| self.preco(escolha) <= limite).take(DE_VERDADE).collect();
+        let fixos: Vec<_> = de_verdade.iter().map(|escolha| self.rival(escolha)).collect();
+        let outras = (0..self.candidatos.len())
             .step_by(passo)
             .enumerate()
-            .filter_map(|(i, quem)| self.completar(self.candidatos[quem], i * 5 + 1, limite))
-            .collect();
+            .filter_map(|(i, quem)| self.completar(self.candidatos[quem], i * 5 + 1, limite));
+        let saidas: Vec<Escolha> = de_verdade.into_iter().chain(outras).take(SAIDAS).collect();
         let mut rivais: Vec<_> = saidas.iter().take(RIVAIS).map(|escolha| self.rival(escolha)).collect();
-        let mut achados: Vec<(Escolha, f64)> = saidas.into_iter().map(|escolha| (escolha, 0.0)).collect();
+        let mut achados: Vec<(Escolha, f64)> = saidas.iter().cloned().map(|escolha| (escolha, 0.0)).collect();
         // Cada volta é contra os que venceram as anteriores.
         for volta in 0..VOLTAS {
             let Some(contra) = Adversarios::dos_times(rivais.clone()) else {
                 break;
             };
             let saidas = achados.into_iter().take(SAIDAS >> volta).map(|(escolha, _)| escolha).collect();
-            achados = self.melhorar_todos(saidas, limite, &contra, desistiu);
+            achados = self.melhorar_todos(saidas, limite, &contra, &|_| true, desistiu);
+            // Os de verdade ficam até o fim; os inventados na saída, não.
             if volta == 0 {
-                rivais.clear();
+                rivais.clone_from(&fixos);
             }
             rivais.extend(achados.iter().take(RIVAIS >> volta).map(|(escolha, _)| self.rival(escolha)));
         }
         // A nota final já conta os vencedores da última volta.
-        if let Some(contra) = Adversarios::dos_times(rivais) {
-            achados.sort_by_cached_key(|(escolha, _)| std::cmp::Reverse((self.valor(escolha, &contra) * 1e6) as i64));
-            achados.iter_mut().for_each(|(escolha, valor)| *valor = self.vence(escolha, &contra));
+        let Some(contra) = Adversarios::dos_times(rivais) else {
+            achados.truncate(SUGESTOES);
+            return achados;
+        };
+        let com_valor = achados.into_iter().map(|(escolha, _)| (self.valor(&escolha, &contra), escolha));
+        let melhor = com_valor.max_by(|a, b| a.0.total_cmp(&b.0));
+        let mut achados: Vec<_> = melhor.into_iter().map(|(valor, escolha)| (escolha, valor)).collect();
+        // Quem não gostar da primeira precisa de opções, e não da mesma com um ninja trocado.
+        while !achados.is_empty() && achados.len() < SUGESTOES {
+            let outra = |novo: &Escolha| {
+                let iguais = |feita: &Escolha| novo.time.ordem.iter().filter(|&&quem| quem != self.busca.principal && feita.time.ordem.contains(&quem)).count();
+                achados.iter().all(|(feita, _)| iguais(feita) <= 1)
+            };
+            let novas = saidas.iter().filter(|escolha| outra(escolha)).take(SAIDAS_DAS_OUTRAS).cloned().collect();
+            match self.melhorar_todos(novas, limite, &contra, &outra, desistiu).into_iter().next() {
+                Some(nova) => achados.push(nova),
+                None => break,
+            }
         }
-        achados.truncate(SUGESTOES);
+        achados.sort_by(|a, b| b.1.total_cmp(&a.1));
         achados
     }
 
@@ -205,7 +249,12 @@ impl<'a> Apice<'a> {
         } else {
             " Não compre bônus de natureza: ele rende menos que os ninjas.".into()
         };
-        texto += " Todos lutam no nível 100 com a mesma vida; o time foi testado contra os melhores deste limite.";
+        let tres: Vec<usize> = escolha.time.ordem.into_iter().filter(|&quem| quem != self.busca.principal).collect();
+        texto += &meta::tiers(tres.iter().map(|&quem| (nome(quem), self.forca[quem])));
+        if self.juntos(&tres) == tres.len() {
+            texto += " Os três jogam juntos em times do topo.";
+        }
+        texto += " Todos lutam no nível 100 com a mesma vida; o time foi testado contra os do topo do PvP que cabem neste limite.";
         Sugestao {
             observacao: texto,
             // No evento não há tática nem ajuda ninja para explicar.
@@ -247,7 +296,10 @@ fn preparar_apice<'a>(
     let precos = busca.unidades.iter().map(|unidade| precos.get(&unidade.id).copied().unwrap_or(u32::MAX / 8)).collect();
     let persegue = |id: &u32| fichas.habilidades.get(id).is_some_and(|h| h.tipo == 1);
     let invocacoes = INVOCACOES.filter(persegue).collect();
-    let mut apice = Apice { busca, precos, reforcadas, candidatos: Vec::new(), invocacoes };
+    let forca = busca.unidades.iter().map(|unidade| META.forca_de(unidade.id)).collect();
+    let achar = |id: &u32| busca.unidades.iter().position(|unidade| unidade.id == *id);
+    let de_verdade = META.times.iter().filter_map(|[a, b, c]| Some([achar(a)?, achar(b)?, achar(c)?])).collect();
+    let mut apice = Apice { forca, de_verdade, busca, precos, reforcadas, candidatos: Vec::new(), invocacoes };
     apice.candidatos = apice.peneirar();
     // Os vizinhos da busca comum trocam por todos os ninjas; aqui só pelos candidatos.
     apice.busca.disponiveis = 0;
@@ -302,7 +354,7 @@ pub fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool + Sync
     let apice = preparar_apice(fichas, conta, desistiu)?;
     let achados = apice.procurar(limite, desistiu);
     let maior = achados.first().ok_or(NENHUM_TIME)?.1.max(f64::MIN_POSITIVE);
-    let descrever = |(escolha, vence): &(Escolha, f64)| apice.descrever(escolha, (vence / maior).min(1.0), patente, limite);
+    let descrever = |(escolha, valor): &(Escolha, f64)| apice.descrever(escolha, (valor / maior).min(1.0), patente, limite);
     let sugestoes = achados.iter().map(descrever).collect();
     let aviso = sem_talentos.then(|| format!("O jogo ainda não mandou seus talentos: foram estimados. {DE_NOVO}"));
     Ok(Montagem { titulo, aviso, sugestoes, evolucao: None })

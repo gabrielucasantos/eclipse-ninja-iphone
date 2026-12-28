@@ -53,13 +53,39 @@ package ninja.model {
     }
 }
 
+package bag.model {
+    import com.tencent.morefun.framework.base.Command;
+    public class GetBagDataCommand extends Command {
+        override public function nome():String { return "bolsa"; }
+        override public function responder():void { BagModel.instance.chegar(); finish(); }
+    }
+}
+
+package bag.model {
+    // Como no jogo, ler os itens antes de eles chegarem faz um pedido a cada leitura.
+    public class BagModel {
+        public static var instance:BagModel = new BagModel();
+        private var _items:Vector.<Object>;
+        private var _cardItems:Vector.<Object>;
+        public function get items():Vector.<Object> {
+            if (_items == null) new GetBagDataCommand().call();
+            return _items;
+        }
+        public function chegar():void {
+            _items = Vector.<Object>([{id: 10110387, num: 3, name: "Pacote da Sorte"}, {id: 7, num: 1, name: "Bolinho"}]);
+            _cardItems = Vector.<Object>([{id: 20400283, num: 25, name: "Kakashi"}]);
+        }
+    }
+}
+
 package base {
+    import bag.model.BagModel;
     import ninja.model.NinjaInfo2;
     public class ApplicationData {
         public static var singleton:ApplicationData = new ApplicationData();
         // O jogo guarda o que está no time e o que está no depósito.
         private var ninjas:Object = {list: [], bag: {available: false}, storage: {available: false}};
-        public function getModel(nome:String):Object { return nome == "ninja#0" ? ninjas : null; }
+        public function getModel(nome:String):Object { return nome == "ninja#0" ? ninjas : nome == "bag" ? BagModel.instance : null; }
         public static var nivel:int = 60;
         // Como se o servidor já tivesse avisado de dois ninjas, que também marca a lista como pronta.
         public static function abrir(nivel:int):String {

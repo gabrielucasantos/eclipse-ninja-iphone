@@ -2,6 +2,7 @@
 
 use crate::arquivos::{ORIGEM, Publicacao};
 use crate::automatico::Automatico;
+use crate::comp::pacotes::Bolsa;
 use crate::comp::{Aba, Conta, Ninja, Talentos, Tatica, TimeDoRanking, principal};
 use crate::conta::{Conexao, Sessao, tunel};
 use crate::carregadores;
@@ -534,6 +535,8 @@ pub const NINJAS_DO_JOGADOR: &str = "singleton.getModel('ninja#0')";
 pub const LISTA_DOS_NINJAS: &str = "singleton.getModel('ninja#0').list";
 /// Só os que não estão no depósito: o jogo marca neles, no primeiro bit de `status`, quem está na formação normal.
 const NINJAS_A_MAO: &str = "singleton.getModel('ninja#0').bag.list";
+/// A bolsa do jogador (`ModelDef.BAG`).
+pub const BOLSA: &str = "singleton.getModel('bag')";
 pub const DADOS_DO_NINJA: [&str; 10] = [
     "id",
     "level",
@@ -587,6 +590,21 @@ pub fn ajudas_liberadas(lista: &[Vec<Vec<f64>>]) -> Vec<(u32, u32)> {
         (numero(1) > 0.0).then(|| (numero(0) as u32, numero(2).max(1.0) as u32))
     };
     lista.iter().filter_map(ler).collect()
+}
+
+/// O que o jogo já tem da bolsa, sem pedir nada. Vazia é como se ele ainda não tivesse mandado.
+pub fn ler_a_bolsa(player: &mut Player) -> Option<Bolsa> {
+    let mut ler = |lista: &str| {
+        let lidos = player.read_list(MODELO_DOS_NINJAS, &format!("{BOLSA}.{lista}"), &["id", "num"]).unwrap_or_default();
+        let numero = |dados: &[Vec<f64>], i: usize| dados[i].first().map_or(0, |valor| *valor as u32);
+        lidos.iter().map(|dados| (numero(dados, 0), numero(dados, 1))).collect::<Vec<_>>()
+    };
+    let (itens, cartas) = (ler("#_items"), ler("#_cardItems"));
+    // Um item sem nome tiraria os outros do lugar: aí valem os nomes dos arquivos.
+    let nomes = player.read_texts(MODELO_DOS_NINJAS, &format!("{BOLSA}.#_items.name")).unwrap_or_default();
+    let nomes = if nomes.len() == itens.len() { nomes } else { vec![String::new(); itens.len()] };
+    let itens: Vec<_> = itens.into_iter().zip(nomes).map(|((id, quantos), nome)| (id, quantos, nome)).collect();
+    (!itens.is_empty()).then_some(Bolsa { itens, cartas })
 }
 
 fn esquecer_lutas(player: &mut Player) {
@@ -699,15 +717,16 @@ impl Jogo {
         let taticas = taticas.map(|(dados, nomes)| {
             nomes.into_iter().zip(&dados).filter_map(|(nome, dados)| Tatica::do_jogo(nome, dados)).collect()
         });
+        let bolsa = ler_a_bolsa(&mut player);
         drop(player);
         let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
-        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), apice: self.apice.clone(), patente: 0, em_luta: self.em_luta }
+        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), bolsa, apice: self.apice.clone(), patente: 0, em_luta: self.em_luta }
     }
 
     /// Começa a pedir ao servidor o que falta para a melhor comp. Continua em `andar_pedidos`.
     pub fn pedir(&mut self, aba: Aba) {
         let vale = self.pedidos_em.is_some_and(|quando| quando.elapsed() < VALIDADE_DOS_PEDIDOS);
-        self.pedidos = Some(Pedidos::novo(!vale, aba.com_ranking() && self.ranking_guardado().is_none(), aba == Aba::Apice));
+        self.pedidos = Some(Pedidos::novo(!vale, aba == Aba::Evoluir, aba.com_ranking() && self.ranking_guardado().is_none(), aba == Aba::Apice));
     }
 
     /// Nada quando os pedidos acabaram; antes, o que está fazendo. No meio de uma luta não pede nada.

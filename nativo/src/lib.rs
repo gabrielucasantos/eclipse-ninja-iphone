@@ -518,15 +518,16 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
         return;
     };
     let conta = comp::Conta { patente, ..conta };
-    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, apice: _, patente: _, em_luta } = &conta;
+    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, apice: _, patente: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
-        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; em luta: {em_luta}",
+        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; bolsa: {:?}; em luta: {em_luta}",
         ninjas.len(),
         formacao.len(),
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
         ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count(),
-        ranking.as_ref().map(Vec::len)
+        ranking.as_ref().map(Vec::len),
+        bolsa.as_ref().map(|bolsa| (bolsa.itens.len(), bolsa.cartas.len()))
     );
     app.rede.spawn(async move {
         let resultado = async {
@@ -534,10 +535,13 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
             for caminho in comp::ARQUIVOS {
                 arquivos.push(publicacao.atender(caminho, 0).await?.ok_or("O jogo não publica mais as fichas.")?);
             }
-            let mut origens = Vec::new();
+            let (mut origens, mut da_bolsa) = (Vec::new(), Vec::new());
             if aba == comp::Aba::Evoluir {
                 for caminho in [comp::evoluir::ALBUM, comp::evoluir::LOJA] {
                     origens.extend(publicacao.atender(caminho, 0).await.ok().flatten());
+                }
+                for caminho in comp::pacotes::ARQUIVOS {
+                    da_bolsa.extend(publicacao.atender(caminho, 0).await.ok().flatten());
                 }
             }
             // A conta demora: fora das threads da rede.
@@ -547,6 +551,10 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
                     && let Err(e) = fichas.ler_origens(album, loja)
                 {
                     tracing::warn!("Comp: sem a origem dos ninjas: {e}");
+                }
+                if let [cartas, itens, premios, vem] = &da_bolsa[..] {
+                    let catalogo = comp::pacotes::Catalogo::ler([cartas, itens, premios, vem]);
+                    fichas.pacotes = catalogo.inspect_err(|e| tracing::warn!("Comp: sem os pacotes: {e}")).ok();
                 }
                 let desistiu = || app.comp.lock().unwrap().0 != pedido;
                 comp::montar(&fichas, conta, aba, &desistiu)

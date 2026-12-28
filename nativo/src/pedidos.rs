@@ -3,7 +3,7 @@
 
 use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, Ninja, TimeDoRanking, principal};
 use crate::jogo::{
-    DADOS_DA_AJUDA, DADOS_DO_NINJA, LISTA_DAS_TATICAS, LISTA_DOS_NINJAS, MODELO_DAS_TATICAS, MODELO_DOS_NINJAS,
+    BOLSA, DADOS_DA_AJUDA, DADOS_DO_NINJA, LISTA_DAS_TATICAS, LISTA_DOS_NINJAS, MODELO_DAS_TATICAS, MODELO_DOS_NINJAS,
     MODELO_DOS_TALENTOS, NINJAS_DO_JOGADOR, ajudas_liberadas,
 };
 use ruffle_core::{Argument, HeldObject, Player};
@@ -54,6 +54,8 @@ enum Passo {
     Taticas,
     Talentos,
     Ajuda,
+    /// Os pacotes e os fragmentos, para a aba Evoluir.
+    Bolsa,
     PluginDoRanking,
     Ranking,
     /// O time de um jogador do ranking.
@@ -93,10 +95,13 @@ pub struct Pedidos {
 }
 
 impl Pedidos {
-    pub fn novo(da_conta: bool, do_ranking: bool, do_apice: bool) -> Self {
+    pub fn novo(da_conta: bool, da_bolsa: bool, do_ranking: bool, do_apice: bool) -> Self {
         let mut fila = VecDeque::new();
         if da_conta {
             fila.extend([Passo::Ninjas, Passo::Taticas, Passo::Talentos, Passo::Ajuda]);
+        }
+        if da_bolsa {
+            fila.push_back(Passo::Bolsa);
         }
         if do_ranking {
             fila.extend([Passo::PluginDoRanking, Passo::Ranking]);
@@ -119,6 +124,7 @@ impl Pedidos {
     pub fn andamento(&self) -> &'static str {
         match self.atual.as_ref().map(|atual| &atual.passo).or(self.fila.front()) {
             Some(passo) if passo.do_ranking() => "Vendo os times do ranking…",
+            Some(Passo::Bolsa) => "Vendo os pacotes da sua bolsa…",
             Some(Passo::Apice) => "Vendo os ninjas do Teste do Ápice…",
             Some(Passo::Taticas | Passo::Talentos | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
             _ => "Pedindo seus ninjas ao jogo…",
@@ -178,7 +184,7 @@ impl Pedidos {
         // A identificação de outro jogador não vai para o relatório.
         let qual = if let Passo::Time(_) = passo { "Time".into() } else { format!("{passo:?}") };
         tracing::warn!("Pedido da comp: {qual}: {motivo}");
-        self.completo &= passo.do_ranking();
+        self.completo &= passo.do_ranking() || *passo == Passo::Bolsa;
     }
 
     fn comecar(&mut self, player: &mut Player, passo: &Passo) -> Inicio {
@@ -213,6 +219,12 @@ impl Pedidos {
             },
             Passo::Ajuda if self.abaixo(NIVEL_DA_AJUDA) => Inicio::Pulou,
             Passo::Ajuda => pedir(player, "ninjaAid.commands::QueryNinjaAidCommand", &[numero(1.0)]),
+            // Sem a bolsa, ler os itens faz o próprio jogo pedir ao servidor.
+            Passo::Bolsa if tem_a_bolsa(player) => Inicio::Pulou,
+            Passo::Bolsa => match player.read_list(MODELO_DOS_NINJAS, &format!("{BOLSA}.items"), &[]) {
+                Some(_) => Inicio::Pediu(None),
+                None => Inicio::Falhou,
+            },
             Passo::PluginDoRanking => {
                 if tem_o_plugin(player) {
                     return Inicio::Pulou;
@@ -233,6 +245,7 @@ impl Pedidos {
     fn respondeu(&self, player: &mut Player, atual: &Atual) -> Option<bool> {
         match (&atual.passo, &atual.pedido) {
             (Passo::Talentos, _) => tem_os_talentos(player).then_some(true),
+            (Passo::Bolsa, _) => tem_a_bolsa(player).then_some(true),
             (Passo::PluginDoRanking, _) => tem_o_plugin(player).then_some(true),
             (_, Some(pedido)) => {
                 let lido = player.read_held(pedido, "", &["isFinish()", "ecode"]).unwrap_or_default();
@@ -298,7 +311,7 @@ impl Pedidos {
                 }
                 self.apice = (!todos.is_empty()).then_some(todos);
             }
-            Passo::Taticas | Passo::Talentos | Passo::PluginDoRanking => {}
+            Passo::Taticas | Passo::Talentos | Passo::Bolsa | Passo::PluginDoRanking => {}
         }
     }
 
@@ -322,6 +335,11 @@ impl Pedidos {
 fn pedir(player: &mut Player, classe: &str, argumentos: &[Argument]) -> Inicio {
     let pedido = player.create_and_call(classe, argumentos, "call");
     pedido.map_or(Inicio::Falhou, |pedido| Inicio::Pediu(Some(pedido)))
+}
+
+/// Lê o campo guardado: a leitura comum pediria de novo ao servidor a cada vez.
+fn tem_a_bolsa(player: &mut Player) -> bool {
+    player.read_list(MODELO_DOS_NINJAS, &format!("{BOLSA}.#_items"), &[]).is_some_and(|itens| !itens.is_empty())
 }
 
 /// Se o jogo já criou a lista de ninjas do jogador, mesmo vazia.
@@ -395,7 +413,7 @@ fn do_time(ninjas: &[Dados], casas: &[Dados], formacao: u32) -> TimeDoRanking {
 pub mod tests {
     use super::*;
     use crate::comp::{Talentos, Tatica};
-    use crate::jogo::{DADOS_DA_TATICA, DADOS_DOS_TALENTOS};
+    use crate::jogo::{DADOS_DA_TATICA, DADOS_DOS_TALENTOS, ler_a_bolsa};
     use ruffle_core::{PlayerBuilder, tag_utils::SwfMovieData};
     use std::sync::{Arc, Mutex};
     use swf::{DoAbc2, DoAbc2Flag, FileAttributes, Header, SymbolClassLink, Tag};
@@ -456,7 +474,7 @@ pub mod tests {
     fn pede_tudo_sem_abrir_nenhuma_tela() {
         let player = jogo();
         let mut player = player.lock().unwrap();
-        let mut pedidos = Pedidos::novo(true, true, false);
+        let mut pedidos = Pedidos::novo(true, false, true, false);
         tudo(&mut pedidos, &mut player, RAPIDO);
         let registro = chamar(&mut player, "registro(0)");
         let (conta, times) = registro.split_once(" ranking:30:RANK.CURRENT_SERVER ").expect(&registro);
@@ -510,12 +528,27 @@ pub mod tests {
         let mut player = player.lock().unwrap();
         // Já há dois ninjas e a lista se diz pronta, mas faltam os outros.
         chamar(&mut player, "abrir(39)");
-        let mut pedidos = Pedidos::novo(true, false, false);
+        let mut pedidos = Pedidos::novo(true, false, false, false);
         tudo(&mut pedidos, &mut player, RAPIDO);
         assert_eq!(chamar(&mut player, "registro(0)"), "ninjas:1:true detalhes:20 detalhes:5 talentos");
         assert!(pedidos.completo && pedidos.ajudas.is_none() && pedidos.detalhes.len() == 25);
-        tudo(&mut Pedidos::novo(true, false, false), &mut player, RAPIDO);
+        tudo(&mut Pedidos::novo(true, false, false, false), &mut player, RAPIDO);
         assert!(chamar(&mut player, "registro(0)").ends_with("detalhes:5 talentos ninjas:1:true detalhes:20 detalhes:5"));
+    }
+
+    #[test]
+    fn pede_a_bolsa_uma_vez_so() {
+        let player = jogo();
+        let mut player = player.lock().unwrap();
+        assert_eq!(ler_a_bolsa(&mut player), None);
+        let mut pedidos = Pedidos::novo(false, true, false, false);
+        tudo(&mut pedidos, &mut player, RAPIDO);
+        let bolsa = ler_a_bolsa(&mut player).unwrap();
+        assert_eq!(bolsa.itens, [(10_110_387, 3, "Pacote da Sorte".into()), (7, 1, "Bolinho".into())]);
+        assert_eq!(bolsa.cartas, [(20_400_283, 25)]);
+        // O jogo mantém a bolsa em dia sozinho: da segunda vez não há o que pedir.
+        tudo(&mut Pedidos::novo(false, true, false, false), &mut player, RAPIDO);
+        assert_eq!(chamar(&mut player, "registro(0)"), "bolsa");
     }
 
     #[test]
@@ -524,7 +557,7 @@ pub mod tests {
         let player = jogo();
         let mut player = player.lock().unwrap();
         chamar(&mut player, "calar(8)");
-        let mut pedidos = Pedidos::novo(true, true, false);
+        let mut pedidos = Pedidos::novo(true, false, true, false);
         let levou = tudo(&mut pedidos, &mut player, RAPIDO);
         assert!(levou > PRAZO && levou < PRAZO * 2, "{levou:?}");
         assert!(pedidos.completo && pedidos.ajudas.is_some());
@@ -534,7 +567,7 @@ pub mod tests {
         let player = jogo();
         let mut player = player.lock().unwrap();
         chamar(&mut player, "calar(0)");
-        let mut pedidos = Pedidos::novo(true, false, false);
+        let mut pedidos = Pedidos::novo(true, false, false, false);
         assert!(tudo(&mut pedidos, &mut player, RAPIDO) < PRAZO * 4 + PRAZO_DO_PLUGIN);
         assert!(!pedidos.completo);
     }
