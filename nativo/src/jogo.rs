@@ -631,7 +631,7 @@ impl Jogo {
         let teclado = Rc::new(Teclado::default());
         let conexao = Arc::new(Conexao::default());
         let arquivo_das_ajudas = publicacao.armazem.ao_lado(&format!("ajuda-ninja-{}.json", sessao.apelido()));
-        let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("times-do-ranking-2-{}.json", sessao.apelido()));
+        let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("times-do-ranking-3-{}.json", sessao.apelido()));
         let mixer = AudioMixer::new(2, crate::AMOSTRAS_POR_SEGUNDO);
         let som = mixer.proxy();
         let base = Url::parse(&format!("{}/", publicacao.base(sessao.uin))).map_err(|e| e.to_string())?;
@@ -730,7 +730,7 @@ impl Jogo {
     }
 
     /// Nada quando os pedidos acabaram; antes, o que está fazendo. No meio de uma luta não pede nada.
-    pub fn andar_pedidos(&mut self) -> Option<&'static str> {
+    pub fn andar_pedidos(&mut self) -> Option<String> {
         let mut pedidos = self.pedidos.take().filter(|_| !self.em_luta)?;
         let acabou = pedidos.andar(&mut self.player.lock().unwrap(), Instant::now());
         if !acabou {

@@ -33,6 +33,7 @@ mod duelo;
 pub mod evoluir;
 mod meta;
 pub mod pacotes;
+pub mod padrao;
 
 /// Onde o time vai lutar, na ordem dos botões da tela.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,6 +46,8 @@ pub enum Aba {
     Evoluir,
     /// O Teste do Ápice: todos os ninjas liberados, atributos iguais e um limite de fichas por patente.
     Apice,
+    /// O que os times do ranking têm em comum, sem simular nada.
+    Padrao,
 }
 
 struct Regra {
@@ -90,17 +93,18 @@ impl Aba {
             3 => Self::Pvp,
             4 => Self::Evoluir,
             5 => Self::Apice,
+            6 => Self::Padrao,
             _ => Self::Forca,
         }
     }
 
     /// Se precisa dos times do ranking.
     pub fn com_ranking(self) -> bool {
-        matches!(self, Self::Pvp | Self::Evoluir)
+        matches!(self, Self::Pvp | Self::Evoluir | Self::Padrao)
     }
 
     fn regra(self) -> &'static Regra {
-        let onde = if matches!(self, Self::Evoluir | Self::Apice) { Self::Pvp } else { self };
+        let onde = if matches!(self, Self::Evoluir | Self::Apice | Self::Padrao) { Self::Pvp } else { self };
         &REGRAS[onde as usize]
     }
 }
@@ -115,8 +119,8 @@ const PESO_DO_RANKING: f64 = 0.7;
 const PESO_DO_MUNDO: f64 = 0.2;
 /// Quanto da parte do ranking vem de os ninjas jogarem juntos lá; o resto é o uso de cada um.
 const PESO_DAS_DUPLAS: f64 = 0.5;
-/// Quanto soma à nota do PvP o ranking concordar com todas as casas: um ninja fora do lugar custa perto do que
-/// custa perder um quarto da força.
+/// Quanto soma à nota do PvP o ranking concordar com todas as casas. As casas já vêm copiadas de lá: isto favorece os
+/// ninjas que o topo põe sempre no mesmo lugar.
 const PESO_DA_CASA: f64 = 0.3;
 /// O mesmo para os talentos. Pesa mais porque a simulação não vê o controle e a cura que eles trazem.
 const PESO_DOS_TALENTOS: f64 = 0.5;
@@ -136,6 +140,10 @@ const PESO_NA_FINAL: f64 = 0.1;
 const MUNDO_NA_FINAL: f64 = 0.2;
 /// A busca divide o trabalho; o jogo continua aberto atrás.
 const LINHAS_DE_EXECUCAO: usize = 4;
+/// Quantos times do ranking o time enfrenta: os primeiros e mais alguns do nível do jogador. Os outros só contam
+/// para saber o que o topo usa, que lutar com todos demoraria o dobro.
+const RIVAIS_DO_TOPO: usize = 20;
+const RIVAIS_DO_NIVEL: usize = 5;
 /// A ordem em que as casas agem: elas vão de 0 a 8, por linhas, e a coluna da direita é a da frente.
 const ORDEM_DAS_CASAS: [usize; 9] = [2, 5, 8, 1, 4, 7, 0, 3, 6];
 /// Buscas começadas em cada ninja.
@@ -804,12 +812,28 @@ pub struct TimeDoRanking {
     pub talentos: Vec<u32>,
     /// Qual das formações do jogador o servidor mostrou: 0 é a normal, e a Batalha de Ranking tem três próprias.
     pub formacao: u32,
+    /// A posição no ranking, a partir de 1; 0 se não veio.
+    #[serde(default)]
+    pub posicao: u32,
     /// O que o servidor mandou de cada ninja do jogador, até dos que estão fora do time.
     #[serde(default)]
     pub fichas: Vec<Ninja>,
 }
 
 impl TimeDoRanking {
+    /// Quanto conta para o que o topo usa: mais abaixo, um ninja se repete por ser fácil de conseguir.
+    fn peso(&self) -> usize {
+        match self.posicao {
+            1..=10 => 3,
+            11..=25 => 2,
+            _ => 1,
+        }
+    }
+
+    fn nivel(&self) -> u32 {
+        self.fichas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(0, |ninja| ninja.nivel)
+    }
+
     fn tem(&self, id: u32) -> bool {
         self.ninjas.iter().any(|(outro, _)| *outro == id)
     }
@@ -1341,29 +1365,35 @@ struct Busca<'a> {
 
 /// O ranking no PvP.
 struct Uso {
-    /// Em quantos times está cada unidade.
+    /// Em quantos times está cada unidade, e o mesmo com o peso de cada time, que é o que decide.
     vezes: Vec<usize>,
+    pesadas: Vec<usize>,
     times: usize,
     /// O que somam os três mais usados que o jogador tem, e a força do melhor time sem olhar o ranking.
     maior: usize,
     maior_forca: f64,
-    /// Em quantos times cada unidade está com cada outra, e o máximo que um trio do jogador soma.
+    /// Em quantos times cada unidade está com cada outra, o mesmo com os pesos, e o máximo que um trio do jogador soma.
     duplas: Vec<Vec<usize>>,
+    duplas_pesadas: Vec<Vec<usize>>,
     maior_dupla: usize,
     casas: Vec<Casas>,
+    casas_pesadas: Vec<Casas>,
     talentos: TalentosDoTopo,
+    talentos_pesados: TalentosDoTopo,
+    /// Os times que vieram com as casas, do primeiro do ranking ao último.
+    modelos: Vec<Modelo>,
 }
 
 impl Uso {
     /// Quanto o ranking usa estes ninjas, e juntos, de 0 a 1.
     fn acordo(&self, ordem: &[usize; TAMANHO_DO_TIME]) -> f64 {
-        let vezes: usize = ordem.iter().map(|&quem| self.vezes[quem]).sum();
+        let vezes: usize = ordem.iter().map(|&quem| self.pesadas[quem]).sum();
         let sozinhos = vezes as f64 / self.maior.max(1) as f64;
         // O jogador pode não ter dois do mesmo time.
         if self.maior_dupla == 0 {
             return sozinhos;
         }
-        let juntos: usize = pares(ordem).map(|(a, b)| self.duplas[a][b]).sum();
+        let juntos: usize = pares(ordem).map(|(a, b)| self.duplas_pesadas[a][b]).sum();
         // São três duplas, e uma vista em um time só convence pouco.
         PESO_DAS_DUPLAS * juntos as f64 / (self.maior_dupla as f64 + 3.0 * DUVIDA) + (1.0 - PESO_DAS_DUPLAS) * sozinhos
     }
@@ -1382,14 +1412,14 @@ struct TalentosDoTopo {
 }
 
 impl TalentosDoTopo {
-    fn novo(ranking: &[TimeDoRanking], classe: Option<u32>) -> Self {
+    fn novo(ranking: &[TimeDoRanking], classe: Option<u32>, peso: fn(&TimeDoRanking) -> usize) -> Self {
         let mut topo = Self::default();
         for time in ranking.iter().filter(|time| !time.talentos.is_empty() && time.principal.map(|(outra, _)| outra) == classe) {
-            topo.times += 1;
+            topo.times += peso(time);
             for (_, id) in time.talentos.iter().enumerate().filter(|(i, id)| !time.talentos[..*i].contains(id)) {
                 match topo.vezes.iter_mut().find(|(outro, _)| outro == id) {
-                    Some((_, vezes)) => *vezes += 1,
-                    None => topo.vezes.push((*id, 1)),
+                    Some((_, vezes)) => *vezes += peso(time),
+                    None => topo.vezes.push((*id, peso(time))),
                 }
             }
         }
@@ -1421,6 +1451,46 @@ impl Casas {
     fn acordo(&self, casa: usize) -> f64 {
         self.0[casa] as f64 / (self.times() as f64 + DUVIDA)
     }
+}
+
+/// Um time do ranking, para copiar as casas.
+struct Modelo {
+    /// A casa de cada unidade do jogador que está nele; a do principal, seja de que classe for.
+    onde: Vec<Option<usize>>,
+    /// Se o principal é da classe do jogador.
+    da_classe: bool,
+    peso: usize,
+    /// As quatro casas, na ordem de ação.
+    casas: Vec<usize>,
+}
+
+impl Modelo {
+    /// Nada se falta alguém ou a casa de alguém.
+    fn novo(time: &TimeDoRanking, unidades: &[Unidade]) -> Option<Self> {
+        let (classe, do_principal) = time.principal?;
+        let mut casas = time.ninjas.iter().map(|(_, casa)| *casa).chain([do_principal]).collect::<Option<Vec<_>>>()?;
+        casas.sort_by_key(|casa| vez_da_casa(*casa));
+        casas.dedup();
+        if casas.len() != TAMANHO_DO_TIME || casas.iter().any(|casa| *casa >= ORDEM_DAS_CASAS.len()) {
+            return None;
+        }
+        let onde = |unidade: &Unidade| if principal(unidade.id).is_some() { do_principal } else { time.casa(unidade.id) };
+        let da_classe = unidades.iter().any(|unidade| principal(unidade.id) == Some(classe));
+        Some(Self { onde: unidades.iter().map(onde).collect(), da_classe, peso: time.peso(), casas })
+    }
+}
+
+/// As casas copiadas do topo, na ordem em que os ninjas foram pedidos.
+struct Copia {
+    casas: [usize; TAMANHO_DO_TIME],
+    /// Quantos dos três ninjas estão no time copiado, quantos times têm tantos quanto ele, e se a classe é a mesma.
+    iguais: usize,
+    times: usize,
+    da_classe: bool,
+}
+
+fn vez_da_casa(casa: usize) -> usize {
+    ORDEM_DAS_CASAS.iter().position(|outra| *outra == casa).unwrap_or(ORDEM_DAS_CASAS.len())
 }
 
 /// Faz valer um bônus de quem está em `dono`, ou de fora do time.
@@ -1487,8 +1557,54 @@ impl<'a> Busca<'a> {
         Luta::nova(self.aba, unidades, habilidades, da_ajuda).lutar(time.esotericas)
     }
 
+    /// Onde o topo põe estes ninjas. Copia um time de verdade, o que mais tem deles; entre os iguais, o da classe do
+    /// jogador e com as casas mais comuns. Quem não está nele vai para a casa em que mais aparece no ranking, ou
+    /// para a de quem ele substitui. Nada se o ranking veio sem as casas.
+    fn copiar_do_topo(&self, ordem: &[usize; TAMANHO_DO_TIME]) -> Option<Copia> {
+        let uso = self.uso.as_ref()?;
+        let iguais = |modelo: &Modelo| ordem.iter().filter(|&&quem| quem != self.principal && modelo.onde[quem].is_some()).count();
+        let mais = uso.modelos.iter().map(iguais).max()?;
+        let parecidos: Vec<&Modelo> = uso.modelos.iter().filter(|modelo| iguais(modelo) == mais).collect();
+        let mut votos = [[0; ORDEM_DAS_CASAS.len()]; TAMANHO_DO_TIME];
+        for modelo in &parecidos {
+            for (votos, &quem) in votos.iter_mut().zip(ordem) {
+                modelo.onde[quem].into_iter().for_each(|casa| votos[casa] += modelo.peso);
+            }
+        }
+        let comum = |modelo: &Modelo| -> usize {
+            votos.iter().zip(ordem).filter_map(|(votos, &quem)| Some(votos[modelo.onde[quem]?])).sum()
+        };
+        // Empatados, fica o mais bem colocado, que vem antes.
+        let modelo = parecidos.iter().min_by_key(|modelo| (!modelo.da_classe, std::cmp::Reverse(comum(modelo))))?;
+        let mut casas = ordem.map(|quem| modelo.onde[quem]);
+        // Primeiro os mais vistos no ranking, seja qual for a posição deles aqui: arrumar de novo não muda nada.
+        let vezes = |posicao: usize| uso.casas_pesadas[ordem[posicao]].times();
+        let mut faltam: Vec<usize> = (0..TAMANHO_DO_TIME).filter(|&posicao| casas[posicao].is_none()).collect();
+        faltam.sort_by_key(|&posicao| (std::cmp::Reverse(vezes(posicao)), if vezes(posicao) > 0 { ordem[posicao] } else { posicao }));
+        for posicao in faltam {
+            let livre = |casa: &usize| !casas.contains(&Some(*casa));
+            let vistas = &uso.casas_pesadas[ordem[posicao]].0;
+            let preferida = ORDEM_DAS_CASAS.into_iter().filter(|casa| vistas[*casa] > 0 && livre(casa)).min_by_key(|casa| std::cmp::Reverse(vistas[*casa]));
+            casas[posicao] = preferida.or_else(|| modelo.casas.iter().copied().chain(ORDEM_DAS_CASAS).find(livre));
+        }
+        let casas = casas.map(Option::unwrap_or_default);
+        Some(Copia { casas, iguais: mais, times: parecidos.len(), da_classe: modelo.da_classe })
+    }
+
+    /// O mesmo time com os ninjas agindo na ordem das casas copiadas do topo.
+    fn arrumar(&self, mut time: Time) -> Time {
+        let Some(copia) = self.copiar_do_topo(&time.ordem) else {
+            return time;
+        };
+        let mut posicoes: [usize; TAMANHO_DO_TIME] = std::array::from_fn(|posicao| posicao);
+        posicoes.sort_by_key(|&posicao| vez_da_casa(copia.casas[posicao]));
+        time.ordem = posicoes.map(|posicao| time.ordem[posicao]);
+        time.esotericas = posicoes.map(|posicao| time.esotericas[posicao]);
+        time
+    }
+
     /// Os atributos não mudam o rumo da luta: dá para escolher a melhor tática depois dela. Quem age antes
-    /// precisa ficar em uma casa que age antes.
+    /// precisa ficar em uma casa que age antes. Se o topo usa estes ninjas, as casas são as de lá, e a tática se adapta.
     fn postar(&self, taticas: &[Tatica], time: &Time, resultado: &Resultado) -> Postos {
         let forcas = &resultado.forcas;
         // No PvP a nota é dano vezes vida: cada ponto de vida vale o dano por ponto de vida do time.
@@ -1499,8 +1615,9 @@ impl<'a> Busca<'a> {
         let uso = self.uso.as_ref().filter(|_| vida > 0.0);
         let do_acordo = uso.map_or(0.0, |uso| PESO_DA_CASA * uso.maior_forca / ((1.0 - PESO_DO_RANKING) * vida));
         let acordo = |posicao: usize, casa: usize| {
-            uso.map_or(0.0, |uso| uso.casas[time.ordem[posicao]].acordo(casa) / TAMANHO_DO_TIME as f64)
+            uso.map_or(0.0, |uso| uso.casas_pesadas[time.ordem[posicao]].acordo(casa) / TAMANHO_DO_TIME as f64)
         };
+        let copia = self.copiar_do_topo(&time.ordem);
         let nenhuma = Tatica::default();
         let mut maior = 0.0;
         for (i, tatica) in std::iter::once((None, &nenhuma)).chain(taticas.iter().enumerate().map(|(i, t)| (Some(i), t))) {
@@ -1511,6 +1628,14 @@ impl<'a> Busca<'a> {
                     + render(forcas[posicao].1, unidade.ninjutsu, aumento.ninjutsu)
                     + render(da_vida, unidade.vida, aumento.vida)
             };
+            if let Some(copia) = &copia {
+                let ganho = copia.casas.iter().enumerate().map(|(posicao, &casa)| ganho(posicao, vez_da_casa(casa))).sum();
+                if i.is_none() || ganho > melhor.ganho {
+                    let acordo = copia.casas.iter().enumerate().map(|(posicao, &casa)| acordo(posicao, casa)).sum();
+                    melhor = Postos { casas: copia.casas, tatica: i, ganho, acordo };
+                }
+                continue;
+            }
             // Para cada casa, o melhor em que o último até ali fica nela.
             let mut ate = [(0.0, [0; TAMANHO_DO_TIME]); 9];
             for posicao in 0..TAMANHO_DO_TIME {
@@ -1528,8 +1653,7 @@ impl<'a> Busca<'a> {
             for (valor, casas) in ate {
                 if valor > maior {
                     maior = valor;
-                    let vez = |casa: usize| ORDEM_DAS_CASAS.iter().position(|outra| *outra == casa).unwrap_or_default();
-                    let ganho = casas.iter().enumerate().map(|(posicao, &casa)| ganho(posicao, vez(casa))).sum();
+                    let ganho = casas.iter().enumerate().map(|(posicao, &casa)| ganho(posicao, vez_da_casa(casa))).sum();
                     let acordo = casas.iter().enumerate().map(|(posicao, &casa)| acordo(posicao, casa)).sum();
                     // Uma tática que não ajuda em nada não entra só pelas casas.
                     melhor = Postos { casas, tatica: i.filter(|_| ganho > 0.0), ganho, acordo };
@@ -1602,7 +1726,7 @@ impl<'a> Busca<'a> {
         PESO_DO_RANKING * uso.acordo(&time.ordem) + (1.0 - PESO_DO_RANKING) * forca / uso.maior_forca
             + PESO_DO_MUNDO * self.no_mundo(&time.ordem)
             + PESO_DA_CASA * acordo
-            + PESO_DOS_TALENTOS * uso.talentos.acordo(self.escolhidos(time), self.talentos.linhas.len())
+            + PESO_DOS_TALENTOS * uso.talentos_pesados.acordo(self.escolhidos(time), self.talentos.linhas.len())
     }
 
     /// A força média dos três no PvP de todos os servidores.
@@ -1652,7 +1776,10 @@ impl<'a> Busca<'a> {
         for ajuda in 0..self.ajudas.len() {
             vizinhos.push(Time { ajuda: Some(ajuda), ..time.clone() });
         }
-        vizinhos.retain(|novo| novo != time && self.permitido(novo));
+        vizinhos.retain(|novo| self.permitido(novo));
+        // Com as casas copiadas do topo, trocar dois de posição dá no mesmo time.
+        let mut vizinhos: Vec<_> = vizinhos.into_iter().map(|novo| self.arrumar(novo)).collect();
+        vizinhos.retain(|novo| novo != time);
         vizinhos
     }
 
@@ -1690,7 +1817,7 @@ impl<'a> Busca<'a> {
     fn valor(&self, time: &Time, adversarios: &duelo::Adversarios) -> (f64, f64) {
         let esperadas = adversarios.enfrentar(&self.lado(time)).esperadas();
         let acordo = self.uso.as_ref().map_or(0.0, |uso| {
-            uso.acordo(&time.ordem) + uso.talentos.acordo(self.escolhidos(time), self.talentos.linhas.len())
+            uso.acordo(&time.ordem) + uso.talentos_pesados.acordo(self.escolhidos(time), self.talentos.linhas.len())
         });
         (esperadas / adversarios.quantos() as f64 + PESO_NA_FINAL * acordo + MUNDO_NA_FINAL * self.no_mundo(&time.ordem), esperadas)
     }
@@ -1756,7 +1883,7 @@ impl<'a> Busca<'a> {
             if let Ok(ordem) = ordem.try_into() {
                 let talentos = self.talentos.linhas.iter().map(|linha| vez % linha.len().max(1)).collect();
                 let ajuda = (self.ajudas.len() > 0).then(|| vez % self.ajudas.len());
-                partidas.push(Time { ordem, talentos, ajuda, esotericas: [true; TAMANHO_DO_TIME], invocacao: None });
+                partidas.push(self.arrumar(Time { ordem, talentos, ajuda, esotericas: [true; TAMANHO_DO_TIME], invocacao: None }));
             }
         }
         let parte = partidas.len().div_ceil(LINHAS_DE_EXECUCAO).max(1);
@@ -1889,12 +2016,14 @@ pub struct Montagem {
     pub sugestoes: Vec<Sugestao>,
     /// Só na aba Evoluir, que não sugere times.
     pub evolucao: Option<evoluir::Evolucao>,
+    /// Só na aba do padrão do ranking.
+    pub padrao: Option<padrao::Padrao>,
 }
 
 impl Montagem {
     /// Os desenhos que a tela mostra.
     pub fn imagens(&self) -> impl Iterator<Item = &str> {
-        self.sugestoes.iter().flat_map(Sugestao::imagens).chain(self.evolucao.iter().flat_map(evoluir::Evolucao::imagens))
+        self.sugestoes.iter().flat_map(Sugestao::imagens).chain(self.evolucao.iter().flat_map(evoluir::Evolucao::imagens)).chain(self.padrao.iter().flat_map(padrao::Padrao::imagens))
     }
 }
 
@@ -1935,11 +2064,14 @@ pub fn montar(
     if aba == Aba::Apice {
         return apice::montar(fichas, conta, desistiu);
     }
+    if aba == Aba::Padrao {
+        return padrao::montar(fichas, &conta);
+    }
     let (busca, aviso) = preparar(fichas, conta, &[], aba, desistiu)?;
     let melhores = if aba == Aba::Pvp { busca.vencedores(PARTIDAS, desistiu) } else { busca.melhores(desistiu) };
     let maior = melhores.first().ok_or(NENHUM_TIME)?.1;
     let sugestoes = melhores.iter().map(|(time, nota)| busca.descrever(time, (*nota / maior).min(1.0))).collect();
-    Ok(Montagem { titulo: aba.regra().titulo, aviso, sugestoes, evolucao: None })
+    Ok(Montagem { titulo: aba.regra().titulo, aviso, sugestoes, evolucao: None, padrao: None })
 }
 
 /// A busca com tudo o que o jogador tem, e o que avisar. `emprestados` são ninjas que ele não tem: ficam de fora
@@ -2010,17 +2142,31 @@ fn preparar<'a>(
     if !ranking.is_empty() {
         avisos.push(mais_usados(fichas, ninjas, &ranking));
     }
-    let vezes: Vec<usize> =
-        unidades.iter().map(|unidade| ranking.iter().filter(|time| time.tem(unidade.id)).count()).collect();
-    let juntos = |a: &Unidade, b: &Unidade| ranking.iter().filter(|time| time.tem(a.id) && time.tem(b.id)).count();
-    let duplas: Vec<Vec<usize>> = unidades.iter().map(|a| unidades.iter().map(|b| juntos(a, b)).collect()).collect();
-    let casas = unidades.iter().map(|unidade| {
-        let mut casas = Casas::default();
-        let vistas = ranking.iter().filter_map(|time| time.casa(unidade.id)).filter(|casa| *casa < casas.0.len());
-        vistas.collect::<Vec<_>>().into_iter().for_each(|casa| casas.0[casa] += 1);
-        casas
-    });
-    let casas: Vec<Casas> = casas.collect();
+    // Tudo é contado duas vezes: um por time, que a folha mostra, e com o peso da posição, que decide.
+    type Peso = fn(&TimeDoRanking) -> usize;
+    let um_por_time: Peso = |_| 1;
+    let contar = |peso: Peso| -> Vec<usize> {
+        unidades.iter().map(|unidade| ranking.iter().filter(|time| time.tem(unidade.id)).map(peso).sum()).collect()
+    };
+    let (vezes, pesadas) = (contar(um_por_time), contar(TimeDoRanking::peso));
+    let juntos = |peso: Peso| -> Vec<Vec<usize>> {
+        let com = |a: &Unidade, b: &Unidade| ranking.iter().filter(|time| time.tem(a.id) && time.tem(b.id)).map(peso).sum();
+        unidades.iter().map(|a| unidades.iter().map(|b| com(a, b)).collect()).collect()
+    };
+    let (duplas, duplas_pesadas) = (juntos(um_por_time), juntos(TimeDoRanking::peso));
+    let nas_casas = |peso: Peso| -> Vec<Casas> {
+        let da_unidade = |unidade: &Unidade| {
+            let mut casas = Casas::default();
+            for time in &ranking {
+                if let Some(vezes) = time.casa(unidade.id).and_then(|casa| casas.0.get_mut(casa)) {
+                    *vezes += peso(time);
+                }
+            }
+            casas
+        };
+        unidades.iter().map(da_unidade).collect()
+    };
+    let (casas, casas_pesadas) = (nas_casas(um_por_time), nas_casas(TimeDoRanking::peso));
     let porque = |chegaram: Option<usize>, libera: u32, nenhuma: &str| match chegaram {
         _ if nivel < libera => String::new(),
         None => "O jogo não mandou.".to_owned(),
@@ -2041,7 +2187,7 @@ fn preparar<'a>(
     let mut busca = Busca {
         aba,
         fichas,
-        adversarios: duelo::Adversarios::novos(fichas, &ranking, nivel, escala),
+        adversarios: duelo::Adversarios::novos(fichas, &rivais(&ranking, nivel), nivel, escala),
         unidades,
         disponiveis,
         principal: do_principal,
@@ -2058,31 +2204,56 @@ fn preparar<'a>(
     // Dois da mesma pessoa não entram juntos.
     let mut maiores: Vec<usize> = Vec::new();
     let mut outros: Vec<_> = (0..vezes.len()).filter(|&i| i != do_principal).collect();
-    outros.sort_by_key(|&i| std::cmp::Reverse(vezes[i]));
+    outros.sort_by_key(|&i| std::cmp::Reverse(pesadas[i]));
     for i in outros {
         let nova = maiores.iter().all(|&outra| !busca.unidades[i].mesma_pessoa(&busca.unidades[outra]));
         if nova && maiores.len() < TAMANHO_DO_TIME - 1 {
             maiores.push(i);
         }
     }
-    let maior = maiores.iter().map(|&i| vezes[i]).sum();
+    let maior = maiores.iter().map(|&i| pesadas[i]).sum();
     let usados: Vec<usize> = (0..vezes.len()).filter(|&i| i != do_principal && vezes[i] > 0).collect();
     let outra_pessoa = |a: usize, b: usize| !busca.unidades[a].mesma_pessoa(&busca.unidades[b]);
     let mut maior_dupla = 0;
     for (a, b) in pares(&usados).filter(|&(a, b)| outra_pessoa(a, b)) {
-        let com = |&c: &usize| if c != a && c != b && outra_pessoa(a, c) && outra_pessoa(b, c) { duplas[a][c] + duplas[b][c] } else { 0 };
-        maior_dupla = maior_dupla.max(duplas[a][b] + usados.iter().map(com).max().unwrap_or(0));
+        let com = |&c: &usize| if c != a && c != b && outra_pessoa(a, c) && outra_pessoa(b, c) { duplas_pesadas[a][c] + duplas_pesadas[b][c] } else { 0 };
+        maior_dupla = maior_dupla.max(duplas_pesadas[a][b] + usados.iter().map(com).max().unwrap_or(0));
     }
-    let topo = TalentosDoTopo::novo(&ranking, principal(id));
+    let topo = TalentosDoTopo::novo(&ranking, principal(id), um_por_time);
+    let talentos_pesados = TalentosDoTopo::novo(&ranking, principal(id), TimeDoRanking::peso);
     if maior > 0 || topo.times > 0 || casas.iter().any(|casas| casas.times() > 0) {
         // As duas partes da nota precisam da mesma escala.
         let sem_ranking = busca.procurar(FINALISTAS, voltas, desistiu);
         let maior_forca = sem_ranking.first().ok_or(NENHUM_TIME)?.1;
         busca.fortes = sem_ranking.into_iter().map(|(time, _)| time).collect();
         busca.mundo = busca.unidades.iter().map(|unidade| meta::META.forca_de(unidade.id)).collect();
-        busca.uso = Some(Uso { vezes, times: ranking.len(), maior, maior_forca, duplas, maior_dupla, casas, talentos: topo });
+        let modelos = ranking.iter().filter_map(|time| Modelo::novo(time, &busca.unidades)).collect();
+        busca.uso = Some(Uso {
+            vezes,
+            pesadas,
+            times: ranking.len(),
+            maior,
+            maior_forca,
+            duplas,
+            duplas_pesadas,
+            maior_dupla,
+            casas,
+            casas_pesadas,
+            talentos: topo,
+            talentos_pesados,
+            modelos,
+        });
+        busca.fortes = std::mem::take(&mut busca.fortes).into_iter().map(|time| busca.arrumar(time)).collect();
     }
     Ok((busca, aviso))
+}
+
+/// Contra quem lutar: os primeiros do ranking e, dos outros, os de nível mais perto do jogador.
+fn rivais(ranking: &[TimeDoRanking], nivel: u32) -> Vec<TimeDoRanking> {
+    let (topo, resto) = ranking.split_at(ranking.len().min(RIVAIS_DO_TOPO));
+    let mut resto: Vec<&TimeDoRanking> = resto.iter().collect();
+    resto.sort_by_key(|time| time.nivel().abs_diff(nivel));
+    topo.iter().chain(resto.into_iter().take(RIVAIS_DO_NIVEL)).cloned().collect()
 }
 
 /// O mesmo para cada um, dividido entre as linhas de execução e na mesma ordem.
@@ -2184,6 +2355,15 @@ impl Busca<'_> {
             let juntos: Vec<_> = juntos.collect();
             if !juntos.is_empty() {
                 texto += &format!(" Jogam juntos no ranking: {}.", juntos.join(", "));
+            }
+            if let Some(copia) = self.copiar_do_topo(&time.ordem) {
+                texto += &if copia.iguais == TAMANHO_DO_TIME - 1 {
+                    let classe = if copia.da_classe { " e a sua classe" } else { "" };
+                    let quantos = if copia.times == 1 { "1 time usa".to_owned() } else { format!("{} times usam", copia.times) };
+                    format!(" As casas são cópia de um time do ranking com estes três ninjas{classe} ({quantos} os três).")
+                } else {
+                    " Nenhum time do ranking usa estes três juntos: as casas seguem o mais parecido.".to_owned()
+                };
             }
             if !nas_casas.is_empty() {
                 texto += &format!(" Na mesma casa no ranking: {}.", nas_casas.join(", "));
@@ -2443,19 +2623,35 @@ mod tests {
         let (vistas, observacao) = casas(&minha);
         assert_eq!(vistas, esperadas);
         assert!(observacao.contains("Na mesma casa no ranking") && observacao.contains("A 9 de 9"), "{observacao}");
-        // Uma tática fraca não tira ninguém do lugar, e uma forte tira.
+        assert!(observacao.contains("cópia de um time do ranking com estes três ninjas e a sua classe (9 times usam os três)"), "{observacao}");
+        // Nem uma tática forte tira alguém do lugar.
         let em = |pontos: f64| (0..9).map(|i| if i == 0 { pontos } else { 0.0 }).collect::<Vec<_>>();
         let tatica = |pontos| Tatica::do_jogo("T".into(), &[vec![1.0], em(2.0), em(pontos), vec![0.0; 9]]);
         minha.taticas = tatica(1.0).map(|tatica| vec![tatica]);
         assert_eq!(casas(&minha).0, esperadas);
         minha.taticas = tatica(100_000.0).map(|tatica| vec![tatica]);
-        assert_ne!(casas(&minha).0, esperadas);
+        assert_eq!(casas(&minha).0, esperadas);
         // O principal de outra classe não ensina nada.
         minha.taticas = None;
         minha.ranking = Some(vec![do_topo(10_000_201); 9]);
         let (vistas, observacao) = casas(&minha);
-        assert_eq!(vistas[..3], esperadas[..3]);
-        assert!(!observacao.contains("Seu personagem"), "{observacao}");
+        assert_eq!(vistas, esperadas);
+        assert!(!observacao.contains("Seu personagem") && !observacao.contains("sua classe"), "{observacao}");
+        // Entre os times com os três, vale o da classe do jogador, mesmo sozinho; sem ela, o de casas mais comuns.
+        let em_casas = |classe, [a, b, c, meu]: [usize; 4]| TimeDoRanking {
+            ninjas: vec![(20, Some(a)), (30, Some(b)), (40, Some(c))],
+            principal: Some((classe, Some(meu))),
+            ..TimeDoRanking::default()
+        };
+        let so_as_casas = |conta: &Conta| casas(conta).0.into_iter().map(|(_, casa)| casa).collect::<Vec<_>>();
+        minha.ranking = Some(vec![em_casas(10_000_201, [2, 4, 7, 6]), em_casas(10_000_201, [2, 4, 7, 6]), em_casas(10_000_101, [5, 4, 7, 3])]);
+        assert_eq!(so_as_casas(&minha), [5, 4, 7, 3]);
+        minha.ranking = Some(vec![em_casas(10_000_201, [8, 0, 1, 3]), em_casas(10_000_201, [2, 4, 7, 6]), em_casas(10_000_201, [2, 4, 7, 6])]);
+        assert_eq!(so_as_casas(&minha), [2, 4, 7, 6]);
+        // Quem não está no time copiado fica no lugar de quem substitui.
+        let com_outro = TimeDoRanking { ninjas: vec![(20, Some(2)), (30, Some(4)), (99, Some(7))], principal: Some((10_000_101, Some(6))), ..TimeDoRanking::default() };
+        minha.ranking = Some(vec![com_outro]);
+        assert_eq!(so_as_casas(&minha), [2, 4, 7, 6]);
         // Quem aparece uma vez convence menos que quem aparece sempre.
         assert!(Casas([1, 0, 0, 0, 0, 0, 0, 0, 0]).acordo(0) < Casas([9, 0, 0, 0, 0, 0, 0, 0, 0]).acordo(0));
     }
@@ -3238,15 +3434,21 @@ mod tests {
         // O C fecha a corrente e é a escolha; o E não ajuda. Vale mesmo se o ranking não usa o C.
         for time in [[20, 30, 40], [20, 30, 50]] {
             let evolucao = com(topo_com(time, &[1]), &[(1, 2), (3, 1)], &[(400, 25)]);
-            let [resgate] = &evolucao.resgates[..] else { panic!("{evolucao:#?}") };
-            assert_eq!((&*resgate.nome, resgate.recruta, &*resgate.como), ("C", true, "Escolha em 2 pacotes Um: fica com 85 de 80 fragmentos."));
+            let [resgate, outra] = &evolucao.resgates[..] else { panic!("{evolucao:#?}") };
+            assert_eq!((&*resgate.nome, resgate.recruta, &*resgate.como), ("C", true, "Escolha em Um (2 unidades): fica com 85 de 80 fragmentos."));
+            assert!(outra.nome == "E" && !outra.recruta && outra.como.starts_with("Outra opção d"), "{outra:?}");
             assert!(evolucao.sobre_os_resgates.contains("Outros pacotes (1)"), "{}", evolucao.sobre_os_resgates);
             assert_eq!(evolucao.alvos.len(), usize::from(time[2] == 40));
         }
         let evolucao = com(topo_com([20, 30, 40], &[1]), &[(1, 1)], &[(400, 25)]);
-        assert!(!evolucao.resgates[0].recruta && evolucao.sobre_os_resgates.starts_with("Nada na bolsa fecha"));
+        assert!(!evolucao.resgates[0].recruta && evolucao.sobre_os_resgates.starts_with("Nenhum pacote fecha"));
         assert!(evolucao.alvos[0].origem.ends_with("Você tem 25 de 80 fragmentos."), "{evolucao:#?}");
-        assert!(com(topo_com([20, 30, 40], &[1]), &[(3, 1)], &[]).resgates.is_empty());
+        // Sem ninguém que ajude, as opções do pacote aparecem do mesmo jeito.
+        let evolucao = com(topo_com([20, 30, 40], &[1]), &[(3, 1)], &[]);
+        assert_eq!(evolucao.resgates.iter().map(|resgate| &*resgate.nome).collect::<Vec<_>>(), ["E"]);
+        assert!(evolucao.sobre_os_resgates.starts_with("Nenhum ninja novo"), "{}", evolucao.sobre_os_resgates);
+        // Fragmentos soltos, sem pacote, não entram.
+        assert!(com(topo_com([20, 30, 40], &[1]), &[(9, 1)], &[(400, 80)]).resgates.is_empty());
     }
 
     #[test]
@@ -3320,6 +3522,51 @@ mod tests {
             println!("{aba:?} em {:?}: {:#?}", inicio.elapsed(), montagem.evolucao);
             montagem.sugestoes.iter().for_each(|s| println!("{} {:?}", s.nota, s.placar.as_ref().map(|placar| placar.vitorias)));
         }
+    }
+
+    #[test]
+    fn o_topo_pesa_mais_que_o_fundo() {
+        let ninjas: [(u32, &str, &[u32]); 5] = [(10_000_101, "[Azul]", &[]), (20, "A", &[2]), (30, "B [X]", &[3]), (40, "C", &[4]), (50, "D", &[6])];
+        let fichas = com_vida(fichas(&HABILIDADES, &ninjas, &[1]));
+        let time = |posicao: u32, ninjas: [u32; 3], casas: [usize; 4]| TimeDoRanking {
+            ninjas: ninjas.into_iter().zip(casas.map(Some)).collect(),
+            principal: Some((10_000_101, Some(casas[3]))),
+            posicao,
+            ..TimeDoRanking::default()
+        };
+        assert_eq!([0, 1, 10, 11, 25, 26].map(|posicao| time(posicao, [20, 30, 40], [2, 4, 7, 6]).peso()), [1, 3, 3, 2, 2, 1]);
+        // Dois do fundo contra um do topo: vale a casa do topo.
+        let ranking = vec![time(1, [20, 30, 40], [2, 4, 7, 6]), time(40, [20, 30, 40], [5, 1, 8, 3]), time(41, [20, 30, 40], [5, 1, 8, 3]), time(42, [20, 30, 50], [5, 1, 8, 3])];
+        let conta = Conta { ranking: Some(ranking), ..conta(fortes(&[10_000_101, 20, 30, 40])) };
+        let sugestao = montar_em(&fichas, conta.clone(), Aba::Pvp);
+        assert_eq!(sugestao.ninjas.iter().map(|ninja| ninja.casa).collect::<Vec<_>>(), [2, 4, 7, 6]);
+        let montagem = montar(&fichas, conta.clone(), Aba::Padrao, &|| false).unwrap();
+        let padrao = montagem.padrao.unwrap();
+        assert_eq!(padrao.modelo.iter().map(|ninja| (&*ninja.nome, ninja.casa)).collect::<Vec<_>>(), [("A", 2), ("B [X]", 4), ("C", 7), ("Seu personagem", 6)]);
+        assert!(padrao.sobre_o_modelo.contains("do 1º do ranking, que usa a sua classe"), "{}", padrao.sobre_o_modelo);
+        let usados: Vec<_> = padrao.ninjas.iter().map(|ninja| (&*ninja.nome, ninja.times, ninja.no_topo, ninja.tem)).collect();
+        assert_eq!(usados, [("A", 4, 1, true), ("B [X]", 4, 1, true), ("C", 3, 1, true), ("D", 1, 0, false)]);
+        assert_eq!(padrao.ninjas[0].onde, "Age em 1º (4). Casa mais usada: na frente no centro (3).");
+        assert_eq!((padrao.trios[0].times, padrao.trios[0].no_topo, &padrao.trios[1].faltam[..]), (3, 1, &["D".to_owned()][..]));
+        assert_eq!((&*padrao.principais, &*padrao.vezes[0].quem, &*padrao.vezes[0].onde), ("Azul 4", "A 4", "Fica na frente 4."));
+        assert_eq!(padrao.vezes[3].quem, "Personagem principal 4");
+        // Sem as casas ou sem o ranking não inventa nada.
+        let sem = |ranking| montar(&fichas, Conta { ranking, ..conta.clone() }, Aba::Padrao, &|| false);
+        let vazio = sem(Some(vec![sem_casas(vec![20, 30, 40]); 3])).unwrap().padrao.unwrap();
+        assert!(vazio.modelo.is_empty() && vazio.vezes.is_empty() && vazio.ninjas[0].onde.is_empty());
+        assert!(sem(None).unwrap_err().contains("ranking"));
+    }
+
+    #[test]
+    fn luta_com_o_topo_e_com_quem_e_do_nivel() {
+        let time = |posicao: u32| {
+            let nivel = if posicao == 48 || posicao == 33 { 70 } else { 90 };
+            TimeDoRanking { posicao, fichas: vec![Ninja { id: 10_000_101, nivel, ..Ninja::default() }], ..TimeDoRanking::default() }
+        };
+        let todos: Vec<_> = (1..=50).map(time).collect();
+        let quem: Vec<u32> = rivais(&todos, 70).iter().map(|time| time.posicao).collect();
+        assert_eq!(quem, (1..=20).chain([33, 48, 21, 22, 23]).collect::<Vec<_>>());
+        assert_eq!(rivais(&todos[..12], 70).len(), 12);
     }
 
     const PRINCIPAL_DE_TESTE: [u32; 5] = [10_000_101, 10_000_201, 10_000_301, 10_000_401, 10_000_501];

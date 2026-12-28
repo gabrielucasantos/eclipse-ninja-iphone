@@ -19,7 +19,8 @@ const NINJAS_POR_PEDIDO: usize = 20;
 const PLUGIN_DO_RANKING: &str = "com.tencent.morefun.naruto.plugin.rank.command::RequestRankInfoCommand";
 /// `RankTypeDef.RANK_BATTLE`, a Batalha de Ranking, entre os jogadores do mesmo servidor.
 const RANKING: [Argument; 2] = [Argument::Number(30.0), Argument::Text("RANK.CURRENT_SERVER")];
-const MELHORES: f64 = 20.0;
+/// Com os do nível do jogador dá 50. Se a lista vier mais curta, valem os que vierem.
+const MELHORES: f64 = 45.0;
 /// Quantos do nível do jogador, além dos melhores, e até quantos níveis de diferença.
 const DO_NIVEL: usize = 5;
 const NIVEIS_DE_DIFERENCA: f64 = 5.0;
@@ -58,8 +59,8 @@ enum Passo {
     Bolsa,
     PluginDoRanking,
     Ranking,
-    /// O time de um jogador do ranking.
-    Time([f64; 3]),
+    /// O time de um jogador do ranking: a posição dele e a identificação.
+    Time([f64; 4]),
 }
 
 impl Passo {
@@ -121,14 +122,20 @@ impl Pedidos {
         }
     }
 
-    pub fn andamento(&self) -> &'static str {
-        match self.atual.as_ref().map(|atual| &atual.passo).or(self.fila.front()) {
+    pub fn andamento(&self) -> String {
+        // São dezenas de times, um por vez: quem espera precisa ver que anda.
+        if let Some(Atual { passo: Passo::Time(_), .. }) = self.atual {
+            let faltam = self.fila.iter().filter(|passo| matches!(passo, Passo::Time(_))).count();
+            return format!("Vendo os times do ranking… faltam {}.", faltam + 1);
+        }
+        let texto = match self.atual.as_ref().map(|atual| &atual.passo).or(self.fila.front()) {
             Some(passo) if passo.do_ranking() => "Vendo os times do ranking…",
             Some(Passo::Bolsa) => "Vendo os pacotes da sua bolsa…",
             Some(Passo::Apice) => "Vendo os ninjas do Teste do Ápice…",
             Some(Passo::Taticas | Passo::Talentos | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
             _ => "Pedindo seus ninjas ao jogo…",
-        }
+        };
+        texto.to_owned()
     }
 
     pub fn times(&mut self) -> Option<Vec<TimeDoRanking>> {
@@ -234,7 +241,7 @@ impl Pedidos {
             }
             Passo::Apice => pedir(player, "ninja.command::RequestFormationTroopCommand", &APICE),
             Passo::Ranking => pedir(player, PLUGIN_DO_RANKING, &RANKING),
-            Passo::Time([uin, personagem, servidor]) => {
+            Passo::Time([_, uin, personagem, servidor]) => {
                 let jogador = [numero(*uin), numero(*personagem), numero(*servidor), numero(VER_O_TIME)];
                 pedir(player, "user.command::GetOtherUserInfoCommand", &jogador)
             }
@@ -282,13 +289,14 @@ impl Pedidos {
                 let nivel = self.nivel.or_else(|| nivel_do_jogador(player)).map_or(0.0, f64::from);
                 self.fila.extend(quem_ver(&lista, meu, nivel).into_iter().map(Passo::Time));
             }
-            Passo::Time(_) => {
+            Passo::Time([posicao, ..]) => {
                 let ninjas = ler("data.ninjaInfos", &["id", "sequence"]);
                 let fichas = ler("data.ninjaInfos", &DADOS_DO_NINJA);
                 let casas = ler("data.formationInfo.arranges", &["sequence", "location"]);
                 let formacao = ler("data.formationInfo", &["id"]);
                 let formacao = formacao.first().and_then(|dados| dados[0].first()).map_or(0, |id| *id as u32);
                 let mut time = do_time(&ninjas, &casas, formacao);
+                time.posicao = *posicao as u32;
                 time.fichas = fichas.iter().filter_map(|dados| Ninja::do_jogo(dados)).filter(|ninja| ninja.id > 0).collect();
                 let talentos = ler("data", &["roleTalentAwakenSkill", "roleTalentCommonSkill", "roleTalentSkill"]);
                 time.talentos = talentos.into_iter().flatten().flatten().map(|id| id as u32).filter(|id| *id > 0).collect();
@@ -367,7 +375,7 @@ fn nivel_do_jogador(player: &mut Player) -> Option<u32> {
 
 /// Os primeiros do ranking e alguns do `nivel` do jogador, que fica em `meu`; 0 é fora do ranking. Se a lista veio
 /// sem os níveis, em vez destes vão os que estão logo acima dele.
-fn quem_ver(lista: &[Dados], meu: f64, nivel: f64) -> Vec<[f64; 3]> {
+fn quem_ver(lista: &[Dados], meu: f64, nivel: f64) -> Vec<[f64; 4]> {
     let numero = |dados: &Dados, i: usize| dados.get(i).and_then(|valores| valores.first()).copied().unwrap_or(0.0);
     let outros = lista.iter().filter(|dados| numero(dados, 0) >= 1.0 && numero(dados, 0) != meu && numero(dados, 1) > 0.0);
     let (mut quem, mut resto): (Vec<_>, Vec<_>) = outros.partition(|dados| numero(dados, 0) <= MELHORES);
@@ -381,7 +389,7 @@ fn quem_ver(lista: &[Dados], meu: f64, nivel: f64) -> Vec<[f64; 3]> {
         resto.sort_by(|a, b| da_posicao(a).total_cmp(&da_posicao(b)));
     }
     quem.extend(resto.into_iter().take(DO_NIVEL));
-    quem.into_iter().map(|dados| [1, 2, 3].map(|i| numero(dados, i))).collect()
+    quem.into_iter().map(|dados| [0, 1, 2, 3].map(|i| numero(dados, i))).collect()
 }
 
 /// Os ninjas que estão em uma casa; se as casas não vieram, todos. `ninjas` traz o ninja e o número dele na conta;
@@ -479,8 +487,8 @@ pub mod tests {
         let registro = chamar(&mut player, "registro(0)");
         let (conta, times) = registro.split_once(" ranking:30:RANK.CURRENT_SERVER ").expect(&registro);
         assert_eq!(conta, "ninjas:1:true detalhes:20 detalhes:5 taticas:1 talentos ajuda:1");
-        // Os vinte primeiros, sem o próprio jogador, que é o vigésimo.
-        let esperados = (1..=19).map(|i| format!("{i}/1/7/2")).collect::<Vec<_>>();
+        // Todos os trinta da lista, sem o próprio jogador, que é o vigésimo.
+        let esperados = (1..=30).filter(|i| *i != 20).map(|i| format!("{i}/1/7/2")).collect::<Vec<_>>();
         assert_eq!(times, esperados.join(" "));
         assert!(pedidos.completo);
         assert_eq!(pedidos.detalhes.len(), 25);
@@ -488,7 +496,8 @@ pub mod tests {
         assert_eq!(pedidos.ajudas, Some(vec![(11, 4)]));
         // O terceiro recusou; o principal e quem está fora do time não contam.
         let times = pedidos.times().unwrap();
-        assert_eq!(times.len(), 18);
+        assert_eq!(times.len(), 28);
+        assert_eq!((times[0].posicao, times[2].posicao, times[27].posicao), (1, 4, 30));
         assert_eq!(times[0].fichas.iter().map(|ninja| ninja.id).collect::<Vec<_>>(), [10_000_201, 20, 30, 101, 99]);
         assert_eq!(times[0].ninjas, [(20, Some(0)), (30, Some(4)), (101, Some(2))]);
         assert_eq!((times[0].principal, times[0].formacao), (Some((10_000_201, Some(8))), 9));
@@ -506,20 +515,22 @@ pub mod tests {
     #[test]
     fn enfrenta_gente_do_nivel_do_jogador() {
         let lista = |niveis: fn(i32) -> f64| -> Vec<Dados> {
-            (1..=60).map(|i| vec![vec![f64::from(i)], vec![f64::from(100 + i)], vec![1.0], vec![7.0], vec![niveis(i)]]).collect()
+            (1..=80).map(|i| vec![vec![f64::from(i)], vec![f64::from(100 + i)], vec![1.0], vec![7.0], vec![niveis(i)]]).collect()
         };
         let extras = |lista: &[Dados], meu, nivel| -> Vec<f64> {
             let quem = quem_ver(lista, meu, nivel);
-            assert!((1..=20).all(|i| quem[i - 1][0] == (100 + i) as f64));
-            quem[20..].iter().map(|dados| dados[0] - 100.0).collect()
+            let topo: Vec<f64> = quem.iter().map(|dados| dados[0]).filter(|posicao| *posicao <= MELHORES).collect();
+            assert_eq!(topo, (1..=45).map(f64::from).filter(|posicao| *posicao != meu).collect::<Vec<_>>());
+            assert!(quem.iter().all(|dados| dados[1] == dados[0] + 100.0));
+            quem[topo.len()..].iter().map(|dados| dados[0]).collect()
         };
         // Os que estão logo acima são fracos; os do nível dele estão espalhados.
-        let mistura = lista(|i| match i { 25 | 40 => 69.0, 50 => 71.0, 58 => 64.0, 30 => 75.0, _ => 45.0 });
-        assert_eq!(extras(&mistura, 45.0, 69.0), [40.0, 25.0, 50.0, 58.0]);
+        let mistura = lista(|i| match i { 50 | 65 => 69.0, 75 => 71.0, 78 => 64.0, 55 => 75.0, _ => 45.0 });
+        assert_eq!(extras(&mistura, 70.0, 69.0), [65.0, 50.0, 75.0, 78.0]);
         // Fora do ranking também vale, e nunca passam de cinco.
-        assert_eq!(extras(&lista(|_| 69.0), 0.0, 69.0), [21.0, 22.0, 23.0, 24.0, 25.0]);
+        assert_eq!(extras(&lista(|_| 69.0), 0.0, 69.0), [46.0, 47.0, 48.0, 49.0, 50.0]);
         // Sem os níveis, os de logo acima.
-        assert_eq!(extras(&lista(|_| 0.0), 45.0, 69.0), [44.0, 43.0, 42.0, 41.0, 40.0]);
+        assert_eq!(extras(&lista(|_| 0.0), 70.0, 69.0), [69.0, 68.0, 67.0, 66.0, 65.0]);
     }
 
     #[test]

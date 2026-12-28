@@ -357,5 +357,5 @@ pub fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool + Sync
     let descrever = |(escolha, valor): &(Escolha, f64)| apice.descrever(escolha, (valor / maior).min(1.0), patente, limite);
     let sugestoes = achados.iter().map(descrever).collect();
     let aviso = sem_talentos.then(|| format!("O jogo ainda não mandou seus talentos: foram estimados. {DE_NOVO}"));
-    Ok(Montagem { titulo, aviso, sugestoes, evolucao: None })
+    Ok(Montagem { titulo, aviso, sugestoes, evolucao: None, padrao: None })
 }

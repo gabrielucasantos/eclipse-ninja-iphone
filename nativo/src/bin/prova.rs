@@ -27,7 +27,7 @@ async fn comps(jogo: &mut Jogo) -> Result<String, String> {
     let album = jogo.publicacao.atender(comp::evoluir::ALBUM, 0).await?;
     let loja = jogo.publicacao.atender(comp::evoluir::LOJA, 0).await?;
     fichas.ler_origens(&album.unwrap_or_default(), &loja.unwrap_or_default())?;
-    for aba in 0..5 {
+    for aba in [0, 1, 2, 3, 4, 6] {
         let antes = Instant::now();
         let montagem = comp::montar(&fichas, conta.clone(), comp::Aba::nova(aba), &|| false);
         texto += &format!("== aba {aba} em {:?}\n{montagem:#?}\n", antes.elapsed());

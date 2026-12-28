@@ -1,0 +1,219 @@
+//! A folha "Padrão do ranking": quem os times do topo usam, em que casa e em que ordem agem, e o que disso o
+//! jogador tem. Só conta o que está no ranking: não simula nada.
+
+use super::*;
+
+/// Quantos ninjas e quantos trios mostrar.
+const NINJAS: usize = 12;
+const TRIOS: usize = 5;
+/// Até que posição um time conta como dos melhores.
+const MELHORES: u32 = 10;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Padrao {
+    pub times: usize,
+    /// Dos que mais contam aos que menos contam; o time de cima do ranking conta mais.
+    pub ninjas: Vec<Usado>,
+    /// Quem age em cada uma das quatro vezes, e em que coluna fica.
+    pub vezes: Vec<Vez>,
+    pub trios: Vec<Trio>,
+    /// As classes dos personagens principais, da mais usada à menos.
+    pub principais: String,
+    /// O time do ranking a copiar, com os ninjas que o jogador tem. Vazio se ele não tem nenhum dos trios.
+    pub modelo: Vec<Membro>,
+    pub sobre_o_modelo: String,
+    pub sobre: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Usado {
+    pub nome: String,
+    pub retrato: String,
+    pub tem: bool,
+    pub times: usize,
+    /// Quantos deles estão entre os dez primeiros.
+    pub no_topo: usize,
+    pub onde: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Vez {
+    pub quem: String,
+    pub onde: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Trio {
+    pub ninjas: Vec<String>,
+    pub times: usize,
+    pub no_topo: usize,
+    /// Os que o jogador não tem.
+    pub faltam: Vec<String>,
+}
+
+impl Padrao {
+    pub fn imagens(&self) -> impl Iterator<Item = &str> {
+        self.ninjas.iter().map(|ninja| &*ninja.retrato).chain(self.modelo.iter().map(|membro| &*membro.retrato))
+    }
+}
+
+/// Quantas vezes cada coisa apareceu, na ordem em que apareceu primeiro.
+struct Contagem<T>(Vec<(T, usize)>);
+
+impl<T: PartialEq> Contagem<T> {
+    fn nova(todas: impl IntoIterator<Item = (T, usize)>) -> Self {
+        let mut conta = Vec::<(T, usize)>::new();
+        for (coisa, peso) in todas {
+            match conta.iter_mut().find(|(outra, _)| *outra == coisa) {
+                Some((_, vezes)) => *vezes += peso,
+                None => conta.push((coisa, peso)),
+            }
+        }
+        conta.sort_by_key(|(_, vezes)| std::cmp::Reverse(*vezes));
+        Self(conta)
+    }
+}
+
+fn nome_da_casa(casa: usize) -> String {
+    format!("{} {}", ["atrás", "no meio", "na frente"][casa % 3], ["em cima", "no centro", "embaixo"][casa / 3])
+}
+
+/// Um time com as quatro casas, na ordem de ação. O principal vai pela classe.
+struct Visto<'a> {
+    time: &'a TimeDoRanking,
+    ordem: Vec<(u32, usize)>,
+}
+
+impl<'a> Visto<'a> {
+    fn novo(time: &'a TimeDoRanking) -> Option<Self> {
+        let membros = time.ninjas.iter().copied().chain(time.principal);
+        let mut ordem = membros.map(|(id, casa)| Some((id, casa.filter(|casa| *casa < ORDEM_DAS_CASAS.len())?))).collect::<Option<Vec<_>>>()?;
+        ordem.sort_by_key(|(_, casa)| vez_da_casa(*casa));
+        (ordem.len() == TAMANHO_DO_TIME && time.principal.is_some()).then_some(Self { time, ordem })
+    }
+
+    fn no_topo(&self) -> bool {
+        no_topo(self.time)
+    }
+}
+
+fn no_topo(time: &TimeDoRanking) -> bool {
+    (1..=MELHORES).contains(&time.posicao)
+}
+
+fn trio(time: &TimeDoRanking) -> Vec<u32> {
+    let mut ids: Vec<u32> = time.ninjas.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Result<Montagem, String> {
+    let tente = if conta.em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
+    let ranking = conta.ranking.as_deref().filter(|times| !times.is_empty());
+    let ranking = ranking.ok_or_else(|| format!("Não deu para ver os times do ranking. {tente}"))?;
+    let tem = |id: u32| conta.ninjas.iter().any(|ninja| ninja.id == id);
+    let nome = |id: u32| fichas.ninjas.get(&id).map_or_else(|| "Ninja sem nome".to_owned(), |ficha| {
+        // O nome das classes vem entre colchetes.
+        if principal(id).is_some() { ficha.nome.trim_matches(['[', ']', ' ']).to_owned() } else { ficha.nome.trim().to_owned() }
+    });
+    let vistos: Vec<Visto> = ranking.iter().filter_map(Visto::novo).collect();
+
+    let pesados = Contagem::nova(ranking.iter().flat_map(|time| time.ninjas.iter().map(|(id, _)| (*id, time.peso()))));
+    let ninjas = pesados.0.iter().take(NINJAS).map(|&(id, _)| {
+        let times = ranking.iter().filter(|time| time.tem(id));
+        let postos = || vistos.iter().flat_map(|visto| visto.ordem.iter().enumerate()).filter(|(_, (outro, _))| *outro == id);
+        let vezes = Contagem::nova(postos().map(|(vez, _)| (vez + 1, 1)));
+        let casas = Contagem::nova(postos().map(|(_, (_, casa))| (*casa, 1)));
+        let vezes: Vec<String> = vezes.0.iter().map(|(vez, quantas)| format!("{vez}º ({quantas})")).collect();
+        let onde = casas.0.first().map(|(casa, quantas)| format!("Age em {}. Casa mais usada: {} ({quantas}).", vezes.join(", "), nome_da_casa(*casa)));
+        Usado {
+            nome: nome(id),
+            retrato: retrato(id),
+            tem: tem(id),
+            times: times.clone().count(),
+            no_topo: times.filter(|time| no_topo(time)).count(),
+            onde: onde.unwrap_or_default(),
+        }
+    });
+
+    let vezes = (0..TAMANHO_DO_TIME).filter(|_| !vistos.is_empty()).map(|vez| {
+        let quem = Contagem::nova(vistos.iter().map(|visto| (principal(visto.ordem[vez].0).map_or(visto.ordem[vez].0, |_| 0), 1)));
+        let quem = quem.0.iter().take(3).map(|(id, quantas)| {
+            let nome = if *id == 0 { "Personagem principal".to_owned() } else { nome(*id) };
+            format!("{} {quantas}", nome.split(" [").next().unwrap_or_default())
+        });
+        let colunas = Contagem::nova(vistos.iter().map(|visto| (visto.ordem[vez].1 % 3, 1)));
+        let colunas = colunas.0.iter().map(|(coluna, quantas)| format!("{} {quantas}", ["atrás", "no meio", "na frente"][*coluna]));
+        Vez { quem: quem.collect::<Vec<_>>().join(", "), onde: format!("Fica {}.", colunas.collect::<Vec<_>>().join(", ")) }
+    });
+
+    let trios = Contagem::nova(ranking.iter().filter(|time| time.ninjas.len() == TAMANHO_DO_TIME - 1).map(|time| (trio(time), time.peso())));
+    let com_o_trio = |ids: &Vec<u32>| ranking.iter().filter(|time| trio(time) == *ids).collect::<Vec<_>>();
+    let linhas = trios.0.iter().take(TRIOS).map(|(ids, _)| Trio {
+        ninjas: ids.iter().map(|id| nome(*id)).collect(),
+        times: com_o_trio(ids).len(),
+        no_topo: com_o_trio(ids).into_iter().filter(|time| no_topo(time)).count(),
+        faltam: ids.iter().filter(|id| !tem(**id)).map(|id| nome(*id)).collect(),
+    });
+
+    let classes = Contagem::nova(ranking.iter().filter_map(|time| Some((time.principal?.0, 1))));
+    let classes: Vec<String> = classes.0.iter().map(|(classe, quantas)| format!("{} {quantas}", nome(*classe))).collect();
+
+    // O trio que mais conta entre os que o jogador já pode montar.
+    let meu = trios.0.iter().map(|(ids, _)| ids).find(|ids| ids.iter().all(|id| tem(*id)));
+    let minha_classe = conta.ninjas.iter().find_map(|ninja| principal(ninja.id));
+    let copiado = meu.and_then(|ids| copiar(vistos.iter().filter(|visto| trio(visto.time) == *ids).collect(), minha_classe));
+    let modelo = copiado.iter().flat_map(|visto| &visto.ordem).map(|(id, casa)| {
+        let meu = principal(*id).is_some();
+        let retrato_do_meu = || conta.ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(*id, |ninja| ninja.id);
+        Membro {
+            nome: if meu { "Seu personagem".into() } else { nome(*id) },
+            casa: *casa,
+            retrato: retrato(if meu { retrato_do_meu() } else { *id }),
+        }
+    });
+    let sobre_o_modelo = match copiado {
+        None => "Você ainda não tem os três ninjas de nenhum trio do ranking.".to_owned(),
+        Some(visto) => {
+            let de_quem = if visto.time.posicao > 0 { format!("do {}º do ranking", visto.time.posicao) } else { "de um time do ranking".into() };
+            let classe = if visto.time.principal.map(|(classe, _)| classe) == minha_classe { ", que usa a sua classe" } else { "" };
+            format!("O trio mais forte do ranking que você já tem. As casas são cópia {de_quem}{classe}.")
+        }
+    };
+
+    // Quem abre costuma ser quem tem mais iniciativa: só conta os times que vieram com a de todos.
+    let abre = vistos.iter().filter_map(|visto| {
+        let iniciativa = |id: u32| visto.time.fichas.iter().find(|ninja| ninja.id == id || principal(ninja.id) == Some(id))?.iniciativa;
+        let todas = visto.ordem.iter().map(|(id, _)| iniciativa(*id)).collect::<Option<Vec<f64>>>()?;
+        Some(todas.iter().all(|outra| *outra <= todas[0]))
+    });
+    let abre: Vec<bool> = abre.collect();
+    let mut sobre = "A coluna da frente age primeiro, depois a do meio e a de trás; na mesma coluna, de cima para baixo.".to_owned();
+    if !abre.is_empty() {
+        sobre += &format!(" Em {} de {} times, quem age primeiro é o ninja com mais iniciativa.", abre.iter().filter(|sim| **sim).count(), abre.len());
+    }
+    let topo = vistos.iter().filter(|visto| visto.no_topo()).count();
+    let padrao = Padrao {
+        times: ranking.len(),
+        ninjas: ninjas.collect(),
+        vezes: vezes.collect(),
+        trios: linhas.collect(),
+        principais: classes.join(", "),
+        modelo: modelo.collect(),
+        sobre_o_modelo,
+        sobre,
+    };
+    let pesos = if topo > 0 { " Os 10 primeiros contam 3 vezes, até o 25º contam 2, e o resto 1." } else { "" };
+    let aviso = format!("{} times do ranking.{pesos} Ser muito usado não prova que é o melhor: também conta ser fácil de conseguir.", ranking.len());
+    Ok(Montagem { titulo: "Padrão do ranking", aviso: Some(aviso), sugestoes: Vec::new(), evolucao: None, padrao: Some(padrao) })
+}
+
+/// O mesmo critério da aba PvP: o da classe do jogador e, entre eles, o de casas mais comuns.
+fn copiar<'a, 'b>(vistos: Vec<&'b Visto<'a>>, minha_classe: Option<u32>) -> Option<&'b Visto<'a>> {
+    let quem = |id: u32| principal(id).map_or(id, |_| 0);
+    let comum = |visto: &Visto| -> usize {
+        let iguais = |(id, casa): &(u32, usize)| vistos.iter().filter(|outro| outro.ordem.iter().any(|(o, c)| quem(*o) == quem(*id) && c == casa)).map(|outro| outro.time.peso()).sum::<usize>();
+        visto.ordem.iter().map(iguais).sum()
+    };
+    vistos.iter().copied().min_by_key(|visto| (visto.time.principal.map(|(classe, _)| classe) != minha_classe, std::cmp::Reverse(comum(visto))))
+}

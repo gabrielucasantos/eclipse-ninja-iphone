@@ -495,7 +495,7 @@ pub extern "C" fn en_envios() -> u64 {
 }
 
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
-/// 2 Vontade, 3 PvP, 4 Evoluir e 5 Teste do Ápice; a patente, de 0 Genin a 5 Sábio, só conta no Ápice. Pedir outra
+/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice e 6 o padrão do ranking; a patente, de 0 Genin a 5 Sábio, só conta no Ápice. Pedir outra
 /// abandona a conta da anterior.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_montar_comp(aba: i32, patente: i32) {

@@ -2,14 +2,15 @@
 
 use super::*;
 
-/// As cartas e fragmentos, os itens comuns, o tipo de cada prêmio e o que vem em cada um.
+/// As cartas e fragmentos, os itens comuns, o tipo de cada prêmio e o que vem em cada um. Os prêmios também estão
+/// em `rewardtransfercfg.xml`, mas lá faltam os dos pacotes mais novos.
 pub const ARQUIVOS: [&str; 4] = [
     "config/bag/conf/carditemcfg.xml",
     "config/bag/conf/commonitemcfg.xml",
-    "config/reward/rewardtransfercfg.xml",
-    "config/reward/rewarditemtransfercfg.xml",
+    "config/reward/rewardconfig.xml",
+    "config/reward/rewarditemconfig.xml",
 ];
-/// `randomType` do prêmio em que o jogador escolhe; nos outros é sorteio.
+/// `reandomType` (assim mesmo, no arquivo) do prêmio em que o jogador escolhe; nos outros é sorteio.
 const ESCOLHE: u32 = 3;
 
 /// O que o jogador tem na bolsa: o número e quantos de cada, e nos itens o nome que o jogo mostra.
@@ -35,6 +36,26 @@ pub struct Catalogo {
     pacotes: HashMap<u32, Pacote>,
 }
 
+/// Os arquivos de prêmios têm um elemento por linha, com os valores em atributos.
+fn elementos(fechado: &[u8], mut cada: impl FnMut(&Linha)) -> Result<(), String> {
+    let aberto = flate2::read::ZlibDecoder::new(fechado).take(256 << 20);
+    for texto in BufReader::new(aberto).split(b'\n') {
+        let texto = texto.map_err(|_| "Os prêmios do jogo estão danificados.")?;
+        let texto = String::from_utf8_lossy(&texto);
+        let mut elemento = Linha::new();
+        // Entre aspas: nome, valor, nome, valor.
+        let mut partes = texto.split('"');
+        while let (Some(nome), Some(valor)) = (partes.next(), partes.next()) {
+            let nome = nome.trim().trim_end_matches('=').rsplit(' ').next().unwrap_or_default();
+            elemento.entry(nome.to_owned()).or_default().push(valor.to_owned());
+        }
+        if !elemento.is_empty() {
+            cada(&elemento);
+        }
+    }
+    Ok(())
+}
+
 impl Catalogo {
     /// Os arquivos na ordem de `ARQUIVOS`.
     pub fn ler(arquivos: [&[u8]; 4]) -> Result<Self, String> {
@@ -48,13 +69,13 @@ impl Catalogo {
             }
         })?;
         let mut de_escolher: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-        linhas(premios, |linha| {
-            if numero::<u32>(linha, "randomType") == ESCOLHE && numero::<u32>(linha, "randomNum") == 1 {
+        elementos(premios, |linha| {
+            if numero::<u32>(linha, "reandomType") == ESCOLHE && numero::<u32>(linha, "randomNum") == 1 {
                 de_escolher.insert(numero(linha, "id"), Vec::new());
             }
         })?;
-        linhas(vem, |linha| {
-            if let Some(ninjas) = de_escolher.get_mut(&numero(linha, "rewardId"))
+        elementos(vem, |linha| {
+            if let Some(ninjas) = de_escolher.get_mut(&numero(linha, "id"))
                 && let Some(ninja) = novo.cartas.get(&numero(linha, "itemId"))
             {
                 ninjas.push((*ninja, numero(linha, "num")));
@@ -69,10 +90,9 @@ impl Catalogo {
     }
 }
 
-/// O que fazer com um pacote, ou com os fragmentos que já bastam.
+/// O que fazer com um pacote.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Escolha {
-    /// Vazio quando os fragmentos da bolsa já recrutam.
     pub pacote: String,
     pub quantos: u32,
     pub ninja: u32,
@@ -122,13 +142,19 @@ impl<'a> Guardados<'a> {
         Some((tem, com_todos, *self.precisa.get(&ninja)?))
     }
 
-    /// Todos os ninjas que os pacotes ou os fragmentos podem dar.
+    /// Os ninjas que os pacotes podem dar, menos os que os fragmentos da bolsa já recrutam: neles o pacote se perde.
     pub fn ninjas(&self) -> Vec<u32> {
-        let dos_pacotes = self.pacotes.iter().flat_map(|(_, _, pacote)| pacote.ninjas.iter().map(|(ninja, _)| *ninja));
-        let mut todos: Vec<u32> = dos_pacotes.chain(self.fragmentos.keys().copied()).collect();
+        let mut todos: Vec<u32> = self.pacotes.iter().flat_map(|(_, _, pacote)| pacote.ninjas.iter().map(|(ninja, _)| *ninja)).collect();
+        todos.retain(|ninja| self.alcance(*ninja).is_some_and(|(tem, _, precisa)| tem < precisa));
         todos.sort_unstable();
         todos.dedup();
         todos
+    }
+
+    /// O que um ninja ganha com os pacotes que mais dão fragmentos dele, sem contar os outros ninjas.
+    pub fn so_nele(&self, ninja: u32) -> Option<Escolha> {
+        let (escolhas, _) = self.gastar(&[ninja]);
+        escolhas.into_iter().next()
     }
 
     /// Gasta os pacotes nos ninjas na ordem dada, sem passar do que cada um precisa, e diz quantos sobraram.
@@ -139,10 +165,6 @@ impl<'a> Guardados<'a> {
             let Some((mut fica, _, precisa)) = self.alcance(ninja) else {
                 continue;
             };
-            if fica >= precisa {
-                escolhas.push(Escolha { pacote: String::new(), quantos: 0, ninja, fica, precisa });
-                continue;
-            }
             // Primeiro os que dão mais fragmentos dele.
             let vem = |i: usize| self.pacotes[i].2.ninjas.iter().find(|(id, _)| *id == ninja).map_or(0, |(_, vem)| *vem);
             let mut quais: Vec<usize> = (0..restam.len()).filter(|&i| vem(i) > 0).collect();
@@ -165,22 +187,30 @@ pub(super) mod testes {
     use super::*;
     use std::io::Write;
 
-    fn fechar(linhas: &[&str]) -> Vec<u8> {
+    fn comprimir(texto: &str) -> Vec<u8> {
         let mut fechado = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        fechado.write_all(texto.as_bytes()).unwrap();
+        fechado.finish().unwrap()
+    }
+
+    fn fechar(linhas: &[&str]) -> Vec<u8> {
+        let mut texto = String::new();
         for linha in linhas {
             let campos = linha.split(' ').map(|campo| campo.split_once('=').unwrap());
             let campos: String = campos.map(|(nome, valor)| format!("<{nome}>{valor}</{nome}>\n")).collect();
-            fechado.write_all(format!("<row>\n{campos}</row>\n").as_bytes()).unwrap();
+            texto += &format!("<row>\n{campos}</row>\n");
         }
-        fechado.finish().unwrap()
+        comprimir(&texto)
     }
 
     /// O pacote 1 dá 30 do ninja 40 ou 10 do 60; o 2 é sorteio; o 3 dá 5 do 60.
     pub fn catalogo() -> Catalogo {
         let cartas = fechar(&["id=600 ninja=60 cardFragNum=80", "id=400 ninja=40 cardFragNum=80", "id=700 ninja=0 cardFragNum=80"]);
         let itens = fechar(&["id=1 name=Um val2=11", "id=2 name=Dois val2=12", "id=3 name=Três val2=13", "id=4 name=Outro val2=0"]);
-        let premios = fechar(&["id=11 randomType=3 randomNum=1", "id=12 randomType=1 randomNum=1", "id=13 randomType=3 randomNum=1"]);
-        let vem = fechar(&["rewardId=11 itemId=400 num=30", "rewardId=11 itemId=600 num=10", "rewardId=12 itemId=400 num=80", "rewardId=13 itemId=600 num=5"]);
+        let premios = [(11, 3), (12, 1), (13, 3)].map(|(id, tipo)| format!("<rewardCfg id=\"{id}\" reandomType=\"{tipo}\" randomNum=\"1\"/>\n"));
+        let vem = [(11, 400, 30), (11, 600, 10), (12, 400, 80), (13, 600, 5)];
+        let vem = vem.map(|(id, item, num)| format!("\t<rewardItemCfg id=\"{id}\" itemId=\"{item}\" sure=\"\" num=\"{num}\" name=\"\"/>\n"));
+        let (premios, vem) = (comprimir(&format!("<rewardConfig>\n{}</rewardConfig>\n", premios.concat())), comprimir(&vem.concat()));
         Catalogo::ler([&cartas, &itens, &premios, &vem]).unwrap()
     }
 
@@ -200,9 +230,10 @@ pub(super) mod testes {
         assert_eq!(resumo, [("Um", 2, 40, 85), ("Um", 1, 60, 10), ("Caixa", 1, 60, 15)]);
         assert_eq!(sobram, 0);
         assert_eq!(guardados.gastar(&[]).1, 4);
-        // Com os fragmentos já completos não gasta pacote nenhum.
+        // Com os fragmentos já completos o ninja não aparece, e fragmento sem pacote também não.
         let pronto = Bolsa { cartas: vec![(400, 80)], ..bolsa };
-        let (escolhas, sobram) = Guardados::novos(&catalogo, &pronto).gastar(&[40]);
-        assert_eq!((escolhas[0].pacote.is_empty(), escolhas.len(), sobram), (true, 1, 4));
+        let guardados = Guardados::novos(&catalogo, &pronto);
+        assert_eq!((guardados.ninjas(), guardados.gastar(&[40])), (vec![60], (Vec::new(), 4)));
+        assert!(Guardados::novos(&catalogo, &Bolsa { itens: Vec::new(), ..pronto }).ninjas().is_empty());
     }
 }
