@@ -354,7 +354,9 @@ pub struct Jogo {
     acumulo: Instant,
     /// A última busca por quem segura os carregadores.
     busca: Instant,
+    /// A última vez que soltou imagens paradas, e quantos bytes soltou desde o último aviso.
     paradas: Instant,
+    soltas: usize,
     /// Última altura calculada: só vale quando se repete, para esperar a janela parar de se mexer.
     proposta: f64,
     /// Desde quando a mudança do palco espera uma janela terminar de abrir.
@@ -391,9 +393,16 @@ const CARREGANDO: &str = "ui.loading::FullScreenProgressLoadingUI";
 const RESERVA: usize = 2200 << 20;
 /// Com menos que isto, o iOS pode fechar o app: a limpeza insiste, mesmo que a última quase não tenha ajudado.
 const POR_UM_FIO: usize = 1000 << 20;
-/// Com menos que `RESERVA`, solta da placa de vídeo as imagens que não aparecem há este tempo. O jogo guarda
-/// tudo o que já mostrou, e elas voltam sozinhas quando ele as usa de novo.
+/// Com menos que isto, solta da placa de vídeo as imagens que não aparecem há um tempo. O jogo guarda tudo o que
+/// já mostrou, e elas voltam sozinhas quando ele as usa de novo. É mais que a sobra que a nitidez pede para subir.
+const RESERVA_DAS_IMAGENS: usize = 2500 << 20;
 const IMAGEM_PARADA: Duration = Duration::from_secs(30);
+/// As que vêm dentro dos SWF, que são quase todas, precisam ser descompactadas de novo: esperam mais, para não
+/// irem e voltarem na mesma luta, a não ser que a memória esteja perto de tirar a nitidez.
+const EMBUTIDA_PARADA: Duration = Duration::from_secs(90);
+const PERTO_DO_FIM: usize = 1500 << 20;
+/// De quantos em quantos MB soltos anotar no registro.
+const SOLTAS_POR_AVISO: usize = 128;
 /// De quanto em quanto tempo procurar essas imagens.
 const INTERVALO_DAS_PARADAS: Duration = Duration::from_secs(5);
 /// O jogo registra cada luta nestes atalhos de teste e nunca a tira de lá: todas ficavam na memória.
@@ -506,6 +515,10 @@ fn livre_agora() -> usize {
     memoria_livre().unwrap_or(usize::MAX)
 }
 
+fn espera_das_embutidas(livre: usize) -> Duration {
+    if livre < PERTO_DO_FIM { IMAGEM_PARADA } else { EMBUTIDA_PARADA }
+}
+
 /// O jogo tem 30 quadros por segundo. Só conta como lento quando o culpado é o desenho, e não a lógica.
 fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Duration) -> bool {
     quadros > 0
@@ -519,6 +532,8 @@ fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Durati
 pub const MODELO_DOS_NINJAS: &str = "base::ApplicationData";
 pub const NINJAS_DO_JOGADOR: &str = "singleton.getModel('ninja#0')";
 pub const LISTA_DOS_NINJAS: &str = "singleton.getModel('ninja#0').list";
+/// Só os que não estão no depósito: o jogo marca neles, no primeiro bit de `status`, quem está na formação normal.
+const NINJAS_A_MAO: &str = "singleton.getModel('ninja#0').bag.list";
 pub const DADOS_DO_NINJA: [&str; 10] = [
     "id",
     "level",
@@ -557,6 +572,13 @@ const INTERVALO_DA_AJUDA: Duration = Duration::from_secs(2);
 /// Por quanto tempo vale o que o app pediu ao servidor sobre o jogador, e sobre o ranking.
 const VALIDADE_DOS_PEDIDOS: Duration = Duration::from_secs(5 * 60);
 const VALIDADE_DO_RANKING: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Os ninjas da formação normal, sem o principal, pelos números e marcas de cada um.
+fn na_formacao(ninjas: &[Vec<Vec<f64>>]) -> Vec<u32> {
+    let numero = |dados: &[Vec<f64>], i: usize| dados[i].first().map_or(0, |valor| *valor as u32);
+    let dentro = ninjas.iter().filter(|dados| numero(dados, 1) & 1 == 1).map(|dados| numero(dados, 0));
+    dentro.filter(|id| *id > 0 && principal(*id).is_none()).collect()
+}
 
 /// Os liberados e o nível de cada um; os números vêm na ordem de `DADOS_DA_AJUDA`.
 pub fn ajudas_liberadas(lista: &[Vec<Vec<f64>>]) -> Vec<(u32, u32)> {
@@ -641,7 +663,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), automatico: Automatico::default() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), automatico: Automatico::default() }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador. Vazio antes de entrar no mundo.
@@ -659,6 +681,8 @@ impl Jogo {
             }
         }
         let ninjas: Vec<_> = lista.iter().filter_map(|dados| Ninja::do_jogo(dados)).collect();
+        let a_mao = player.read_list(MODELO_DOS_NINJAS, NINJAS_A_MAO, &["id", "status"]).unwrap_or_default();
+        let formacao = na_formacao(&a_mao);
         let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
         let mut ler = |lista: &str, dados: &[&str]| {
             player.read_list(MODELO_DOS_TALENTOS, lista, dados).and_then(|lidos| lidos.into_iter().next())
@@ -677,7 +701,7 @@ impl Jogo {
         });
         drop(player);
         let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
-        Conta { ninjas, talentos, taticas, ajudas, ranking: self.ranking_guardado(), apice: self.apice.clone(), em_luta: self.em_luta }
+        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), apice: self.apice.clone(), patente: 0, em_luta: self.em_luta }
     }
 
     /// Começa a pedir ao servidor o que falta para a melhor comp. Continua em `andar_pedidos`.
@@ -782,10 +806,11 @@ impl Jogo {
             }
             let livre = livre_agora();
             let mut player = self.player.lock().unwrap();
-            if livre < RESERVA && self.paradas.elapsed() >= INTERVALO_DAS_PARADAS {
+            if livre < RESERVA_DAS_IMAGENS && self.paradas.elapsed() >= INTERVALO_DAS_PARADAS {
                 self.paradas = Instant::now();
-                let soltas = player.release_idle_textures(IMAGEM_PARADA) >> 20;
-                if soltas >= 32 {
+                self.soltas += player.release_idle_textures(IMAGEM_PARADA, espera_das_embutidas(livre));
+                if self.soltas >> 20 >= SOLTAS_POR_AVISO {
+                    let soltas = std::mem::take(&mut self.soltas) >> 20;
                     tracing::warn!("Imagens paradas: {soltas} MB soltos ({} MB livres antes)", livre >> 20);
                 }
             }
@@ -1061,6 +1086,14 @@ fn tecla(player: &mut Player, physical_key: PhysicalKey, nome: NamedKey, code: T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sabe_quem_esta_na_formacao() {
+        let ninja = |id: f64, marcas: f64| vec![vec![id], vec![marcas]];
+        // O segundo bit é outra formação; o principal não conta, e um ninja pode vir sem as marcas.
+        let a_mao = [ninja(10_000_101.0, 1.0), ninja(20.0, 1.0), ninja(30.0, 3.0), ninja(40.0, 2.0), vec![vec![50.0], vec![]]];
+        assert_eq!(na_formacao(&a_mao), [20, 30]);
+    }
 
     #[test]
     fn tela_nitida_usa_os_pontos_reais() {

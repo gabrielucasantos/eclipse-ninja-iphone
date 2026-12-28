@@ -31,6 +31,13 @@ const DO_APICE: f64 = 24.0;
 const APICE: [Argument; 3] = [Argument::Number(DO_APICE), Argument::Number(3.0), Argument::Number(-1.0)];
 /// O servidor manda o preço em fichas no tempo de teste do ninja: um dia, em milésimos, por ficha.
 const UMA_FICHA: f64 = 86_400_000.0;
+
+/// O jogo guarda a hora em que o teste acaba, no relógio dele, e mostra só os dias inteiros que faltam. Arredondar
+/// cobraria uma ficha a mais por ninja.
+fn fichas_do_tempo(acaba: f64, agora: f64) -> u32 {
+    ((acaba - agora) / UMA_FICHA).max(0.0) as u32
+}
+
 /// Com menos times que isso, o uso não diz nada.
 const TIMES_NO_MINIMO: usize = 3;
 
@@ -240,6 +247,8 @@ impl Pedidos {
         let Some(pedido) = &atual.pedido else {
             return;
         };
+        // O mesmo que o `getTimer` do jogo.
+        let agora = player.mutate_with_update_context(|contexto| contexto.start_time.elapsed().as_millis() as f64);
         let mut ler = |lista: &str, dados: &[&str]| player.read_held(pedido, lista, dados).unwrap_or_default();
         match &atual.passo {
             Passo::Ninjas => self.ver_ninjas(player),
@@ -279,7 +288,7 @@ impl Pedidos {
                 for lista in ["packageNinjas", "storageNinjas"] {
                     let precos = ler(lista, &["tryOutLeftCd"]);
                     for (dados, preco) in ler(lista, &DADOS_DO_NINJA).iter().zip(&precos) {
-                        let fichas = (preco[0].first().copied().unwrap_or(0.0) / UMA_FICHA).round() as u32;
+                        let fichas = fichas_do_tempo(preco[0].first().copied().unwrap_or(0.0), agora);
                         if let Some(ninja) = Ninja::do_jogo(dados)
                             && todos.iter().all(|(outro, _)| outro.id != ninja.id)
                         {
@@ -433,6 +442,15 @@ pub mod tests {
     }
 
     const RAPIDO: Duration = Duration::from_millis(200);
+
+    /// A tela do jogo mostra os dias inteiros que faltam: 5 dias e meio são 5 fichas, e não 6.
+    #[test]
+    fn o_preco_e_o_que_a_tela_mostra() {
+        let aberto_ha = 90_000.0;
+        assert_eq!(fichas_do_tempo(5.5 * UMA_FICHA + aberto_ha, aberto_ha), 5);
+        assert_eq!(fichas_do_tempo(5.999 * UMA_FICHA + aberto_ha, aberto_ha), 5);
+        assert_eq!(fichas_do_tempo(0.0, aberto_ha), 0);
+    }
 
     #[test]
     fn pede_tudo_sem_abrir_nenhuma_tela() {

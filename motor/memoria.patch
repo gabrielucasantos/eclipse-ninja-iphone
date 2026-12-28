@@ -2236,18 +2236,20 @@ index 851671aa..b714a765 100644
  
 diff --git a/core/src/bitmap/idle_textures.rs b/core/src/bitmap/idle_textures.rs
 new file mode 100644
-index 00000000..83e66957
+index 00000000..6aae08d5
 --- /dev/null
 +++ b/core/src/bitmap/idle_textures.rs
-@@ -0,0 +1,136 @@
-+//! Lets go of the textures of `BitmapData`s that haven't been drawn for a while.
+@@ -0,0 +1,232 @@
++//! Lets go of the textures that haven't been drawn for a while: those of `BitmapData`s, and those of
++//! the images embedded in movies.
 +//!
-+//! The pixels also stay in regular memory, so the texture is simply made again if it's needed.
++//! The pixels also stay in regular memory, or in the movie, so the texture is simply made again if
++//! it's needed.
 +//! Content that caches everything it ever loaded would otherwise keep all of it on the GPU as well.
 +
 +use crate::heap::TextureMemory;
 +use ruffle_render::bitmap::BitmapHandle;
-+use std::cell::{Cell, RefCell};
++use std::cell::{Cell, RefCell, RefMut};
 +use std::rc::{Rc, Weak};
 +use std::sync::Arc;
 +use std::time::Duration;
@@ -2255,6 +2257,7 @@ index 00000000..83e66957
 +
 +thread_local! {
 +    static SLOTS: RefCell<Vec<Weak<Slot>>> = const { RefCell::new(Vec::new()) };
++    static SHAPES: RefCell<Vec<Weak<dyn Shapes>>> = const { RefCell::new(Vec::new()) };
 +}
 +
 +struct Slot {
@@ -2264,7 +2267,7 @@ index 00000000..83e66957
 +    newer_than_pixels: Cell<bool>,
 +}
 +
-+/// Where a `BitmapData` keeps its texture.
++/// Where a `BitmapData`, or an image embedded in a movie, keeps its texture.
 +#[derive(Default)]
 +pub struct TextureSlot(Option<Rc<Slot>>);
 +
@@ -2308,6 +2311,75 @@ index 00000000..83e66957
 +    }
 +}
 +
++trait Shapes {
++    fn release_idle(&self, idle: Duration);
++}
++
++struct ShapeSlotData<T> {
++    shapes: RefCell<T>,
++    /// `None` while there is nothing to release.
++    last_use: Cell<Option<Instant>>,
++}
++
++impl<T: Default> Shapes for ShapeSlotData<T> {
++    fn release_idle(&self, idle: Duration) {
++        if self
++            .last_use
++            .get()
++            .is_some_and(|last| last.elapsed() >= idle)
++        {
++            self.last_use.set(None);
++            self.shapes.take();
++        }
++    }
++}
++
++/// Where a graphic keeps its tessellated shapes. They hold on to the textures they are filled with.
++pub struct ShapeSlot<T> {
++    data: Rc<ShapeSlotData<T>>,
++    has_bitmaps: bool,
++    registered: Cell<bool>,
++}
++
++impl<T: Default + 'static> ShapeSlot<T> {
++    /// Without bitmaps, the shapes are never released: there is little to gain.
++    pub fn new(has_bitmaps: bool) -> Self {
++        Self {
++            data: Rc::new(ShapeSlotData {
++                shapes: RefCell::default(),
++                last_use: Cell::new(None),
++            }),
++            has_bitmaps,
++            registered: Cell::new(false),
++        }
++    }
++
++    /// To be called whenever the shapes are drawn.
++    pub fn borrow_mut(&self) -> RefMut<'_, T> {
++        if self.has_bitmaps {
++            self.data.last_use.set(Some(Instant::now()));
++            if !self.registered.replace(true) {
++                let data: Rc<dyn Shapes> = self.data.clone();
++                SHAPES.with_borrow_mut(|shapes| shapes.push(Rc::downgrade(&data)));
++            }
++        }
++        self.data.shapes.borrow_mut()
++    }
++}
++
++/// Releases the shapes that weren't drawn for this long, for `release_idle` to find their textures.
++pub fn release_idle_shapes(idle: Duration) {
++    SHAPES.with_borrow_mut(|shapes| {
++        shapes.retain(|shapes| {
++            let Some(shapes) = shapes.upgrade() else {
++                return false;
++            };
++            shapes.release_idle(idle);
++            true
++        });
++    });
++}
++
 +/// Releases the textures that nothing used for this long. Returns how many bytes they took.
 +pub fn release_idle(idle: Duration) -> usize {
 +    let mut released = 0;
@@ -2318,7 +2390,7 @@ index 00000000..83e66957
 +            };
 +            let mut texture = slot.texture.borrow_mut();
 +            if let Some((handle, memory)) = &*texture
-+                // Drawings filled with the bitmap hold on to its texture, and have to see what
++                // Shapes and drawings filled with the bitmap hold on to its texture, and have to see what
 +                // changes in it.
 +                && Arc::strong_count(&handle.0) == 1
 +                && !slot.newer_than_pixels.get()
@@ -2375,12 +2447,43 @@ index 00000000..83e66957
 +        assert_eq!(release_idle(Duration::ZERO), 120_000);
 +        assert_eq!(release_idle(Duration::ZERO), 0);
 +    }
++
++    #[test]
++    fn a_texture_goes_after_the_shapes_filled_with_it() {
++        let embedded = slot();
++        let shape: ShapeSlot<Vec<BitmapHandle>> = ShapeSlot::new(true);
++        let plain: ShapeSlot<Vec<u8>> = ShapeSlot::new(false);
++        shape.borrow_mut().push(embedded.get().unwrap());
++        plain.borrow_mut().push(1);
++
++        release_idle_shapes(Duration::from_secs(60));
++        assert_eq!(release_idle(Duration::ZERO), 0);
++        assert_eq!(shape.borrow_mut().len(), 1);
++
++        release_idle_shapes(Duration::ZERO);
++        assert_eq!(release_idle(Duration::ZERO), 40_000);
++        assert!(embedded.get().is_none());
++        assert!(shape.borrow_mut().is_empty());
++        assert_eq!(plain.borrow_mut().len(), 1);
++
++        // Drawn again, it can be released again.
++        shape.borrow_mut().push(BitmapHandle(Arc::new(Texture)));
++        release_idle_shapes(Duration::ZERO);
++        assert!(shape.borrow_mut().is_empty());
++    }
 +}
 diff --git a/core/src/character.rs b/core/src/character.rs
-index 3780cd41..6fd9b33b 100644
+index 3780cd41..13b712f1 100644
 --- a/core/src/character.rs
 +++ b/core/src/character.rs
-@@ -6,6 +6,7 @@ use crate::display_object::{
+@@ -1,11 +1,13 @@
+-use std::cell::OnceCell;
++use std::cell::RefCell;
+ 
+ use crate::backend::audio::SoundHandle;
+ use crate::binary_data::BinaryData;
++use crate::bitmap::idle_textures::TextureSlot;
+ use crate::display_object::{
      Avm1Button, Avm2Button, BitmapClass, EditText, Graphic, MorphShape, MovieClip, Text, Video,
  };
  use crate::font::Font;
@@ -2388,30 +2491,41 @@ index 3780cd41..6fd9b33b 100644
  use crate::tag_utils::SwfSlice;
  use gc_arena::barrier::unlock;
  use gc_arena::lock::Lock;
-@@ -39,7 +40,7 @@ pub struct BitmapCharacter<'gc> {
+@@ -39,7 +41,7 @@ pub struct BitmapCharacter<'gc> {
      compressed: CompressedBitmap,
      /// A lazily constructed GPU handle, used when performing fills with this bitmap
      #[collect(require_static)]
 -    handle: OnceCell<BitmapHandle>,
-+    handle: OnceCell<(BitmapHandle, TextureMemory)>,
++    texture: RefCell<TextureSlot>,
      /// The bitmap class set by `SymbolClass` - this is used when we instantaite
      /// a `Bitmap` displayobject.
      avm2_class: Lock<BitmapClass<'gc>>,
-@@ -71,13 +72,14 @@ impl<'gc> BitmapCharacter<'gc> {
+@@ -49,7 +51,7 @@ impl<'gc> BitmapCharacter<'gc> {
+     pub fn new(compressed: CompressedBitmap) -> Self {
+         Self {
+             compressed,
+-            handle: OnceCell::default(),
++            texture: RefCell::default(),
+             avm2_class: Lock::new(BitmapClass::NoSubclass),
+         }
+     }
+@@ -70,14 +72,14 @@ impl<'gc> BitmapCharacter<'gc> {
+         &self,
          backend: &mut dyn RenderBackend,
      ) -> Result<BitmapHandle, RenderError> {
-         // FIXME - use `OnceCell::get_or_try_init` when stabilized.
+-        // FIXME - use `OnceCell::get_or_try_init` when stabilized.
 -        if let Some(handle) = self.handle.get() {
-+        if let Some((handle, _)) = self.handle.get() {
-             return Ok(handle.clone());
+-            return Ok(handle.clone());
++        if let Some(handle) = self.texture.borrow().get() {
++            return Ok(handle);
          }
          let decoded = self.compressed.decode()?;
 +        let memory = TextureMemory::new(decoded.width(), decoded.height());
          let new_handle = backend.register_bitmap(decoded)?;
 -        // FIXME - do we ever want to release this handle, to avoid taking up GPU memory?
 -        self.handle.set(new_handle.clone()).unwrap();
-+        // The handle is released along with the library of the movie.
-+        self.handle.set((new_handle.clone(), memory)).unwrap();
++        // It's released along with the library of the movie, or when it wasn't used for a while.
++        self.texture.borrow_mut().set(new_handle.clone(), memory);
          Ok(new_handle)
      }
  }
@@ -2595,18 +2709,20 @@ index 02f3cce0..382bf697 100644
          &self,
          weird_order: bool,
 diff --git a/core/src/display_object/graphic.rs b/core/src/display_object/graphic.rs
-index 63694f87..cff96df7 100644
+index 63694f87..f0753427 100644
 --- a/core/src/display_object/graphic.rs
 +++ b/core/src/display_object/graphic.rs
-@@ -4,6 +4,7 @@ use crate::avm2::{
+@@ -3,7 +3,9 @@ use crate::avm2::{
+     Activation as Avm2Activation, Avm2, ClassObject as Avm2ClassObject,
      StageObject as Avm2StageObject,
  };
++use crate::bitmap::idle_textures::ShapeSlot;
  use crate::context::{RenderContext, UpdateContext};
 +use crate::display_object::nine_slice::NineSlice;
  use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
  use crate::drawing::Drawing;
  use crate::library::MovieLibrarySource;
-@@ -17,7 +18,9 @@ use gc_arena::{Collect, Gc, Mutation};
+@@ -17,7 +19,9 @@ use gc_arena::{Collect, Gc, Mutation};
  use ruffle_common::utils::HasPrefixField;
  use ruffle_render::backend::ShapeHandle;
  use ruffle_render::commands::CommandHandler;
@@ -2616,23 +2732,30 @@ index 63694f87..cff96df7 100644
  use swf::{CharacterId, Point, Rectangle, Twips};
  
  #[derive(Clone, Collect, Copy)]
-@@ -59,6 +62,7 @@ impl<'gc> Graphic<'gc> {
+@@ -53,12 +57,12 @@ impl<'gc> Graphic<'gc> {
+         movie: SwfMovie<'gc>,
+     ) -> Self {
+         let shared = GraphicShared {
++            shapes: ShapeSlot::new(has_bitmap_fill(&swf_shape)),
+             id: swf_shape.id,
+             shape_bounds: swf_shape.shape_bounds,
+             edge_bounds: swf_shape.edge_bounds,
              shape: swf_shape,
              movie,
-             scaled_handle: RefCell::new(TessellationCache::new()),
-+            sliced_handles: Default::default(),
+-            scaled_handle: RefCell::new(TessellationCache::new()),
          };
  
          Graphic(Gc::new(
-@@ -93,6 +97,7 @@ impl<'gc> Graphic<'gc> {
+@@ -92,7 +96,7 @@ impl<'gc> Graphic<'gc> {
+                 shape: Vec::new(),
              },
              movie: *context.root_swf,
-             scaled_handle: RefCell::new(TessellationCache::new()),
-+            sliced_handles: Default::default(),
+-            scaled_handle: RefCell::new(TessellationCache::new()),
++            shapes: ShapeSlot::new(false),
          };
  
          Graphic(Gc::new(
-@@ -111,6 +116,25 @@ impl<'gc> Graphic<'gc> {
+@@ -111,6 +115,25 @@ impl<'gc> Graphic<'gc> {
          Self(Gc::new(mc, (*self.0).clone()))
      }
  
@@ -2658,7 +2781,25 @@ index 63694f87..cff96df7 100644
      pub fn drawing_mut(&self) -> RefMut<'_, Drawing> {
          self.0.drawing.get_or_init(Default::default).borrow_mut()
      }
-@@ -168,6 +192,49 @@ impl<'gc> Graphic<'gc> {
+@@ -137,7 +160,7 @@ impl<'gc> Graphic<'gc> {
+         let shared = self.0.shared.get();
+ 
+         {
+-            let mut cache = shared.scaled_handle.borrow_mut();
++            let cache = &mut shared.shapes.borrow_mut().scaled;
+             if let Some(handle) = cache.find_near_and_touch(current_scale) {
+                 // Found a cached handle at a similar scale; reuse it.
+                 return handle;
+@@ -156,7 +179,7 @@ impl<'gc> Graphic<'gc> {
+         );
+ 
+         {
+-            let mut cache = shared.scaled_handle.borrow_mut();
++            let cache = &mut shared.shapes.borrow_mut().scaled;
+             tracing::debug!(
+                 "Graphic id={} retessellated: new_scale={:.2}, cache_size={}",
+                 shared.id,
+@@ -168,6 +191,49 @@ impl<'gc> Graphic<'gc> {
  
          new_handle
      }
@@ -2681,7 +2822,7 @@ index 63694f87..cff96df7 100644
 +        let slice = NineSlice::new(&parent.base().matrix(), bounds, grid, &self.base().matrix())?;
 +
 +        let shared = self.0.shared.get();
-+        let mut handles = shared.sliced_handles.borrow_mut();
++        let handles = &mut shared.shapes.borrow_mut().sliced;
 +        if let Some(i) = handles.iter().position(|(known, _)| *known == slice) {
 +            let known = handles.remove(i)?;
 +            let handle = known.1.clone();
@@ -2708,7 +2849,7 @@ index 63694f87..cff96df7 100644
  }
  
  impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
-@@ -258,7 +325,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+@@ -258,7 +324,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
              let scale_y = f32::abs(matrix.b + matrix.d);
              let current_scale = ((scale_x * scale_x + scale_y * scale_y) / 2.0).sqrt();
  
@@ -2719,15 +2860,38 @@ index 63694f87..cff96df7 100644
  
              context.commands.render_shape(handle, transform)
          }
-@@ -343,4 +412,9 @@ struct GraphicShared<'gc> {
+@@ -342,5 +410,31 @@ struct GraphicShared<'gc> {
+     edge_bounds: Rectangle<Twips>,
  
      #[collect(require_static)]
-     scaled_handle: RefCell<TessellationCache>,
+-    scaled_handle: RefCell<TessellationCache>,
++    shapes: ShapeSlot<GraphicShapes>,
++}
++
++#[derive(Default)]
++struct GraphicShapes {
++    scaled: TessellationCache,
 +
 +    /// The shape divided for the `scale9Grid` of its parents, at each size it was last drawn with.
 +    /// There is no handle if it can't be divided.
-+    #[collect(require_static)]
-+    sliced_handles: RefCell<VecDeque<(NineSlice, Option<ShapeHandle>)>>,
++    sliced: VecDeque<(NineSlice, Option<ShapeHandle>)>,
++}
++
++fn has_bitmap_fill(shape: &swf::Shape) -> bool {
++    fn any(styles: &swf::ShapeStyles) -> bool {
++        let is_bitmap = |fill: &swf::FillStyle| matches!(fill, swf::FillStyle::Bitmap { .. });
++        styles.fill_styles.iter().any(is_bitmap)
++            || styles
++                .line_styles
++                .iter()
++                .any(|line| is_bitmap(line.fill_style()))
++    }
++
++    any(&shape.styles)
++        || shape.shape.iter().any(|record| match record {
++            swf::ShapeRecord::StyleChange(change) => change.new_styles.as_ref().is_some_and(any),
++            _ => false,
++        })
  }
 diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
 index 87da280c..7a88826b 100644
@@ -4837,7 +5001,7 @@ index 432b31c3..57573746 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..3d41074c 100644
+index 2ff44500..bf238b0e 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -1,3 +1,8 @@
@@ -4918,7 +5082,7 @@ index 2ff44500..3d41074c 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2446,533 @@ impl Player {
+@@ -2422,11 +2446,535 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -5199,9 +5363,11 @@ index 2ff44500..3d41074c 100644
 +        counts
 +    }
 +
-+    /// Lets go of the textures of `BitmapData`s that weren't drawn for this long. They are made again
-+    /// if needed. Returns how many bytes they took.
-+    pub fn release_idle_textures(&mut self, idle: Duration) -> usize {
++    /// Lets go of the textures of `BitmapData`s that weren't drawn for as long as `idle`, and of the
++    /// images embedded in movies that weren't for `idle_embedded`: those have to be decoded again.
++    /// They are made again if needed. Returns how many bytes they took.
++    pub fn release_idle_textures(&mut self, idle: Duration, idle_embedded: Duration) -> usize {
++        crate::bitmap::idle_textures::release_idle_shapes(idle_embedded);
 +        let released = crate::bitmap::idle_textures::release_idle(idle);
 +        // Or else new ones would go unnoticed until they made up for these.
 +        self.textures_after_full_gc = self
@@ -5453,7 +5619,7 @@ index 2ff44500..3d41074c 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3673,18 @@ impl PlayerBuilder {
+@@ -3127,6 +3675,18 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -5472,7 +5638,7 @@ index 2ff44500..3d41074c 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3937,1017 @@ mod frame_pacing_tests {
+@@ -3379,3 +3939,1017 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -7752,6 +7918,23 @@ index 633fc1f0..7e830ea5 100644
                      FlvTagData::Script(script_data) if !is_lookahead_tag => {
                          self.flv_script_tag(context, script_data, tag_needs_preloading);
                      }
+diff --git a/core/src/tessellation_cache.rs b/core/src/tessellation_cache.rs
+index cacd8538..950e9de1 100644
+--- a/core/src/tessellation_cache.rs
++++ b/core/src/tessellation_cache.rs
+@@ -16,6 +16,12 @@ pub(crate) struct TessellationCache {
+     len: usize,
+ }
+ 
++impl Default for TessellationCache {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
+ /// A cache for tessellated shapes at different scales, using a simple LRU eviction policy.
+ /// (LRU index: 0, MRU index: len - 1)
+ ///
 diff --git a/core/src/timer.rs b/core/src/timer.rs
 index a5c5b56a..36e3caf5 100644
 --- a/core/src/timer.rs
@@ -8244,6 +8427,64 @@ index b6fc744b..e2b4313b 100644
          let bind = match (repeating, smoothed) {
              (true, true) => &self.repeating_linear,
              (true, false) => &self.repeating_nearest,
+diff --git a/render/wgpu/src/mesh.rs b/render/wgpu/src/mesh.rs
+index bb2058f9..7a7041d1 100644
+--- a/render/wgpu/src/mesh.rs
++++ b/render/wgpu/src/mesh.rs
+@@ -7,7 +7,7 @@ use wgpu::util::DeviceExt;
+ 
+ use crate::buffer_builder::BufferBuilder;
+ use ruffle_render::backend::{ShapeHandle, ShapeHandleImpl};
+-use ruffle_render::bitmap::BitmapSource;
++use ruffle_render::bitmap::{BitmapHandle, BitmapSource};
+ use ruffle_render::tessellator::{Bitmap, Draw as LyonDraw, DrawType as TessDrawType, Gradient};
+ use swf::{CharacterId, GradientInterpolation};
+ 
+@@ -141,6 +141,7 @@ pub enum PendingDrawType {
+     },
+     Bitmap {
+         binds: BitmapBinds,
++        handle: BitmapHandle,
+     },
+ }
+ 
+@@ -189,6 +190,7 @@ impl PendingDrawType {
+ 
+         Some(PendingDrawType::Bitmap {
+             binds: binds.clone(),
++            handle,
+         })
+     }
+ 
+@@ -235,7 +237,10 @@ impl PendingDrawType {
+                     });
+                 DrawType::Gradient { bind_group }
+             }
+-            PendingDrawType::Bitmap { binds } => DrawType::Bitmap { binds },
++            PendingDrawType::Bitmap { binds, handle } => DrawType::Bitmap {
++                binds,
++                _handle: handle,
++            },
+         }
+     }
+ }
+@@ -243,8 +248,14 @@ impl PendingDrawType {
+ #[derive(Debug)]
+ pub enum DrawType {
+     Color,
+-    Gradient { bind_group: wgpu::BindGroup },
+-    Bitmap { binds: BitmapBinds },
++    Gradient {
++        bind_group: wgpu::BindGroup,
++    },
++    Bitmap {
++        binds: BitmapBinds,
++        /// Whoever counts the uses of the bitmap has to see this one: `binds` keeps the texture alive.
++        _handle: BitmapHandle,
++    },
+ }
+ 
+ #[derive(Debug)]
 diff --git a/render/wgpu/src/surface.rs b/render/wgpu/src/surface.rs
 index 7d40e07a..b0750ad3 100644
 --- a/render/wgpu/src/surface.rs
@@ -8342,7 +8583,7 @@ index 7d40e07a..b0750ad3 100644
  
      pub fn quality(&self) -> StageQuality {
 diff --git a/render/wgpu/src/surface/commands.rs b/render/wgpu/src/surface/commands.rs
-index 334384e5..b2bb581f 100644
+index 334384e5..9ea3cd5b 100644
 --- a/render/wgpu/src/surface/commands.rs
 +++ b/render/wgpu/src/surface/commands.rs
 @@ -28,42 +28,52 @@ pub enum LayerRef<'a> {
@@ -8556,6 +8797,15 @@ index 334384e5..b2bb581f 100644
      }
  
      fn render_bitmap(
+@@ -453,7 +487,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+                         }
+                     });
+                 }
+-                DrawType::Bitmap { binds } => {
++                DrawType::Bitmap { binds, .. } => {
+                     self.add_to_current(&transform, &mut instance, vertices, |draw_offsets| {
+                         DrawCommand::RenderTexture {
+                             _texture: None,
 @@ -628,5 +662,6 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                  draw_offsets,
              },

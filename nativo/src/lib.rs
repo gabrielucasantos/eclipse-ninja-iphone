@@ -53,8 +53,8 @@ enum Fase {
 enum Comp {
     #[default]
     Pensando,
-    /// Esperando o jogo mandar o que falta, para esta aba.
-    Pedindo(comp::Aba),
+    /// Esperando o jogo mandar o que falta, para esta aba e esta patente.
+    Pedindo(comp::Aba, usize),
     Falhou(String),
     Pronto(comp::Montagem, HashMap<String, Vec<u8>>),
 }
@@ -495,17 +495,18 @@ pub extern "C" fn en_envios() -> u64 {
 }
 
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
-/// 2 Vontade, 3 PvP, 4 Evoluir e 5 Teste do Ápice. Pedir outra abandona a conta da anterior.
+/// 2 Vontade, 3 PvP, 4 Evoluir e 5 Teste do Ápice; a patente, de 0 Genin a 5 Sábio, só conta no Ápice. Pedir outra
+/// abandona a conta da anterior.
 #[unsafe(no_mangle)]
-pub extern "C" fn en_montar_comp(aba: i32) {
+pub extern "C" fn en_montar_comp(aba: i32, patente: i32) {
     let aba = comp::Aba::nova(aba);
     com_jogo(|jogo| jogo.pedir(aba));
     let mut comp = app().comp.lock().unwrap();
-    *comp = (comp.0 + 1, Comp::Pedindo(aba));
+    *comp = (comp.0 + 1, Comp::Pedindo(aba, patente.max(0) as usize));
 }
 
 /// Faz a conta com o que o jogo já mandou.
-fn montar_comp(aba: comp::Aba) {
+fn montar_comp(aba: comp::Aba, patente: usize) {
     let app = app();
     let pedido = {
         let mut comp = app.comp.lock().unwrap();
@@ -516,11 +517,13 @@ fn montar_comp(aba: comp::Aba) {
         app.comp.lock().unwrap().1 = Comp::Falhou("O jogo não está aberto.".into());
         return;
     };
-    let comp::Conta { ninjas, talentos, taticas, ajudas, ranking, apice: _, em_luta } = &conta;
+    let conta = comp::Conta { patente, ..conta };
+    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, apice: _, patente: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
-        "Comp: {} ninjas, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; em luta: {em_luta}",
+        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; em luta: {em_luta}",
         ninjas.len(),
+        formacao.len(),
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
         ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count(),
         ranking.as_ref().map(Vec::len)
@@ -579,15 +582,15 @@ fn montar_comp(aba: comp::Aba) {
 /// uma); nada enquanto a conta não termina. Os pedidos ao jogo só andam aqui. Devolver com `en_liberar`.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_comp() -> *mut c_char {
-    let pedindo = if let Comp::Pedindo(aba) = app().comp.lock().unwrap().1 { Some(aba) } else { None };
-    if let Some(aba) = pedindo {
+    let pedindo = if let Comp::Pedindo(aba, patente) = app().comp.lock().unwrap().1 { Some((aba, patente)) } else { None };
+    if let Some((aba, patente)) = pedindo {
         if let Some(andamento) = com_jogo(Jogo::andar_pedidos).flatten() {
             return devolver(serde_json::json!({ "andamento": andamento }).to_string());
         }
-        montar_comp(aba);
+        montar_comp(aba, patente);
     }
     match &app().comp.lock().unwrap().1 {
-        Comp::Pensando | Comp::Pedindo(_) => std::ptr::null_mut(),
+        Comp::Pensando | Comp::Pedindo(..) => std::ptr::null_mut(),
         Comp::Falhou(erro) => devolver(serde_json::json!({ "erro": erro }).to_string()),
         Comp::Pronto(montagem, imagens) => {
             devolver(serde_json::json!({ "montagem": montagem, "imagens": imagens }).to_string())

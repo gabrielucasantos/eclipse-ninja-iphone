@@ -52,8 +52,10 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
 - o desenho espera a placa de vídeo quando ela ainda segura mais de 128 MB de imagens de quadros anteriores
   (`ActiveFrame::submitted`): elas só são devolvidas quando a placa termina, e nas lutas se acumulavam até o iOS
   fechar o app (`nativo/tests/em_voo.rs`);
-- `Player::release_idle_textures` solta da placa de vídeo as imagens (`BitmapData`) que não aparecem há um tempo: os
-  pontos delas também ficam na memória comum, e a textura é refeita se o jogo voltar a usá-la (`idle_textures.rs`);
+- `Player::release_idle_textures` solta da placa de vídeo as imagens que não aparecem há um tempo, e a textura é refeita
+  se o jogo voltar a usá-la (`idle_textures.rs`): as dos `BitmapData`, que também ficam na memória comum, e as que vêm
+  dentro dos SWF, que ficam lá compactadas. Estas são quase todas: na build 22 chegaram a 2,1 GB em 30 minutos. Os
+  desenhos preenchidos com uma imagem prendem a textura dela, então os parados saem antes (`ShapeSlot`);
 - `Player::remove_forgotten_listeners` tira de uma lista global do jogo os objetos que ele esqueceu lá: cada luta
   deixava um `MotionPlayer` preso no `KeyboardManager`;
 - `Player::read_list` lê números de uma lista do jogo sem mudar nada: é como o app conhece os ninjas do jogador para

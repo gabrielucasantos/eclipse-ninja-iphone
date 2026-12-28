@@ -950,8 +950,6 @@ final class CompViewController: UIViewController {
                 case comOsAtributos = "com_os_atributos"
             }
         }
-        /// O que escrever no botão no lugar da nota.
-        let rotulo: String?
         let nota: Int
         let perseguicoesPorRodada: Double
         /// Em %: esotérica, perseguição e ataque padrão.
@@ -963,6 +961,9 @@ final class CompViewController: UIViewController {
         let placar: Placar?
         let ninjas: [Membro]
         let talentos: [Item]
+        /// A que persegue com o principal, e de onde ela veio.
+        let invocacao: Item?
+        let sobreAInvocacao: String
         let tatica: String?
         /// O bônus da tática em cada casa; vazio sem tática.
         let casas: [String]
@@ -975,10 +976,11 @@ final class CompViewController: UIViewController {
         let corrente: [Elo]
 
         enum CodingKeys: String, CodingKey {
-            case rotulo, nota, dano, usados, observacao, placar, ninjas, talentos, tatica, casas, ajuda, corrente
+            case nota, dano, usados, observacao, placar, ninjas, talentos, invocacao, tatica, casas, ajuda, corrente
             case perseguicoesPorRodada = "perseguicoes_por_rodada"
             case timesDoRanking = "times_do_ranking"
             case sobreATatica = "sobre_a_tatica"
+            case sobreAInvocacao = "sobre_a_invocacao"
             case sobreAAjuda = "sobre_a_ajuda"
             case ajudaEvoluir = "ajuda_evoluir"
             case sobreEvoluir = "sobre_evoluir"
@@ -996,9 +998,21 @@ final class CompViewController: UIViewController {
             let nome, retrato: String
             let atual: Bool
             let usam: Int
+            /// Com os ninjas da formação de hoje, trocando só o personagem.
+            let naFormacao: Double?
             let vence: Double
             let time: [String]
+
+            enum CodingKeys: String, CodingKey {
+                case nome, retrato, atual, usam, vence, time
+                case naFormacao = "na_formacao"
+            }
         }
+        struct Formacao: Decodable {
+            let time: [String]
+            let vence: Double
+        }
+        let formacao: Formacao?
         let hoje: Double
         let lutas: Int
         let timeDeHoje: [String]
@@ -1008,7 +1022,7 @@ final class CompViewController: UIViewController {
         let sobreOPrincipal: String
 
         enum CodingKeys: String, CodingKey {
-            case hoje, lutas, alvos, principais
+            case hoje, lutas, formacao, alvos, principais
             case timeDeHoje = "time_de_hoje"
             case sobreOsAlvos = "sobre_os_alvos"
             case sobreOPrincipal = "sobre_o_principal"
@@ -1038,15 +1052,28 @@ final class CompViewController: UIViewController {
         Opcao(nome: "Teste de Vontade (Ataque Básico)", arquivo: "vontade", simbolo: "flame.fill", sobre: "Ilusão Infinita"),
         Opcao(nome: "PvP", arquivo: "pvp", simbolo: "person.2.fill", sobre: "Contra jogadores, com os times do ranking"),
         Opcao(nome: "Evoluir", arquivo: "evoluir", simbolo: "arrow.up.circle.fill", sobre: "Que ninjas buscar e qual personagem usar no PvP"),
-        Opcao(nome: "Teste do Ápice", arquivo: "apice", simbolo: "crown.fill", sobre: "O melhor time para as fichas de cada patente"),
+        Opcao(nome: "Teste do Ápice", arquivo: "apice", simbolo: "crown.fill", sobre: "Escolha a patente e veja os melhores times"),
     ]
+    /// As patentes do Teste do Ápice, na ordem que `en_montar_comp` espera. Só a tocada é montada.
+    private static let patentes = [("Genin", 14), ("Chunin", 17), ("Jonin", 20), ("Kage", 23), ("Super Kage", 26), ("Sábio", 30)].map {
+        Opcao(nome: $0.0, arquivo: "apice-" + $0.0.lowercased().replacingOccurrences(of: " ", with: "-"), simbolo: "crown.fill", sobre: "Até \($0.1) fichas")
+    }
+    private static let apice = opcoes.count - 1
     private let recado = UILabel()
     /// Os botões para escolher a comp; nada é montado antes do toque.
-    private lazy var inicio: UIView = montarInicio()
+    private lazy var inicio = montarBotoes(CompViewController.opcoes) { [weak self] qual in
+        if qual == CompViewController.apice { self?.perguntarAPatente() } else { self?.montar(qual) }
+    }
+    private lazy var patentes = montarBotoes(CompViewController.patentes) { [weak self] qual in
+        self?.montar(CompViewController.apice, patente: qual)
+    }
     private lazy var trocar = UIButton(configuration: .plain(), primaryAction: UIAction(title: "Outra comp") { [weak self] _ in
         self?.perguntar()
     })
-    private var escolhida = 0
+    private lazy var outraPatente = UIButton(configuration: .plain(), primaryAction: UIAction(title: "Outra patente") { [weak self] _ in
+        self?.perguntarAPatente()
+    })
+    private var escolhida = CompViewController.opcoes[0]
     private let escolha = UISegmentedControl()
     private let rolagem = UIScrollView()
     private lazy var salvar = UIButton(configuration: .plain(), primaryAction: UIAction(title: "Salvar PNG") { [weak self] _ in
@@ -1056,14 +1083,14 @@ final class CompViewController: UIViewController {
     private var sugestoes: [Sugestao] = []
     private var evolucao: Evolucao?
     /// As comps já montadas, para voltar a elas sem esperar.
-    private var prontas: [Int: Resposta] = [:]
+    private var prontas: [String: Resposta] = [:]
     private var imagens: [String: UIImage] = [:]
     private var folha: UIView?
     private var espera: Timer?
 
     private var demora: String {
-        Self.opcoes[escolhida].arquivo == "apice"
-            ? "Testando times para as seis patentes: pode levar mais de um minuto…" : "Montando os times com seus ninjas…"
+        escolhida.arquivo.hasPrefix("apice")
+            ? "Testando times de \(escolhida.nome), \(escolhida.sobre.lowercased())…" : "Montando os times com seus ninjas…"
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
@@ -1076,7 +1103,7 @@ final class CompViewController: UIViewController {
             self?.dismiss(animated: true)
         })
         escolha.addAction(UIAction { [weak self] _ in self?.mostrar() }, for: .valueChanged)
-        let topo = UIStackView(arrangedSubviews: [trocar, escolha, UIView(), salvar, fechar])
+        let topo = UIStackView(arrangedSubviews: [trocar, outraPatente, escolha, UIView(), salvar, fechar])
         topo.spacing = 8
         topo.alignment = .center
         topo.heightAnchor.constraint(equalToConstant: 38).isActive = true
@@ -1084,7 +1111,7 @@ final class CompViewController: UIViewController {
         recado.font = .preferredFont(forTextStyle: .footnote)
         recado.textColor = .secondaryLabel
         recado.setContentHuggingPriority(.required, for: .vertical)
-        let tudo = UIStackView(arrangedSubviews: [topo, recado, inicio, rolagem])
+        let tudo = UIStackView(arrangedSubviews: [topo, recado, inicio, patentes, rolagem])
         tudo.axis = .vertical
         tudo.spacing = 6
         tudo.translatesAutoresizingMaskIntoConstraints = false
@@ -1099,8 +1126,8 @@ final class CompViewController: UIViewController {
         perguntar()
     }
 
-    private func montarInicio() -> UIView {
-        let botoes = Self.opcoes.enumerated().map { i, opcao -> UIButton in
+    private func montarBotoes(_ opcoes: [Opcao], aoTocar: @escaping (Int) -> Void) -> UIView {
+        let botoes = opcoes.enumerated().map { i, opcao -> UIButton in
             var forma = UIButton.Configuration.filled()
             forma.title = opcao.nome
             forma.subtitle = opcao.sobre
@@ -1113,7 +1140,7 @@ final class CompViewController: UIViewController {
             forma.background.strokeColor = Cor.vermelho
             forma.background.strokeWidth = 1
             forma.background.cornerRadius = 12
-            let botao = UIButton(configuration: forma, primaryAction: UIAction { [weak self] _ in self?.montar(i) })
+            let botao = UIButton(configuration: forma, primaryAction: UIAction { _ in aoTocar(i) })
             botao.setContentHuggingPriority(.init(1), for: .vertical)
             return botao
         }
@@ -1136,30 +1163,36 @@ final class CompViewController: UIViewController {
     private func perguntar() {
         limpar()
         inicio.isHidden = false
-        rolagem.isHidden = true
-        trocar.isHidden = true
         recado.text = "Qual comp você quer montar?"
+    }
+
+    private func perguntarAPatente() {
+        limpar()
+        patentes.isHidden = false
+        trocar.isHidden = false
+        recado.text = "Teste do Ápice: qual é a sua patente?"
     }
 
     private func limpar() {
         espera?.invalidate()
         folha?.removeFromSuperview()
         folha = nil
+        [inicio, patentes, rolagem, trocar, outraPatente].forEach { $0.isHidden = true }
         escolha.removeAllSegments()
         escolha.isHidden = true
         salvar.isHidden = true
         recado.isHidden = false
     }
 
-    private func montar(_ qual: Int) {
+    private func montar(_ qual: Int, patente: Int = 0) {
         limpar()
-        escolhida = qual
-        inicio.isHidden = true
+        escolhida = qual == Self.apice ? Self.patentes[patente] : Self.opcoes[qual]
         rolagem.isHidden = false
         trocar.isHidden = false
-        if let pronta = prontas[qual] { return abrir(pronta) }
+        outraPatente.isHidden = qual != Self.apice
+        if let pronta = prontas[escolhida.arquivo] { return abrir(pronta) }
         recado.text = demora
-        en_montar_comp(Int32(qual))
+        en_montar_comp(Int32(qual), Int32(patente))
         espera = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.conferir() }
     }
 
@@ -1192,7 +1225,7 @@ final class CompViewController: UIViewController {
             recado.text = resposta.erro ?? "Não deu para montar os times."
             return
         }
-        prontas[escolhida] = resposta
+        prontas[escolhida.arquivo] = resposta
         titulo = montagem.titulo
         imagens = (resposta.imagens ?? [:]).compactMapValues { UIImage(data: Data($0)) }
         sugestoes = montagem.sugestoes
@@ -1200,7 +1233,7 @@ final class CompViewController: UIViewController {
         recado.text = montagem.aviso
         recado.isHidden = montagem.aviso == nil
         for (i, sugestao) in sugestoes.enumerated() {
-            escolha.insertSegment(withTitle: sugestao.rotulo ?? "\(i + 1)º · \(sugestao.nota)", at: i, animated: false)
+            escolha.insertSegment(withTitle: "\(i + 1)º · \(sugestao.nota)", at: i, animated: false)
         }
         escolha.selectedSegmentIndex = 0
         escolha.isHidden = sugestoes.isEmpty
@@ -1253,7 +1286,7 @@ final class CompViewController: UIViewController {
     private func compartilhar() {
         guard let desenho = novaFolha() else { return }
         let numero = evolucao == nil ? "-\(escolha.selectedSegmentIndex + 1)" : ""
-        let nome = "comp-\(Self.opcoes[escolhida].arquivo)\(numero)-build\(numeroDaBuild).png"
+        let nome = "comp-\(escolhida.arquivo)\(numero)-build\(numeroDaBuild).png"
         let arquivo = FileManager.default.temporaryDirectory.appendingPathComponent(nome)
         guard (try? Self.png(desenho).write(to: arquivo)) != nil else { return }
         let envio = UIActivityViewController(activityItems: [arquivo], applicationActivities: nil)
@@ -1272,7 +1305,7 @@ final class CompViewController: UIViewController {
         let partes: [String] = [
             #"{"nota": 100, "perseguicoes_por_rodada": 6.5, "dano": [9, 88, 3], "times_do_ranking": 13, "observacao": "A nota conta dano e vida.", "placar": {"vitorias": 1, "com_os_atributos": 0, "times": [{"ninjas": ["Azure Fang", "Gaara [Fifth Kazekage]", "Darui", "Onoki"], "venceu": true}, {"ninjas": ["Scarlet Blaze", "Darui", "Onoki", "Guren"], "venceu": false}]}, "#,
             #""usados": [{"nome": "Gaara [Fifth Kazekage]", "times": 11}, {"nome": "Darui", "times": 6}], "ninjas": [\#(ninjas.joined(separator: ","))], "#,
-            #""talentos": [\#(Array(repeating: talento, count: 5).joined(separator: ","))], "#,
+            #""talentos": [\#(Array(repeating: talento, count: 5).joined(separator: ","))], "invocacao": \#(talento), "sobre_a_invocacao": "A que você tem equipada.", "#,
             #""tatica": "Formação do Lobo", "casas": ["", "", "", "+1270 ataque", "+1270 ataque", "+1270 ataque", "", "", "+40 ninjutsu +5% vida"], "sobre_a_tatica": "+12% de ataque, em média, em 4 casas", "sobre_a_ajuda": "A que mais rende hoje, no nível 4.", "ajuda_evoluir": {"nome": "Kotetsu", "icone": ""}, "sobre_evoluir": "Ela no nível 8 daria +20% de dano (hoje está no 1).", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#,
             #""corrente": [\#(Array(repeating: elo, count: 7).joined(separator: ","))]}"#,
         ]
@@ -1281,9 +1314,9 @@ final class CompViewController: UIViewController {
         try? png(FolhaDaComp("PvP", sugestao, imagens: [:])).write(to: pasta.appendingPathComponent("comp.png"))
         let time = #"["Seu personagem", "Onoki [Third Tsuchikage]", "Gaara [Fifth Kazekage]", "Darui"]"#
         let alvo = #"{"nome": "Gaara [Fifth Kazekage]", "retrato": "", "origem": "Fragmentos nas instâncias de elite.", "usam": 9, "ganho": 3.4, "time": \#(time)}"#
-        let principal = #"{"nome": "Scarlet Blaze", "retrato": "", "atual": false, "usam": 8, "vence": 12.6, "time": \#(time)}"#
-        let meu = #"{"nome": "Azure Fang", "retrato": "", "atual": true, "usam": 3, "vence": 9.2, "time": \#(time)}"#
-        let evolucao = #"{"hoje": 9.2, "lutas": 24, "time_de_hoje": \#(time), "alvos": [\#(alvo), \#(alvo)], "sobre_os_alvos": "Comece pelo primeiro.", "principais": [\#(principal), \#(meu)], "sobre_o_principal": "Vale testar Scarlet Blaze."}"#
+        let principal = #"{"nome": "Scarlet Blaze", "retrato": "", "atual": false, "usam": 8, "na_formacao": 10.4, "vence": 12.6, "time": \#(time)}"#
+        let meu = #"{"nome": "Azure Fang", "retrato": "", "atual": true, "usam": 3, "na_formacao": 8.1, "vence": 9.2, "time": \#(time)}"#
+        let evolucao = #"{"formacao": {"time": \#(time), "vence": 8.1}, "hoje": 9.2, "lutas": 24, "time_de_hoje": \#(time), "alvos": [\#(alvo), \#(alvo)], "sobre_os_alvos": "Comece pelo primeiro.", "principais": [\#(principal), \#(meu)], "sobre_o_principal": "Vale testar Scarlet Blaze."}"#
         if let evolucao = try? JSONDecoder().decode(Evolucao.self, from: Data(evolucao.utf8)) {
             try? png(FolhaDaComp("Evoluir", evolucao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-evoluir.png"))
         }
@@ -1591,6 +1624,10 @@ private final class FolhaDaComp: UIView {
         }
     }
 
+    private func diferenca(_ valor: Double) -> String {
+        (valor < 0 ? "-" : "+") + decimal(abs(valor))
+    }
+
     private func decimal(_ valor: Double) -> String {
         String(format: "%.1f", valor).replacingOccurrences(of: ".", with: ",")
     }
@@ -1616,18 +1653,31 @@ private final class FolhaDaComp: UIView {
             let vence = letra("\(decimal(principal.vence)) de \(evolucao.lutas)", 13, peso: .black, cor: Tinta.dourado)
             apertar(vence)
             let nome = principal.nome + (principal.atual ? " (o seu)" : "")
-            let textos = coluna([
-                letra(nome, 12, peso: .bold, cor: principal.atual ? Tinta.ciano : .white),
-                letra("\(emTimes(principal.usam)) Time: \(resumo(principal.time))", 10, cor: Tinta.cinza),
-            ], 1)
+            var partes = [letra(nome, 12, peso: .bold, cor: principal.atual ? Tinta.ciano : .white)]
+            if let formacao = evolucao.formacao, let comEla = principal.naFormacao {
+                let mudou = diferenca(comEla - formacao.vence)
+                let texto = principal.atual ? "Sua formação: \(decimal(comEla))" : "Na sua formação: \(decimal(comEla)) (\(mudou))"
+                partes.append(letra(texto, 11, peso: .bold))
+            }
+            partes.append(letra("Melhor time: \(resumo(principal.time)). \(emTimes(principal.usam))", 10, cor: Tinta.cinza))
+            let textos = coluna(partes, 1)
             return linha([figura(principal.retrato, 32, redonda: true), textos, vence])
         }
-        return painel("SEU PERSONAGEM PRINCIPAL", [letra(evolucao.sobreOPrincipal, 11)] + linhas)
+        let legenda = letra("O número dourado é quantas lutas venceria com o melhor time dele, montado com os seus ninjas.", 10, cor: Tinta.cinza)
+        return painel("SEU PERSONAGEM PRINCIPAL", [letra(evolucao.sobreOPrincipal, 11), legenda] + linhas)
     }
 
     private func hoje(_ evolucao: CompViewController.Evolucao) -> UIView {
         let vence = "Com os ninjas de hoje, o melhor time venceria \(decimal(evolucao.hoje)) de \(evolucao.lutas) lutas:"
-        return painel("PONTO DE PARTIDA", [letra(vence, 11), letra(evolucao.timeDeHoje.joined(separator: ", "), 11, peso: .bold)])
+        var partes: [UIView]
+        if let formacao = evolucao.formacao {
+            let dela = "A sua formação de hoje, com os melhores talentos, venceria \(decimal(formacao.vence)) de \(evolucao.lutas) lutas:"
+            partes = [letra(dela, 11), letra(formacao.time.joined(separator: ", "), 11, peso: .bold)]
+        } else {
+            partes = [letra("O jogo não disse quais são os três ninjas da sua formação: a comparação parte do melhor time.", 11, cor: Tinta.cinza)]
+        }
+        partes += [letra(vence, 11), letra(evolucao.timeDeHoje.joined(separator: ", "), 11, peso: .bold)]
+        return painel("PONTO DE PARTIDA", partes)
     }
 
     private func confrontos(_ placar: CompViewController.Sugestao.Placar) -> [UIView] {
@@ -1692,6 +1742,7 @@ private final class FolhaDaComp: UIView {
             talentos.alignment = .top
             talentos.spacing = 6
             paineis.append(painel("TALENTOS DO SEU PERSONAGEM", [talentos]))
+            paineis.append(painel("INVOCAÇÃO", ajuda(sugestao.invocacao, sugestao.sobreAInvocacao)))
         }
         if !sugestao.corrente.isEmpty { paineis.append(painel("MAIOR CORRENTE (COMBO)", [corrente(sugestao)])) }
         paineis.append(painel("NÚMEROS DO TIME", numeros(sugestao)))

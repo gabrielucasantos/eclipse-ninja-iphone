@@ -76,6 +76,19 @@ pub(super) struct Apoio {
     pub ataque_extra: bool,
     /// Tira os escudos dos dois lados, e quem não é da Akatsuki fica sem esotérica na rodada.
     pub barreira: bool,
+    /// Com que chance uma passiva bate sozinha em cada rodada.
+    pub golpe: f64,
+    /// Que parte dos golpes quem tem costuma evitar.
+    pub esquiva: f64,
+    /// Quanto do dano deixa de chegar em quem tem, e no time todo enquanto ele está de pé.
+    pub reduz: f64,
+    pub reduz_no_time: f64,
+    /// Com quanto da vida volta a primeira vez que cai.
+    pub revive: f64,
+    /// Tira na rodada a imunidade ou a armadura de quem atinge.
+    pub suprime: bool,
+    /// Ninguém se esquiva.
+    pub inevitavel: bool,
 }
 
 /// O grupo da Akatsuki nas fichas.
@@ -102,10 +115,14 @@ pub(super) fn ler_apoio(descricao: &str) -> Apoio {
     let mut apoio = Apoio::default();
     for frase in descricao.split(". ") {
         let tem = |trechos: &[&str]| trechos.iter().any(|trecho| frase.contains(trecho));
-        let imune = tem(&["imune", "imunidade", "immune"]);
+        ler_passiva(frase, &mut apoio);
+        // "Suprimir a imunidade" é contra o outro time.
+        let imune = tem(&["imune", "imunidade", "immune"]) && !frase.contains("suprim");
         let do_debuff = tem(&["debuf", "efeitos negativos"]);
         apoio.armadura |= imune && tem(&["flutuação", "repulsão"]) && !tem(&["recebe", "todos", "todas"]);
-        apoio.imune |= imune && (do_debuff || frase.contains("controle"));
+        apoio.imune |= imune && (do_debuff || tem(&["controle", "imunidade avançada", "imunidade de nível", "imunidade nível"]));
+        let possui = tem(&[" tem ", " é "]) && !tem(&["suprim", "não ", "oponente", "inimig"]);
+        apoio.armadura |= possui && tem(&["super armadura", "super armor"]);
         if !imune && !tem(&["remove", "cancela", "dissipa", " sob ", "unidades com", "ninjas com"]) {
             let maior = TRAVAS.iter().filter(|(nome, _)| frase.contains(nome)).map(|(_, peso)| *peso).fold(0.0, f64::max);
             apoio.trava = apoio.trava.max(maior);
@@ -152,6 +169,45 @@ pub(super) fn ler_apoio(descricao: &str) -> Apoio {
     apoio
 }
 
+/// O que acontece sem o jogador escolher: golpes de toda rodada, esquiva, redução de dano e voltar depois de cair.
+fn ler_passiva(frase: &str, apoio: &mut Apoio) {
+    const NA_RODADA: [&str; 13] = [
+        "no início da rodada", "no início de rodada", "no início das rodada", "no início de uma rodada", "no início de cada rodada",
+        "no início das ronda", "no início de ronda", "no início da ronda", "no final da rodada", "no final de cada rodada",
+        "antes de uma ação", "antes da primeira ação", "habilidade adicional",
+    ];
+    /// O que o texto promete só às vezes, sem dizer com que frequência.
+    const TALVEZ: f64 = 0.5;
+    const NO_MAXIMO: f64 = 0.4;
+    let tem = |trechos: &[&str]| trechos.iter().any(|trecho| frase.contains(trecho));
+    // "Se", "sob uma barreira", "quando houver".
+    let condicional = frase.trim_start().starts_with("se ") || tem(&[" se ", "sob ", "quando ", "ímpares", "chance"]);
+    if tem(&NA_RODADA) && tem(&["causa dano", "causar dano", "causa mais", "danos inevit"]) {
+        apoio.golpe = apoio.golpe.max(if condicional { TALVEZ } else { 1.0 });
+    }
+    // A outra metade das rodadas.
+    if apoio.golpe > 0.0 && frase.contains("rondas pares") {
+        apoio.golpe = 1.0;
+    }
+    if tem(&["escapar", "esquiv", "evasão", "fugir"]) && !tem(&["não pode", "ignora", "oponente"]) {
+        let quanto = if tem(&["grande chance", "grandes chances", "alta chance", "altas chances"]) { 0.3 } else { 0.15 };
+        let so_de_um_tipo = tem(&["básico", "esotérica", "perseguiç", "taijutsu", "ninjutsu"]);
+        apoio.esquiva = apoio.esquiva.max(quanto * if so_de_um_tipo { TALVEZ } else { 1.0 });
+    }
+    let sofre = tem(&["recebid", "recebe", "sofrid", "sofre"]);
+    if frase.contains("menos dano") || frase.contains("reduz") && frase.contains("dan") && sofre && !tem(&["oponente", "inimig", "atingid"]) {
+        let vezes = |trechos: &[&str]| if tem(trechos) { TALVEZ } else { 1.0 };
+        let quanto = porcentagem(frase).unwrap_or(0.0).min(1.0) * vezes(&["primeir"]) * vezes(&["básico", "esotérica", "perseguiç", "taijutsu", "ninjutsu"]);
+        let onde = if tem(&["sua formação", "seu alinhamento", "sua equip", "seu time"]) { &mut apoio.reduz_no_time } else { &mut apoio.reduz };
+        *onde = onde.max(quanto.min(NO_MAXIMO));
+    }
+    if let Some((_, depois)) = frase.split_once("revive com") {
+        apoio.revive = apoio.revive.max(porcentagem(depois).unwrap_or(0.0).min(1.0));
+    }
+    apoio.suprime |= tem(&["suprimir a imunidade", "suprimir a super", "suprime a imunidade", "suprime a super"]);
+    apoio.inevitavel |= tem(&["inevitáv", "inevitáve", "não pode ser evitad"]);
+}
+
 /// Quantos do time a frase alcança: um número dito, uma linha ou todos; sem nada disso, só um.
 fn quantos_do_time(frase: &str) -> usize {
     /// Quatro ninjas em nove casas: uma linha cheia é rara.
@@ -175,7 +231,8 @@ pub(super) struct Golpe {
     pub dano: f64,
     /// O ataque ou o ninjutsu de quem bateu, já aumentado: é o que a defesa do alvo desconta.
     pub poder: f64,
-    pub taijutsu: bool,
+    /// Quanto do golpe é taijutsu, de 0 a 1: esta parte para na defesa, e o resto na resistência.
+    pub corpo_a_corpo: f64,
     pub alvos: usize,
     pub apoio: Apoio,
     pub chance: f64,
@@ -243,13 +300,6 @@ impl<'a> Adversario<'a> {
     /// Um time já montado.
     pub fn pronto(unidades: Vec<Unidade<'a>>, habilidades: Vec<Vec<&'a Habilidade>>) -> Self {
         Self { unidades, reais: None, habilidades }
-    }
-
-    /// Um time do ranking só com os atributos que vieram em `time.fichas`.
-    pub fn do_evento(fichas: &'a Fichas, time: &TimeDoRanking) -> Option<Self> {
-        let escala = Escala { ataque: 1.0, ninjutsu: 1.0, vida: 1.0, defesa: 1.0, resistencia: 1.0 };
-        let time = Self::novo(fichas, time, 100, escala)?;
-        Some(Self { unidades: time.reais?, reais: None, ..time })
     }
 
     fn lado<'b>(&'b self, unidades: &'b [Unidade<'a>]) -> Lado<'b> where 'a: 'b {
@@ -367,6 +417,11 @@ struct Corpo {
     protegido: bool,
     /// Quanto recupera a cada rodada.
     regenera: f64,
+    esquiva: f64,
+    reduz: f64,
+    revive: f64,
+    /// Sem imunidade nem armadura até a próxima rodada.
+    suprimido: bool,
 }
 
 /// O maior efeito passivo de um tipo entre os que estão de pé.
@@ -404,6 +459,10 @@ fn lutar(lados: [&Lado; 2], primeiro: [usize; TAMANHO_DO_TIME], dano: f64) -> f6
                 imune_na_rodada: false,
                 protegido: false,
                 regenera: regenera.fold(0.0, f64::max).min(0.1),
+                esquiva: passivas(i).map(|h| h.apoio.esquiva).fold(0.0, f64::max),
+                reduz: passivas(i).map(|h| h.apoio.reduz).fold(0.0, f64::max),
+                revive: passivas(i).map(|h| h.apoio.revive).fold(0.0, f64::max),
+                suprimido: false,
             }
         })
     });
@@ -418,7 +477,7 @@ fn lutar(lados: [&Lado; 2], primeiro: [usize; TAMANHO_DO_TIME], dano: f64) -> f6
             let protegidos = passivo(lado, corpos, |apoio| f64::from(u8::from(apoio.protege))) > 0.0;
             let cura = 1.0 + passivo(lado, corpos, |apoio| apoio.cura_mais);
             for corpo in corpos.iter_mut().filter(|corpo| corpo.vida > 0.0) {
-                (corpo.imune_na_rodada, corpo.protegido) = (false, protegidos);
+                (corpo.imune_na_rodada, corpo.protegido, corpo.suprimido) = (false, protegidos, false);
                 if rodada > 0 {
                     corpo.vida = (corpo.vida + corpo.regenera * cura * corpo.cheia).min(corpo.cheia);
                 }
@@ -436,8 +495,9 @@ fn lutar(lados: [&Lado; 2], primeiro: [usize; TAMANHO_DO_TIME], dano: f64) -> f6
                     lutas[lado].reforco[i] = if corpo.escudo > 0.0 { com_escudo } else { 0.0 };
                 }
                 let de_pe = || corpos[1 - lado].iter().filter(|corpo| corpo.vida > 0.0);
-                lutas[lado].blindados = de_pe().filter(|corpo| corpo.armadura).count() as f64 / de_pe().count().max(1) as f64;
+                lutas[lado].blindados = de_pe().filter(|corpo| corpo.armadura && !corpo.suprimido).count() as f64 / de_pe().count().max(1) as f64;
                 if imediatas {
+                    lutas[lado].bater_sozinho(quem);
                     lutas[lado].soltar(quem, rodada, |h| h.imediata);
                 } else {
                     if lutas[lado].soltar(quem, rodada, |h| !h.imediata) {
@@ -455,7 +515,8 @@ fn lutar(lados: [&Lado; 2], primeiro: [usize; TAMANHO_DO_TIME], dano: f64) -> f6
                         }
                     }
                     ajudar(&mut corpos[lado], &golpe, lados[lado].unidades[golpe.quem], cura);
-                    sofrer(&mut corpos[1 - lado], &golpe, dano);
+                    let reduz = passivo(lados[1 - lado], &corpos[1 - lado], |apoio| apoio.reduz_no_time);
+                    sofrer(&mut corpos[1 - lado], &golpe, dano * (1.0 - reduz));
                 }
                 if corpos[1 - lado].iter().all(|corpo| corpo.vida <= 0.0) {
                     return sobra(&corpos);
@@ -500,12 +561,18 @@ fn sofrer(corpos: &mut [Corpo; TAMANHO_DO_TIME], golpe: &Golpe, dano: f64) {
     let alvos = golpe.alvos.clamp(1, TAMANHO_DO_TIME);
     let em_cada = golpe.dano * dano / alvos as f64;
     for corpo in corpos.iter_mut().filter(|corpo| corpo.vida > 0.0).take(alvos) {
-        let em_cada = em_cada * passa(golpe.poder, if golpe.taijutsu { corpo.defesa } else { corpo.resistencia });
+        let defesa = corpo.defesa * golpe.corpo_a_corpo + corpo.resistencia * (1.0 - golpe.corpo_a_corpo);
+        let acerta = if golpe.apoio.inevitavel { 1.0 } else { 1.0 - corpo.esquiva };
+        let em_cada = em_cada * passa(golpe.poder, defesa) * acerta * (1.0 - corpo.reduz);
         let no_escudo = em_cada.min(corpo.escudo);
         corpo.escudo -= no_escudo;
         corpo.vida -= em_cada - no_escudo;
+        if corpo.vida <= 0.0 && corpo.revive > 0.0 {
+            corpo.vida = corpo.cheia * std::mem::take(&mut corpo.revive);
+        }
+        corpo.suprimido |= golpe.apoio.suprime && golpe.chance >= 0.5;
         let trava = golpe.apoio.trava * golpe.chance;
-        if trava > 0.0 && !corpo.imune && !corpo.imune_na_rodada && !std::mem::take(&mut corpo.protegido) {
+        if trava > 0.0 && (!corpo.imune || corpo.suprimido) && !corpo.imune_na_rodada && !std::mem::take(&mut corpo.protegido) {
             corpo.travado = (corpo.travado + trava).min(TRAVA_NO_MAXIMO);
         }
     }

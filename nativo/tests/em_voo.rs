@@ -21,8 +21,9 @@ const LADO: u32 = 1024;
 const OBJETOS: usize = 12;
 const MB: u64 = 1 << 20;
 
-fn na_placa(desenho: &WgpuRenderBackend<TextureTarget>) -> u64 {
-    desenho.device().generate_allocator_report().expect("sem relatório da placa").total_allocated_bytes / MB
+/// `None` onde a placa não faz esse relatório, como no Metal.
+fn na_placa(desenho: &WgpuRenderBackend<TextureTarget>) -> Option<u64> {
+    Some(desenho.device().generate_allocator_report()?.total_allocated_bytes / MB)
 }
 
 fn quadro(desenho: &mut WgpuRenderBackend<TextureTarget>, objetos: &[BitmapHandle]) {
@@ -54,12 +55,16 @@ fn as_temporarias_de_varios_quadros_nao_se_acumulam() {
             desenho.create_empty_texture(lado, lado).unwrap()
         })
         .collect();
-    let antes = na_placa(&desenho);
+    let Some(antes) = na_placa(&desenho) else {
+        assert!(cfg!(target_vendor = "apple"), "sem relatório da placa");
+        println!("sem relatório da placa: não medido");
+        return;
+    };
     take_pooled_texture_peak();
     let mut maior = 0;
     for _ in 0..40 {
         quadro(&mut desenho, &objetos);
-        maior = maior.max(na_placa(&desenho).saturating_sub(antes));
+        maior = maior.max(na_placa(&desenho).unwrap().saturating_sub(antes));
     }
     let contadas = take_pooled_texture_peak() as u64 / MB;
     println!("contadas: {contadas} MB; de verdade na placa: {maior} MB");

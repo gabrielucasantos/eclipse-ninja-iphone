@@ -90,7 +90,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
           set -euo pipefail
-          cargo test --locked --release --no-fail-fast --test envios --test em_voo --test temporarias -- --nocapture 2>&1 | tee ../metal.txt
+          cargo test --locked --release --no-fail-fast --test envios --test em_voo --test temporarias --test paradas -- --nocapture 2>&1 | tee ../metal.txt
   ipa:
     needs: motor
     runs-on: macos-latest
