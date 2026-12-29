@@ -127,11 +127,22 @@ jobs:
           codesign --force --sign - "$APP/Frameworks/libnativo.dylib"
           codesign --force --sign - "$APP"
           zip -qry EclipseNinja.ipa Payload
-          ls -l EclipseNinja.ipa
+          # O mesmo app para distribuir: o menu só tem Relogin, Logout e Voltar ao jogo.
+          xcrun -sdk iphoneos swiftc $LIGAR -D PUBLICO -target arm64-apple-ios16.0 \
+            -L"$APP/Frameworks" -o "$APP/EclipseNinja"
+          strip -x "$APP/EclipseNinja"
+          codesign --force --sign - "$APP"
+          zip -qry EclipseNinja-publico.ipa Payload
+          ls -l *.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: EclipseNinja
           path: EclipseNinja.ipa
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EclipseNinja-publico
+          path: EclipseNinja-publico.ipa
           if-no-files-found: error
       - name: Prova no simulador
         id: prova

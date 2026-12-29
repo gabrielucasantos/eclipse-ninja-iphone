@@ -768,10 +768,19 @@ final class JogoViewController: UIViewController {
 
     @objc private func abrirMenu() {
         medicao.salvar()
+        #if PUBLICO // o IPA para distribuir não tem o painel
+        let menu = UIAlertController(title: "Eclipse Ninja", message: nil, preferredStyle: .alert)
+        menu.overrideUserInterfaceStyle = .dark
+        menu.addAction(UIAlertAction(title: "Relogin", style: .default) { [weak self] _ in self?.sair(nil, relogar: true) })
+        menu.addAction(UIAlertAction(title: "Logout", style: .destructive) { [weak self] _ in self?.sair(nil) })
+        menu.addAction(UIAlertAction(title: "Voltar ao jogo", style: .cancel))
+        present(menu, animated: true)
+        #else
         let painel = PainelViewController(memoria: memoria) { [weak self] relogar in self?.sair(nil, relogar: relogar) }
         painel.modalPresentationStyle = .overFullScreen
         painel.modalTransitionStyle = .crossDissolve
         present(painel, animated: true)
+        #endif
     }
 
     /// Fecha o jogo e volta para a tela de entrada; com `relogar`, ela entra de novo na mesma conta.
