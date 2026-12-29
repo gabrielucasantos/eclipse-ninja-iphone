@@ -296,6 +296,22 @@ package com.tencent.morefun.framework.base {
     }
 }
 
+// As resistências: o principal é fraco em relâmpago.
+package ninja.command {
+    import com.tencent.morefun.framework.base.Command;
+    public class RequestNinjaDetailCommand extends Command {
+        public var ninjaInfos:Array = [];
+        private var quais:Array;
+        public function RequestNinjaDetailCommand(quais:Array) { this.quais = quais; }
+        override public function responder():void {
+            for each (var quem:int in quais) {
+                ninjaInfos.push({sequence: quem, detail: {waterResist: 0, fireResist: 0, windResist: 0, thunderResist: quem == 0 ? -17 : 0, earthResist: 0}});
+            }
+            finish();
+        }
+    }
+}
+
 // O resto: tática (1), ajuda ninja (2), equipamentos (3), Assist Links (4) e tesouros (5).
 package base {
     public class PlayerKeyUtils { public static function selfIsSpecial():Boolean { return false; } }
@@ -570,9 +586,10 @@ package {
     import ninja.command.OperateFormationCommand;
     import ninja.command.RequestFormationCommand;
     import ninja.command.RequestFormationTroopCommand;
+    import ninja.command.RequestNinjaDetailCommand;
 
     public class Principal extends MovieClip {
-        private static var usadas:Array = [OperateFormationCommand, RequestFormationCommand, RequestFormationTroopCommand, RequestSetTalentCommand, ProtocalUtil, TalentData, TalentSkillManager];
+        private static var usadas:Array = [OperateFormationCommand, RequestFormationCommand, RequestFormationTroopCommand, RequestNinjaDetailCommand, RequestSetTalentCommand, ProtocalUtil, TalentData, TalentSkillManager];
         public function Principal() { addEventListener(Event.ENTER_FRAME, function(_:Event):void { Servidor.atender(); Talentos.atender(); Resto.atender(); }); }
         public static function registro(_:int):String { return Servidor.registro(); }
         public static function recusar(vez:int):String { Servidor.recusa = vez; return ""; }

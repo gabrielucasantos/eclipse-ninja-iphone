@@ -36,9 +36,12 @@ Numeros en_numeros(void);
 uint64_t en_pico_das_temporarias(void);
 uint64_t en_imagens_criadas(void);
 uint64_t en_envios(void);
-// 0 Força, 1 Coração, 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 padrão do ranking, 7 raposa; a patente só conta no Ápice.
+// 0 Força, 1 Coração, 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 padrão do ranking, 7 raposa.
+// A patente só conta no Ápice; no PvP é o modo: 0 força real, 1 Ranked.
 void en_montar_comp(int32_t aba, int32_t patente);
 char *en_comp(void);
+// Vitórias das últimas lutas no modo do PvP, vezes 100, mais quantas lutas foram.
+int32_t en_placar(int32_t modo);
 // Quatro "ninja:casa" separados por vírgula; patente -1 é a formação normal. Resto é o para_o_resto da sugestão,
 // para deixar tudo pronto, ou vazio para mexer só na formação. O andamento sai em en_aplicacao.
 void en_aplicar(int32_t patente, const char *time, const char *resto);

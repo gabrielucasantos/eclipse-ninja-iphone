@@ -14,7 +14,7 @@
   <key>CFBundleShortVersionString</key><string>2.0</string>
   <key>NSPhotoLibraryAddUsageDescription</key>
   <string>Para salvar nas Fotos a imagem do time que você montou.</string>
-  <key>CFBundleVersion</key><string>27</string>
+  <key>CFBundleVersion</key><string>28</string>
   <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
   <key>MinimumOSVersion</key><string>16.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.games</string>

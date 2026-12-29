@@ -351,7 +351,7 @@ pub struct Jogo {
     ultima_luta: Instant,
     luta_aberta: bool,
     /// As lutas do PvP e do Teste do Ápice, uma lista por conta.
-    anotador: Anotador,
+    pub anotador: Anotador,
     /// A formação que está sendo posta no jogo, ou como acabou a última.
     pub aplicar: Option<Aplicar>,
     carregando: bool,
@@ -827,6 +827,7 @@ impl Jogo {
         // Em segundo plano há só um quadro por segundo.
         if ver_janelas || self.de_fundo {
             self.automatico.andar(&mut self.player.lock().unwrap(), agora);
+            // Neste ritmo de propósito: mais rápido o servidor poderia estranhar.
             if let Some(aplicar) = &mut self.aplicar {
                 aplicar.andar(&mut self.player.lock().unwrap(), self.em_luta || self.luta_aberta, agora);
             }

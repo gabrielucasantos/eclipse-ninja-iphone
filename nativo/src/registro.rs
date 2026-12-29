@@ -33,11 +33,18 @@ const SITUACAO: &str = "singleton.getModel('battleStart')";
 const EVENTO: &str = "singleton.getModel('arena.IArena').arena_theme_info";
 const PATENTES: usize = 6;
 /// Os `FightStartType` do Ápice (`ARENA_THEME`) e do PvP de um contra um: `PVP_LEISURE_ARENA`, `PVP_ARENA`,
-/// `RANK_BATTLE` e `FAIR_PK`, a Ranked Battle.
+/// `RANK_BATTLE` e `FAIR_PK`, a Ranked Battle. Os textos do jogo dizem que as arenas também põem todos no nível 100.
 const DO_APICE: i32 = 67;
-const DO_PVP: [i32; 4] = [10, 11, 15, 71];
-/// O campo das lutas de PvP. Os menores são as patentes do Ápice.
-pub const PVP: usize = PATENTES;
+const IGUAIS: [i32; 3] = [10, 11, 71];
+const REAIS: i32 = 15;
+/// O campo das lutas de PvP anotadas até a build 27, que não diziam o modo. Os menores são as patentes do Ápice.
+const SEM_MODO: usize = PATENTES;
+/// O PvP em que todos têm os mesmos atributos e o que usa a força de cada um.
+pub const RANKED: usize = PATENTES + 1;
+pub const FORCA_REAL: usize = PATENTES + 2;
+/// De quantas lutas é o placar recente, e quantos times o histórico mostra.
+const RECENTES: usize = 10;
+const TIMES_NO_HISTORICO: usize = 5;
 /// Os números dos ninjas: abaixo ficam os personagens principais, e acima as invocações.
 const NINJAS: std::ops::Range<u32> = 11_000_000..20_000_000;
 
@@ -51,7 +58,7 @@ pub fn tres(mut ninjas: Tres) -> Tres {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Luta {
-    /// A patente do Ápice, de 0 a 5, ou `PVP`; nada se o jogo não disse a patente, e aí a luta conta em todas.
+    /// A patente do Ápice, de 0 a 5, ou um dos de PvP; nada se o jogo não disse a patente, e aí a luta conta em todas.
     campo: Option<usize>,
     meus: Tres,
     /// Quem não chegou a aparecer falta.
@@ -88,12 +95,34 @@ impl Registro {
     }
 
     fn do_campo(&self, campo: usize) -> impl Iterator<Item = &Luta> {
-        self.lutas.iter().filter(move |luta| luta.campo.map_or(campo != PVP, |outro| outro == campo))
+        self.lutas.iter().filter(move |luta| luta.campo.map_or(campo < PATENTES, |outro| outro == campo))
     }
 
-    /// Todas as do PvP ou todas as do Ápice.
+    /// Todas as do Ápice, ou as deste modo do PvP com as antigas, que não diziam o modo.
     fn do_mesmo_jogo(&self, campo: usize) -> impl Iterator<Item = &Luta> {
-        self.lutas.iter().filter(move |luta| (luta.campo == Some(PVP)) == (campo == PVP))
+        self.lutas.iter().filter(move |luta| match luta.campo {
+            Some(outro) if outro >= PATENTES => outro == campo || (outro == SEM_MODO && campo > SEM_MODO),
+            _ => campo < PATENTES,
+        })
+    }
+
+    /// Quantas venceu das últimas, e quantas foram.
+    pub fn recentes(&self, campo: usize) -> [usize; 2] {
+        let mut lutas: Vec<_> = self.do_campo(campo).map(|luta| luta.venceu).collect();
+        lutas.drain(..lutas.len().saturating_sub(RECENTES));
+        [lutas.iter().filter(|venceu| **venceu).count(), lutas.len()]
+    }
+
+    /// Quantas venceu e quantas lutou no PvP antes de o app anotar o modo.
+    pub fn sem_modo(&self) -> [usize; 2] {
+        let lutas = self.do_campo(SEM_MODO);
+        lutas.fold([0, 0], |[vitorias, total], luta| [vitorias + usize::from(luta.venceu), total + 1])
+    }
+
+    /// Os últimos times que usou no campo, do mais novo ao mais antigo, com quantas venceu e quantas lutou com cada um.
+    pub fn historico(&self, campo: usize) -> Vec<(Tres, [usize; 2])> {
+        let times = self.times(campo).into_iter().take(TIMES_NO_HISTORICO);
+        times.map(|(time, _)| (time, <[usize; 2]>::from(self.placar(campo, time)))).collect()
     }
 
     /// Quantas venceu e quantas lutou com este time na patente.
@@ -202,7 +231,12 @@ fn ver(player: &mut Player) -> Option<Vista> {
     let dados = numeros(player.read_list(DADOS, "singleton", &["fightType", "isReplay", "isSharedReplaying"]));
     let [Some(tipo), repete, repete_outro] = dados[..] else { return None };
     let sim = |valor: Option<f64>| valor.is_some_and(|valor| valor > 0.0);
-    if !(tipo as i32 == DO_APICE || DO_PVP.contains(&(tipo as i32))) || sim(repete) || sim(repete_outro) {
+    let do_pvp = match tipo as i32 {
+        REAIS => Some(FORCA_REAL),
+        tipo if IGUAIS.contains(&tipo) => Some(RANKED),
+        _ => None,
+    };
+    if !(tipo as i32 == DO_APICE || do_pvp.is_some()) || sim(repete) || sim(repete_outro) {
         return None;
     }
     let situacao = numeros(player.read_list(APLICACAO, SITUACAO, &["startTime", "isWatch", "isWin"]));
@@ -221,7 +255,7 @@ fn ver(player: &mut Player) -> Option<Vista> {
         let patente = numeros(player.read_list(APLICACAO, EVENTO, &["level"])).first().copied().flatten();
         patente.and_then(|patente| (patente as usize).checked_sub(1)).filter(|patente| *patente < PATENTES)
     } else {
-        Some(PVP)
+        do_pvp
     };
     Some(Vista { numero, campo, meus, deles, resultado: acabou.then(|| sim(venceu)) })
 }
@@ -345,6 +379,20 @@ mod tests {
     }
 
     #[test]
+    fn cada_modo_do_pvp_tem_o_seu_historico() {
+        let mut lutas = vec![(SEM_MODO, A, &[][..], true), (SEM_MODO, A, &[], false), (0, A, &[], true), (FORCA_REAL, B, &[], false)];
+        lutas.extend([(RANKED, A, &[][..], false), (RANKED, B, &[], true), (RANKED, A, &[], true)]);
+        let registro = Registro::de_teste(&lutas);
+        assert_eq!(registro.historico(RANKED), [(A, [1, 2]), (B, [1, 1])]);
+        assert_eq!(registro.historico(FORCA_REAL), [(B, [0, 1])]);
+        assert_eq!((registro.recentes(RANKED), registro.recentes(0), registro.sem_modo()), ([2, 3], [1, 1], [1, 2]));
+        // As antigas ensinam os dois modos, mas não aprovam nem reprovam time.
+        assert_eq!((registro.do_mesmo_jogo(RANKED).count(), registro.do_mesmo_jogo(FORCA_REAL).count(), registro.do_mesmo_jogo(3).count()), (5, 3, 1));
+        lutas.extend(vec![(RANKED, B, &[][..], false); RECENTES]);
+        assert_eq!(Registro::de_teste(&lutas).recentes(RANKED), [0, RECENTES]);
+    }
+
+    #[test]
     fn se_limpa_sozinho() {
         let mut registro = Registro::default();
         let luta = |campo, quando| Luta { campo: Some(campo), meus: A, deles: vec![7, 8, 9], venceu: true, quando };
@@ -411,16 +459,23 @@ mod tests {
             olhar(&mut anotador, &mut player);
         }
         assert_eq!(anotador.registro.lutas.len(), 2);
-        // A Ranked Battle conta, no campo do PvP, e não se mistura com o Ápice.
+        // A Ranked Battle conta, no campo dela, e não se mistura com o Ápice.
         chamar(&mut player, "fechar(0)");
         chamar(&mut player, "lutar(71,2)");
         chamar(&mut player, "acabar(true)");
         olhar(&mut anotador, &mut player);
         let registro = &anotador.registro;
-        assert_eq!((registro.lutas.len(), registro.lutas[2].campo), (3, Some(PVP)));
+        assert_eq!((registro.lutas.len(), registro.lutas[2].campo), (3, Some(RANKED)));
         let time = [11_000_001, 11_000_002, 11_000_003];
-        assert_eq!((registro.placar(PVP, time), registro.placar(1, time)), ((1, 1), (1, 1)));
-        assert!(registro.ajuda_de_cada(PVP)[&11_000_001] > registro.ajuda_de_cada(1)[&11_000_001]);
+        assert_eq!((registro.placar(RANKED, time), registro.placar(1, time)), ((1, 1), (1, 1)));
+        assert!(registro.ajuda_de_cada(RANKED)[&11_000_001] > registro.ajuda_de_cada(1)[&11_000_001]);
+        // A do ranking, em que a força conta, vai para outro campo.
+        anotador.fechou();
+        chamar(&mut player, "fechar(0)");
+        chamar(&mut player, "lutar(15,2)");
+        chamar(&mut player, "acabar(false)");
+        olhar(&mut anotador, &mut player);
+        assert_eq!(anotador.registro.lutas[3].campo, Some(FORCA_REAL));
         // Continua na próxima vez que o app abrir.
         assert_eq!(Anotador::novo(arquivo).registro, anotador.registro);
         std::fs::remove_dir_all(pasta).unwrap();

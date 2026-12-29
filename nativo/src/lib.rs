@@ -501,7 +501,8 @@ pub extern "C" fn en_envios() -> u64 {
 }
 
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
-/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking e 7 a raposa; a patente, de 0 Genin a 5 Sábio, só conta no Ápice. Pedir outra
+/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking e 7 a raposa; a patente vai de 0 Genin a 5 Sábio no
+/// Ápice e, no PvP, é o modo: 0 força real e 1 Ranked. Pedir outra
 /// abandona a conta da anterior.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_montar_comp(aba: i32, patente: i32) {
@@ -612,6 +613,14 @@ pub extern "C" fn en_comp() -> *mut c_char {
     }
 }
 
+/// Quantas das últimas lutas o jogador venceu no modo do PvP, 0 força real e 1 Ranked, vezes 100, mais quantas foram.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_placar(modo: i32) -> i32 {
+    let campo = if modo == 1 { registro::RANKED } else { registro::FORCA_REAL };
+    let [venceu, lutas] = com_jogo(|jogo| jogo.anotador.registro.recentes(campo)).unwrap_or_default();
+    (venceu * 100 + lutas) as i32
+}
+
 /// Põe um time na formação do jogo; anda com os quadros e sai em `en_aplicacao`. `patente` é a do Teste do Ápice, de 0
 /// Genin a 5 Sábio, ou -1 para a formação normal.
 /// `time` são quatro `ninja:casa` separados por vírgula. `resto` é o `para_o_resto` da sugestão, para deixar tudo pronto,
@@ -632,10 +641,11 @@ pub unsafe extern "C" fn en_aplicar(patente: i32, time: *const c_char, resto: *c
     });
 }
 
-/// Em JSON, `andamento`, `feito` ou `erro`, com o que dizer ao jogador; nulo se nada foi pedido.
+/// Em JSON, `andamento`, `feito` ou `erro`, com o que dizer ao jogador; em `partes`, como foi cada uma, e em `parou`, por
+/// que não foi até o fim. Nulo se nada foi pedido.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_aplicacao() -> *mut c_char {
-    let estado = com_jogo(|jogo| jogo.aplicar.as_ref().map(|aplicar| serde_json::json!(aplicar.estado).to_string()));
+    let estado = com_jogo(|jogo| jogo.aplicar.as_ref().map(|aplicar| aplicar.relato().to_string()));
     estado.flatten().map_or(std::ptr::null_mut(), devolver)
 }
 

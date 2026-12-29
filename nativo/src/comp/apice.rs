@@ -374,7 +374,8 @@ pub fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool + Sync
     let apice = preparar_apice(fichas, conta, desistiu)?;
     let escolha = apice.procurar(limite, &registro.aprovados(qual), desistiu).ok_or(NENHUM_TIME)?;
     let das_lutas = apice.busca.contar_as_lutas(&escolha.time, &registro, qual);
-    let sugestoes = vec![Sugestao { minhas_lutas: apice.busca.minhas_lutas(&escolha.time, &registro, qual), ..apice.descrever(&escolha, patente, limite, &das_lutas) }];
+    let (minhas_lutas, historico) = (apice.busca.minhas_lutas(&escolha.time, &registro, qual), Some(apice.busca.historico(&registro, qual)));
+    let sugestoes = vec![Sugestao { minhas_lutas, historico, ..apice.descrever(&escolha, patente, limite, &das_lutas) }];
     let aviso = sem_talentos.then(|| format!("O jogo ainda não mandou seus talentos: foram estimados. {DE_NOVO}"));
     Ok(Montagem { titulo, aviso, sugestoes, evolucao: None, padrao: None })
 }

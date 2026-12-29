@@ -163,6 +163,39 @@ pub enum Estado {
     Erro(String),
 }
 
+/// Como foi cada parte da troca, para a tela mostrar em lista.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Como {
+    Espera,
+    Andando,
+    Certo,
+    Falhou,
+    /// Parou depois de pedir algo ao jogo e antes de conferir.
+    Confira,
+    /// Parou antes de chegar nela.
+    Faltou,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Parte {
+    pub nome: String,
+    pub como: Como,
+    pub texto: String,
+}
+
+impl Parte {
+    fn nova(nome: &str, como: Como, texto: &str) -> Self {
+        // "os talentos" vira "Talentos".
+        Self { nome: maiuscula(nome.split_once(' ').map_or(nome, |(_, nome)| nome)), como, texto: maiuscula(texto) }
+    }
+}
+
+fn maiuscula(texto: &str) -> String {
+    let mut letras = texto.chars();
+    letras.next().map_or(String::new(), |primeira| primeira.to_uppercase().chain(letras).collect())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Fase {
     /// Os ninjas que o jogador tem.
@@ -199,6 +232,10 @@ pub struct Aplicar {
     ordem: Vec<Vez>,
     /// O que havia na carteira antes das etapas.
     carteira: Vec<Option<f64>>,
+    /// As partes que já acabaram ou que não vão mais acontecer.
+    partes: Vec<Parte>,
+    /// Por que parou antes do fim, se não foi por uma das partes.
+    parou: Option<String>,
     pub estado: Estado,
 }
 
@@ -231,12 +268,42 @@ impl Aplicar {
             etapas: etapas.into(),
             ordem: Vec::new(),
             carteira: Vec::new(),
+            partes: Vec::new(),
+            parou: None,
             estado,
         }
     }
 
     pub fn acabou(&self) -> bool {
         !matches!(self.estado, Estado::Andamento(_))
+    }
+
+    /// O estado com cada parte, para a tela.
+    pub fn relato(&self) -> serde_json::Value {
+        let mut partes = self.partes.clone();
+        if let Estado::Erro(motivo) = &self.estado {
+            partes.push(Parte::nova("a formação", Como::Falhou, motivo));
+        } else if partes.is_empty() {
+            partes.push(Parte::nova("a formação", Como::Andando, ""));
+        }
+        let no_resto = matches!(self.fase, Fase::Resto(_));
+        for (i, etapa) in self.etapas.iter().enumerate() {
+            let como = if self.acabou() { Como::Faltou } else if no_resto && i == 0 { Como::Andando } else { Como::Espera };
+            partes.push(Parte::nova(etapa.nome(), como, ""));
+        }
+        let mut tudo = serde_json::json!(self.estado);
+        tudo["partes"] = serde_json::json!(partes);
+        tudo["parou"] = serde_json::json!(self.parou);
+        tudo
+    }
+
+    /// Desiste das etapas que faltam.
+    fn abandonar(&mut self, player: &mut Player) {
+        for mut etapa in std::mem::take(&mut self.etapas) {
+            let como = if etapa.no_ar() { Como::Confira } else { Como::Faltou };
+            etapa.largar(player);
+            self.partes.push(Parte::nova(etapa.nome(), como, ""));
+        }
     }
 
     /// Se a formação pode não ser mais a de antes. Um comando sem resposta conta.
@@ -276,6 +343,17 @@ impl Aplicar {
 
     /// A etapa da vez acabou: guarda o que ela disse e passa à próxima.
     fn passar(&mut self, player: &mut Player, mut feito: String, resultado: Result<String, String>) {
+        if let Some(etapa) = self.etapas.front() {
+            let nome = etapa.nome();
+            self.partes.push(match &resultado {
+                Ok(texto) => {
+                    // A lista já diz o nome e que deu certo: fica só o que houver a mais.
+                    let resto = texto.strip_prefix(nome).map_or(texto.clone(), |resto| resto.replacen(" também", "", 1));
+                    Parte::nova(nome, Como::Certo, resto.trim_start_matches([' ', ',', ';']))
+                }
+                Err(motivo) => Parte::nova(nome, Como::Falhou, motivo),
+            });
+        }
         let senha = resultado.as_ref().is_err_and(|motivo| motivo.contains(mensagem::PEDIU_SENHA));
         feito += &match resultado {
             Ok(texto) => format!(" E {texto}."),
@@ -289,10 +367,11 @@ impl Aplicar {
         }
         if let Some(gastou) = self.gastou(player) {
             feito += &gastou;
-            self.etapas.clear();
+            self.parou = Some(gastou.trim().to_owned());
+            self.abandonar(player);
         } else if senha && !self.etapas.is_empty() {
             feito += &format!(" Faltou trocar {}.", self.faltam());
-            self.etapas.clear();
+            self.abandonar(player);
         }
         self.seguir(feito);
     }
@@ -341,8 +420,12 @@ impl Aplicar {
                 Fase::Renovando(Estado::Feito(feito)) | Fase::Resto(feito) => {
                     let no_ar = self.etapas.front().is_some_and(|etapa| etapa.no_ar());
                     let o_que = if no_ar { "confira" } else { "faltou trocar" };
+                    if self.partes.is_empty() {
+                        self.partes.push(Parte::nova("a formação", Como::Certo, ""));
+                    }
                     self.estado = Estado::Feito(format!("{feito} Uma luta abriu antes do fim: {o_que} {}.", self.faltam()));
-                    self.etapas.iter_mut().for_each(|etapa| etapa.largar(player));
+                    self.parou = Some("Uma luta abriu antes do fim.".into());
+                    self.abandonar(player);
                     return;
                 }
                 _ => {}
@@ -361,8 +444,9 @@ impl Aplicar {
                 // Não espera a etapa acabar: no máximo uma troca foi cobrada.
                 let (nome, feito) = (etapa.nome(), feito.clone());
                 if let Some(gastou) = self.gastou(player) {
-                    self.etapas.iter_mut().for_each(|etapa| etapa.largar(player));
                     self.estado = Estado::Feito(format!("{feito}{gastou} Confira {nome} no jogo."));
+                    self.parou = Some(gastou.trim().to_owned());
+                    self.abandonar(player);
                 }
             }
             return;
@@ -469,6 +553,8 @@ impl Aplicar {
         match fim {
             Estado::Feito(feito) => {
                 self.carteira = carteira(player);
+                let texto = feito.strip_prefix("Formação aplicada").unwrap_or_default();
+                self.partes.push(Parte::nova("a formação", Como::Certo, texto.trim_start_matches(" no jogo.").trim_start_matches([' ', ','])));
                 self.seguir(feito);
             }
             fim => self.estado = fim,
@@ -914,8 +1000,8 @@ mod tests {
         assert_eq!(
             texto,
             "E os talentos também. E a tática Vento também. E a ajuda ninja também. E os equipamentos também, os mais fortes com quem \
-             age primeiro. E os Assist Links também (1 ninja de fora do time cedeu cartas). E os tesouros da formação também, o melhor \
-             com quem age primeiro."
+             age primeiro. E os Assist Links também, para proteger cada um do elemento em que é mais fraco (1 ninja de fora do \
+             time cedeu cartas). E os tesouros da formação também, o melhor com quem age primeiro."
         );
         assert_eq!(ficou, PRONTO.join(" | "));
         // Os de fora do time, o 6 e o 3, ficam com o que sobrou.
@@ -924,6 +1010,40 @@ mod tests {
         let (texto, feitos, ficou) = com_tudo(0, Onde::Apice(1));
         assert_eq!((&*texto, &*feitos, ficou), ("E os talentos também.", "", ANTES.join(" | ")));
         assert!(etapas(Onde::Normal, "").is_empty());
+    }
+
+    /// O que a tela mostra de cada parte, do começo ao fim.
+    #[test]
+    fn a_lista_diz_como_foi_cada_parte() {
+        let ver = |falha: u32| {
+            let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/aplicar/aplicar.abc"));
+            let mut player = player.lock().unwrap();
+            player.read_texts("Principal", &format!("falhar({falha})")).unwrap();
+            let mut aplicar = Aplicar::novo(Onde::Normal, NOVO.to_vec(), etapas(Onde::Normal, RESTO));
+            let comeco = Instant::now();
+            let como = |relato: &serde_json::Value| relato["partes"].as_array().unwrap().iter().map(|parte| parte["como"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            assert_eq!(como(&aplicar.relato()), ["andando", "espera", "espera", "espera", "espera", "espera", "espera"]);
+            for vez in 0..4000 {
+                aplicar.andar(&mut player, false, comeco + Duration::from_millis(300) * vez);
+                assert_eq!(como(&aplicar.relato()).len(), 7);
+                if aplicar.acabou() {
+                    return (como(&aplicar.relato()), aplicar.relato());
+                }
+                player.run_frame();
+            }
+            panic!("não acabou: {falha}");
+        };
+        let (como, relato) = ver(0);
+        assert_eq!(como, ["certo"; 7]);
+        let textos: Vec<_> = relato["partes"].as_array().unwrap().iter().map(|parte| format!("{}: {}", parte["nome"].as_str().unwrap(), parte["texto"].as_str().unwrap())).collect();
+        assert_eq!(textos[..5], ["Formação: ", "Talentos: ", "Tática: Vento", "Ajuda ninja: ", "Equipamentos: Os mais fortes com quem age primeiro"]);
+        assert!(relato["parou"].is_null() && relato["feito"].is_string());
+        // Recusada a tática, o resto segue; com a segunda senha, falta; com uma cobrança, diz por quê.
+        assert_eq!(ver(11).0, ["certo", "certo", "falhou", "certo", "certo", "certo", "certo"]);
+        assert_eq!(ver(24).0, ["certo", "certo", "certo", "falhou", "faltou", "faltou", "faltou"]);
+        let (como, relato) = ver(37);
+        assert!(como[4] != "espera" && como[5..] == ["faltou", "faltou"], "{como:?}");
+        assert!(relato["parou"].as_str().unwrap().contains("30 moedas"));
     }
 
     /// Uma etapa que dá errado não estraga as outras, e a dela volta a ser como era ou é dita.

@@ -4,7 +4,7 @@
 //! A conta de verdade é do servidor. Aqui a luta é simulada com as fichas do jogo, com os bônus que os
 //! textos das passivas descrevem e com as regras do simulador de correntes da tela de talentos.
 
-use crate::registro::{self, PVP, Registro, Tres};
+use crate::registro::{self, FORCA_REAL, RANKED, Registro, Tres};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read};
@@ -65,19 +65,19 @@ struct Regra {
     rodadas: usize,
 }
 
-const TROQUE: &str = "A Ilusão usa a formação normal do jogo: troque o time ao mudar de teste.";
+const TROQUE: &str = "A Ilusão usa a formação normal do jogo: troque o time ao mudar de ilusão.";
 
 const REGRAS: [Regra; 5] = [
     // Gamachu pode ser derrubado e lançado, e é imune a buffs e debuffs.
-    Regra { titulo: "Teste de Força (Perseguição)", pesos: [1.0, 11.0, 1.0], inimigos: &[TERRA], recado: TROQUE, rodadas: 10 },
+    Regra { titulo: "Ilusão de Perseguição", pesos: [1.0, 11.0, 1.0], inimigos: &[TERRA], recado: TROQUE, rodadas: 10 },
     Regra {
-        titulo: "Teste da Mente (Esotérica)",
+        titulo: "Ilusão de Esotérica",
         pesos: [1.0, 1.0, 11.0],
         inimigos: &[AGUA, TERRA, FOGO, RAIO, VENTO],
         recado: TROQUE,
         rodadas: 10,
     },
-    Regra { titulo: "Teste de Vontade (Ataque Básico)", pesos: [11.0, 1.0, 1.0], inimigos: &[TERRA, 0], recado: TROQUE, rodadas: 10 },
+    Regra { titulo: "Ilusão de Ataque Básico", pesos: [11.0, 1.0, 1.0], inimigos: &[TERRA, 0], recado: TROQUE, rodadas: 10 },
     Regra {
         titulo: "PvP (estimativa, contra os times do ranking)",
         pesos: [1.0; 3],
@@ -929,7 +929,7 @@ pub struct Conta {
     pub bolsa: Option<pacotes::Bolsa>,
     /// Os ninjas que o Teste do Ápice empresta e o preço de cada um em fichas.
     pub apice: Option<Vec<(Ninja, u32)>>,
-    /// A patente escolhida no Teste do Ápice, de 0 (Genin) a 5 (Sábio).
+    /// A patente escolhida no Teste do Ápice, de 0 (Genin) a 5 (Sábio). No PvP, o modo: 0 é a força real e 1 a Ranked.
     pub patente: usize,
     /// As lutas dele no PvP e no Teste do Ápice.
     pub registro: Registro,
@@ -1843,6 +1843,17 @@ impl<'a> Busca<'a> {
         registro::tres(std::array::from_fn(|_| ids.next().unwrap_or(0)))
     }
 
+    /// O que ele já lutou neste modo ou nesta patente.
+    fn historico(&self, registro: &Registro, campo: usize) -> Historico {
+        let nome = |id: &u32| self.fichas.ninjas.get(id).map_or_else(|| "?".to_owned(), |ficha| ficha.nome.clone());
+        let times = registro.historico(campo).into_iter();
+        Historico {
+            recentes: registro.recentes(campo),
+            times: times.map(|(time, lutas)| JaUsado { ninjas: time.iter().map(nome).collect(), lutas }).collect(),
+            sem_modo: if self.aba == Aba::Pvp && campo >= RANKED { registro.sem_modo() } else { [0, 0] },
+        }
+    }
+
     /// O que as lutas dele dizem deste time.
     fn contar_as_lutas(&self, time: &Time, registro: &Registro, campo: usize) -> String {
         let vezes = |quantas: usize| if quantas == 1 { "1 luta".to_owned() } else { format!("{quantas} lutas") };
@@ -1975,7 +1986,7 @@ impl<'a> Busca<'a> {
 
     /// O que ordena os finalistas do PvP: vencer. Parecer com o topo só desempata.
     fn valor(&self, time: &Time, adversarios: &duelo::Adversarios) -> (f64, f64) {
-        let esperadas = adversarios.enfrentar(&self.lado(time)).esperadas();
+        let esperadas = adversarios.disputar(&self.lado(time)).esperadas();
         let acordo = self.uso.as_ref().map_or(0.0, |uso| {
             uso.acordo(&time.ordem) + uso.talentos_pesados.acordo(self.escolhidos(time), self.talentos.linhas.len())
         });
@@ -2114,7 +2125,7 @@ pub struct Usado {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Lutas {
     pub vitorias: usize,
-    /// O mesmo com os atributos de verdade dos dois lados, se o servidor mandou.
+    /// O mesmo com os atributos de verdade dos dois lados, se foi por eles que decidiu.
     pub com_os_atributos: Option<usize>,
     pub times: Vec<Confronto>,
 }
@@ -2123,6 +2134,23 @@ pub struct Lutas {
 pub struct Confronto {
     pub ninjas: Vec<String>,
     pub venceu: bool,
+}
+
+/// As lutas de verdade do jogador em um modo.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Historico {
+    /// Quantas venceu das últimas, e quantas foram.
+    pub recentes: [usize; 2],
+    /// Do mais novo ao mais antigo.
+    pub times: Vec<JaUsado>,
+    /// As do PvP de antes de o app anotar o modo.
+    pub sem_modo: [usize; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct JaUsado {
+    pub ninjas: Vec<String>,
+    pub lutas: [usize; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2139,6 +2167,8 @@ pub struct Sugestao {
     pub observacao: String,
     /// Quantas ele venceu e quantas lutou com este time no PvP ou na patente do Ápice, se já lutou.
     pub minhas_lutas: Option<[usize; 2]>,
+    /// Só no PvP e no Ápice.
+    pub historico: Option<Historico>,
     /// As lutas contra os times do ranking, só no PvP.
     pub placar: Option<Lutas>,
     /// Na ordem de ação.
@@ -2194,6 +2224,10 @@ impl Montagem {
     }
 }
 
+/// Como a Ranked Battle põe todos, visto em uma luta gravada.
+const NIVEL_NA_RANKED: u32 = 100;
+const VIDA_NA_RANKED: f64 = 6000.0;
+
 const NENHUM_TIME: &str = "Nenhum time com seus ninjas causa dano aqui.";
 const DE_NOVO: &str = "Feche esta tela e tente de novo; se repetir, abra antes a seção Ninjas e os Talentos do jogo.";
 const DEPOIS_DA_LUTA: &str = "Durante a luta o app não pede nada ao jogo: tente de novo quando ela acabar.";
@@ -2235,25 +2269,33 @@ pub fn montar(
         return padrao::montar(fichas, &conta);
     }
     let registro = conta.registro.clone();
+    let ranked = conta.patente == 1;
     let (mut busca, aviso) = preparar(fichas, conta, &[], aba, desistiu)?;
     let primeiro = |times: Vec<(Time, f64)>| times.into_iter().next().map(|(time, _)| time).ok_or(NENHUM_TIME);
     let sugestao = if aba == Aba::Pvp {
-        busca.aprender(&registro, PVP);
+        let campo = if ranked { RANKED } else { FORCA_REAL };
+        busca.aprender(&registro, campo);
         // Enquanto o que ele já usou vence o bastante, é o mesmo.
-        let mantido = registro.aprovados(PVP).into_iter().find_map(|time| busca.manter(time, desistiu));
+        let mantido = registro.aprovados(campo).into_iter().find_map(|time| busca.manter(time, desistiu));
         let time = match mantido {
             Some(time) => time,
             None => primeiro(busca.vencedores(PARTIDAS, desistiu))?,
         };
         let mut sugestao = busca.descrever(&time, 1.0);
-        sugestao.observacao = format!("{} {}", busca.contar_as_lutas(&time, &registro, PVP).trim(), sugestao.observacao);
-        sugestao.minhas_lutas = busca.minhas_lutas(&time, &registro, PVP);
+        sugestao.observacao = format!("{} {}", busca.contar_as_lutas(&time, &registro, campo).trim(), sugestao.observacao);
+        sugestao.minhas_lutas = busca.minhas_lutas(&time, &registro, campo);
+        sugestao.historico = Some(busca.historico(&registro, campo));
         sugestao
     } else {
         busca.descrever(&primeiro(busca.melhores(desistiu))?, 1.0)
     };
     let sugestoes = vec![sugestao];
-    Ok(Montagem { titulo: aba.regra().titulo, aviso, sugestoes, evolucao: None, padrao: None })
+    let titulo = match aba {
+        Aba::Pvp if ranked => "PvP · Ranked",
+        Aba::Pvp => "PvP · Força real",
+        _ => aba.regra().titulo,
+    };
+    Ok(Montagem { titulo, aviso, sugestoes, evolucao: None, padrao: None })
 }
 
 /// A busca com tudo o que o jogador tem, e o que avisar. `emprestados` são ninjas que ele não tem: ficam de fora
@@ -2266,9 +2308,14 @@ fn preparar<'a>(
     desistiu: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Busca<'a>, Option<String>), String> {
     // Na aba Evoluir são várias buscas, e bastam mais curtas.
+    let de_lutar = aba == Aba::Pvp;
     let (voltas, aba) = if aba == Aba::Evoluir { (1, Aba::Pvp) } else { (PARTIDAS, aba) };
-    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, apice: _, patente: _, registro: _, em_luta } = conta;
+    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, apice: _, patente, registro: _, em_luta } = conta;
     let tente = if em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
+    let ranked = de_lutar && patente == 1;
+    let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
+    // Na Ranked ninguém usa os atributos que tem.
+    let ninjas: Vec<Ninja> = if ranked { ninjas.iter().map(|ninja| ninja.sem_atributos(NIVEL_NA_RANKED)).collect() } else { ninjas };
     let ninjas = &ninjas[..];
     let escala = Escala::nova(fichas, ninjas);
     let mut unidades: Vec<Unidade> = Vec::new();
@@ -2280,6 +2327,9 @@ fn preparar<'a>(
             unidades.push(unidade);
         }
     }
+    if ranked {
+        unidades.iter_mut().for_each(|unidade| unidade.vida = VIDA_NA_RANKED);
+    }
     let do_principal = unidades.iter().position(|unidade| principal(unidade.id).is_some());
     let do_principal = do_principal.ok_or_else(|| format!("O jogo ainda não mandou seu personagem. {tente}"))?;
     let disponiveis = unidades.len();
@@ -2288,10 +2338,9 @@ fn preparar<'a>(
         return Err(format!("O jogo ainda não mandou seus ninjas. {tente}"));
     }
     let id = unidades[do_principal].id;
-    let nivel = ninjas.iter().find(|ninja| ninja.id == id).map_or(1, |ninja| ninja.nivel);
     let mut faltas = Vec::new();
     let estimados = ninjas.iter().filter(|ninja| ninja.ataque.is_none()).count();
-    if estimados > 0 {
+    if estimados > 0 && !ranked {
         faltas.push(format!("os atributos de {estimados} dos {} ninjas", ninjas.len()));
     }
     let talentos = talentos.unwrap_or_else(|| {
@@ -2321,6 +2370,18 @@ fn preparar<'a>(
         avisos.push(tente.into());
     }
     let ranking = ranking.unwrap_or_default();
+    let contra = rivais(&ranking, nivel);
+    let mut adversarios =
+        if ranked { duelo::Adversarios::na_ranked(fichas, &contra, escala) } else { duelo::Adversarios::novos(fichas, &contra, nivel, escala) };
+    if let Some(adversarios) = &mut adversarios
+        && de_lutar
+        && !ranked
+    {
+        adversarios.reais = estimados == 0 && adversarios.tem_os_reais();
+        if !adversarios.reais {
+            avisos.push("Faltam atributos seus ou dos times do ranking: decidi em força igual.".into());
+        }
+    }
     if !ranking.is_empty() {
         avisos.push(mais_usados(fichas, ninjas, &ranking));
     }
@@ -2369,7 +2430,7 @@ fn preparar<'a>(
     let mut busca = Busca {
         aba,
         fichas,
-        adversarios: duelo::Adversarios::novos(fichas, &rivais(&ranking, nivel), nivel, escala),
+        adversarios,
         unidades,
         disponiveis,
         principal: do_principal,
@@ -2603,10 +2664,11 @@ impl Busca<'_> {
         let placar = self.adversarios.as_ref().map(|adversarios| {
             let lado = self.lado(time);
             let placar = adversarios.enfrentar(&lado);
-            let times = placar.margens.iter().enumerate();
+            let decide = adversarios.disputar(&lado);
+            let times = decide.margens.iter().enumerate();
             Lutas {
                 vitorias: placar.vitorias(),
-                com_os_atributos: adversarios.enfrentar_os_reais(&lado).map(|placar| placar.vitorias()),
+                com_os_atributos: adversarios.reais.then(|| decide.vitorias()),
                 times: times.map(|(i, margem)| Confronto { ninjas: adversarios.nomes(i), venceu: *margem > 0.0 }).collect(),
             }
         });
@@ -2619,6 +2681,7 @@ impl Busca<'_> {
             times_do_ranking: self.uso.as_ref().map_or(0, |uso| uso.times),
             observacao: format!("{}{do_ranking}", self.aba.regra().recado),
             minhas_lutas: None,
+            historico: None,
             placar,
             ninjas: ninjas.collect(),
             esotericas,
@@ -2805,15 +2868,49 @@ mod tests {
             };
             let (primeiro, sugestao) = com(&[]);
             assert!(sugestao.minhas_lutas.is_none() && sugestao.observacao.starts_with("Você ainda não lutou"), "{}", sugestao.observacao);
-            let (novo, _) = com(&[(PVP, primeiro, &[], false), (PVP, primeiro, &[], false)]);
+            let (novo, _) = com(&[(FORCA_REAL, primeiro, &[], false), (FORCA_REAL, primeiro, &[], false)]);
             assert_ne!(novo, primeiro);
             let outro = if primeiro == [50, 60, 70] { [20, 30, 40] } else { [50, 60, 70] };
-            let (mantido, sugestao) = com(&[(PVP, outro, &[], true), (PVP, outro, &[], false)]);
+            let (mantido, sugestao) = com(&[(FORCA_REAL, outro, &[], true), (FORCA_REAL, outro, &[], false)]);
             assert_eq!((mantido, sugestao.minhas_lutas), (outro, Some([1, 2])));
             // As do Ápice não contam aqui, e um time com um ninja que ele não tem não volta.
             assert_eq!(com(&[(1, outro, &[], true)]).0, primeiro);
-            assert!(com(&[(PVP, [20, 30, 99], &[], true)]).1.minhas_lutas.is_none());
+            assert!(com(&[(FORCA_REAL, [20, 30, 99], &[], true)]).1.minhas_lutas.is_none());
         }
+    }
+
+    /// Quem só é forte pelo que gastou entra na força real e não na Ranked, e cada modo aprende com as lutas dele.
+    #[test]
+    fn a_ranked_nao_ve_o_que_ele_gastou() {
+        let ninjas: [(u32, &str, &[u32]); 7] = [
+            (10_000_101, "", &[]), (20, "A", &[6]), (30, "B", &[6]), (40, "C", &[6]), (50, "D", &[6]), (60, "E", &[6]), (70, "F", &[6]),
+        ];
+        let mut fichas = com_vida(fichas(&HABILIDADES, &ninjas, &[6]));
+        // O A é o pior pela ficha.
+        let fraco = fichas.ninjas.get_mut(&20).unwrap();
+        (fraco.ataque, fraco.ninjutsu) = ((50.0, 0.0), (50.0, 0.0));
+        let mut meus = fortes(&ninjas.map(|(id, ..)| id));
+        (meus[1].ataque, meus[1].ninjutsu, meus[1].vida) = (Some(900.0), Some(900.0), Some(9000.0));
+        let com_fichas = TimeDoRanking { fichas: fortes(&[10_000_101, 30, 40, 50]), ..topo_com([30, 40, 50], &[]).remove(0) };
+        let com = |patente: usize, time: &TimeDoRanking, lutas: &[(usize, [u32; 3], &[u32], bool)]| {
+            let conta = Conta { patente, registro: Registro::de_teste(lutas), ranking: Some(vec![time.clone(); 3]), ..conta(meus.clone()) };
+            montar(&fichas, conta, Aba::Pvp, &|| false).unwrap()
+        };
+        let tem_o_a = |montagem: &Montagem| montagem.sugestoes[0].ninjas.iter().any(|ninja| ninja.nome == "A");
+        let (real, ranked) = (com(0, &com_fichas, &[]), com(1, &com_fichas, &[]));
+        assert!(tem_o_a(&real) && !tem_o_a(&ranked), "{real:?} {ranked:?}");
+        assert_eq!((real.titulo, ranked.titulo), ("PvP · Força real", "PvP · Ranked"));
+        let (real, ranked) = (real.sugestoes[0].placar.clone().unwrap(), ranked.sugestoes[0].placar.clone().unwrap());
+        assert_eq!((real.com_os_atributos, ranked.com_os_atributos), (Some(3), None));
+        assert!(real.times.iter().all(|time| time.venceu));
+        // Sem os atributos dos outros a força real não dá para saber, e a folha avisa.
+        let sem = TimeDoRanking { fichas: Vec::new(), ..com_fichas.clone() };
+        assert!(com(0, &sem, &[]).aviso.unwrap().contains("força igual"));
+        assert!(!com(1, &sem, &[]).aviso.unwrap().contains("força igual"));
+        let montagem = com(1, &com_fichas, &[(RANKED, [20, 30, 40], &[], true), (FORCA_REAL, [50, 60, 70], &[], true)]);
+        assert!(tem_o_a(&montagem));
+        let historico = montagem.sugestoes[0].historico.clone().unwrap();
+        assert_eq!((historico.recentes, &historico.times[..]), ([1, 1], &[JaUsado { ninjas: vec!["A".into(), "B".into(), "C".into()], lutas: [1, 1] }][..]));
     }
 
     #[test]

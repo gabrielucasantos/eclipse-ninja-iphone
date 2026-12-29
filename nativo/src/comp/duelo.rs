@@ -317,6 +317,8 @@ pub(super) struct Adversarios<'a> {
     times: Vec<Adversario<'a>>,
     /// Quanto da vida vale um ponto de dano das fichas.
     dano: f64,
+    /// Decide pelos atributos de verdade dos dois lados; só se o servidor mandou os de todos.
+    pub reais: bool,
 }
 
 /// Como uma comp se sai contra todos.
@@ -344,6 +346,16 @@ impl<'a> Adversarios<'a> {
         Self::dos_times(times)
     }
 
+    /// Os mesmos times na Ranked Battle, que põe todos no mesmo nível e com a mesma vida.
+    pub fn na_ranked(fichas: &'a Fichas, ranking: &[TimeDoRanking], escala: Escala) -> Option<Self> {
+        let igual = |time: &TimeDoRanking| {
+            let mut time = Adversario::novo(fichas, time, NIVEL_NA_RANKED, escala)?;
+            time.unidades.iter_mut().for_each(|unidade| unidade.vida = VIDA_NA_RANKED);
+            Some(Adversario { reais: None, ..time })
+        };
+        Self::dos_times(ranking.iter().filter_map(igual).collect())
+    }
+
     pub fn dos_times(times: Vec<Adversario<'a>>) -> Option<Self> {
         if times.len() < ADVERSARIOS_NO_MINIMO {
             return None;
@@ -362,7 +374,7 @@ impl<'a> Adversarios<'a> {
             (soma.0 + u.ataque * passa(u.ataque, defesa) + u.ninjutsu * passa(u.ninjutsu, resistencia), soma.1 + u.ataque + u.ninjutsu)
         });
         let dano = vida / (RODADAS_ATE_CAIR * por_rodada * (passou / poder));
-        dano.is_finite().then_some(Self { times, dano })
+        dano.is_finite().then_some(Self { times, dano, reais: false })
     }
 
     pub fn quantos(&self) -> usize {
@@ -377,6 +389,15 @@ impl<'a> Adversarios<'a> {
     pub fn enfrentar_os_reais(&self, meu: &Lado) -> Option<Placar> {
         let margens = self.times.iter().map(|time| Some(duelar(meu, &time.lado(time.reais.as_ref()?), self.dano)));
         Some(Placar { margens: margens.collect::<Option<_>>()? })
+    }
+
+    /// O que decide neste modo.
+    pub fn disputar(&self, meu: &Lado) -> Placar {
+        self.reais.then(|| self.enfrentar_os_reais(meu)).flatten().unwrap_or_else(|| self.enfrentar(meu))
+    }
+
+    pub fn tem_os_reais(&self) -> bool {
+        self.times.iter().all(|time| time.reais.is_some())
     }
 
     /// Os nomes de um time, para mostrar sem dizer de quem é.
