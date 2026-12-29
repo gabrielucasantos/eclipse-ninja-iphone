@@ -63,6 +63,16 @@ impl Videos {
     fn video(&mut self, video: VideoStreamHandle) -> Result<&mut Video, Error> {
         self.videos.get_mut(video).ok_or(Error::VideoStreamIsNotRegistered)
     }
+
+    /// Solta o decodificador e a última imagem de quem está parado há mais de `PARADO`. Só roda quando algum
+    /// vídeo está ativo (registrando ou decodificando outro): um único vídeo que acaba e nunca mais toca em
+    /// nada não teria como disparar isto, já que nada mais chama o backend por ele.
+    fn limpar_parados(&mut self) {
+        for video in self.videos.values_mut().filter(|video| video.usado.elapsed() > PARADO) {
+            video.decodificador = None;
+            video.imagem = None;
+        }
+    }
 }
 
 impl VideoBackend for Videos {
@@ -73,10 +83,7 @@ impl VideoBackend for Videos {
         codec: VideoCodec,
         filtro: VideoDeblocking,
     ) -> Result<VideoStreamHandle, Error> {
-        for video in self.videos.values_mut().filter(|video| video.usado.elapsed() > PARADO) {
-            video.decodificador = None;
-            video.imagem = None;
-        }
+        self.limpar_parados();
         let mut video = Video {
             tamanho,
             codec,
@@ -128,6 +135,7 @@ impl VideoBackend for Videos {
         quadro: EncodedFrame<'_>,
         desenho: &mut dyn RenderBackend,
     ) -> Result<BitmapInfo, Error> {
+        self.limpar_parados();
         let video = self.video(video)?;
         video.usado = Instant::now();
         let pronta = video.imagem.take();
@@ -173,6 +181,10 @@ impl<T> Ordem<T> {
         self.espera.push((mostrar_em, quadro));
         self.espera.sort_by_key(|(instante, _)| *instante);
         let vencidos = self.espera.iter().filter(|(instante, _)| *instante <= agora).count();
+        if vencidos > 1 {
+            // Uma rajada venceu de uma vez (jogo travou um tempo); só o mais recente aparece, o resto é perdido.
+            tracing::warn!("Vídeo: {} quadro(s) perdido(s) na reordenação", vencidos - 1);
+        }
         self.espera.drain(..vencidos).next_back().map(|(_, quadro)| quadro)
     }
 }
@@ -298,6 +310,24 @@ pub mod h264 {
         fn CVPixelBufferGetHeight(imagem: Ref) -> usize;
     }
 
+    #[repr(C)]
+    struct VImageBuffer {
+        data: *mut c_void,
+        height: usize,
+        width: usize,
+        row_bytes: usize,
+    }
+
+    #[link(name = "Accelerate", kind = "framework")]
+    unsafe extern "C" {
+        fn vImagePermuteChannels_ARGB8888(
+            src: *const VImageBuffer,
+            dest: *const VImageBuffer,
+            permute_map: *const u8,
+            flags: u32,
+        ) -> isize;
+    }
+
     #[link(name = "VideoToolbox", kind = "framework")]
     unsafe extern "C" {
         fn VTDecompressionSessionCreate(
@@ -386,15 +416,31 @@ pub mod h264 {
             }
             let (largura, altura) = (CVPixelBufferGetWidth(imagem), CVPixelBufferGetHeight(imagem));
             let (inicio, por_linha) = (CVPixelBufferGetBaseAddress(imagem), CVPixelBufferGetBytesPerRow(imagem));
-            let mut pontos = Vec::with_capacity(largura * altura * 4);
-            if !inicio.is_null() {
-                for y in 0..altura {
-                    let linha = std::slice::from_raw_parts(inicio.add(y * por_linha), largura * 4);
-                    pontos.extend(linha.as_chunks::<4>().0.iter().flat_map(|&[b, g, r, _]| [r, g, b, 255]));
+            let tamanho = largura * altura * 4;
+            let quadro = if inicio.is_null() || tamanho == 0 {
+                None
+            } else {
+                let mut pontos = Vec::<u8>::with_capacity(tamanho);
+                let origem =
+                    VImageBuffer { data: inicio.cast_mut().cast(), height: altura, width: largura, row_bytes: por_linha };
+                let destino = VImageBuffer {
+                    data: pontos.as_mut_ptr().cast(),
+                    height: altura,
+                    width: largura,
+                    row_bytes: largura * 4,
+                };
+                // BGRA -> RGBA: troca os canais 0 e 2, mantém 1 e 3.
+                let erro = vImagePermuteChannels_ARGB8888(&origem, &destino, [2u8, 1, 0, 3].as_ptr(), 0);
+                if erro == 0 {
+                    // SAFETY: vImage escreveu os `tamanho` bytes inteiros, sem folga entre as linhas do destino.
+                    pontos.set_len(tamanho);
+                    Some(Quadro { largura: largura as u32, altura: altura as u32, pontos })
+                } else {
+                    None
                 }
-            }
+            };
             CVPixelBufferUnlockBaseAddress(imagem, SO_LEITURA);
-            (!pontos.is_empty()).then_some(Quadro { largura: largura as u32, altura: altura as u32, pontos })
+            quadro
         }
     }
 

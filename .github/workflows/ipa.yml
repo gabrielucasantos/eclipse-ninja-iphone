@@ -106,7 +106,7 @@ jobs:
       BIBLIOTECA: >-
         -dynamiclib -undefined dynamic_lookup -Wl,-all_load -Wl,-dead_strip -Wl,-S -Wl,-x
         -install_name @rpath/libnativo.dylib -Wl,-exported_symbol,_en_*
-        -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox
+        -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Accelerate
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

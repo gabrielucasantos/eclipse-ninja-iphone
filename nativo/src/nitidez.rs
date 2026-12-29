@@ -28,6 +28,8 @@ pub struct Nitidez {
     pontos: u32,
     desceu: Option<Instant>,
     espera: Duration,
+    /// Quantas descidas em sequência, sem nenhuma subida entre elas; zera quando sobe um degrau.
+    descidas_seguidas: u32,
     /// Desde quando a memória está abaixo de cada limite, e acima do de subir.
     apertada: Option<Instant>,
     acabando: Option<Instant>,
@@ -51,6 +53,7 @@ impl Nitidez {
             pontos,
             desceu: None,
             espera: PRIMEIRA_ESPERA,
+            descidas_seguidas: 0,
             apertada: None,
             acabando: None,
             folgada: None,
@@ -60,6 +63,11 @@ impl Nitidez {
     /// Altura a desenhar, em pontos reais; 0 desenha no tamanho do palco.
     pub fn pontos(&self) -> u32 {
         self.pontos
+    }
+
+    /// Quantas vezes desceu em sequência, sem nenhuma subida entre elas.
+    pub fn descidas_seguidas(&self) -> u32 {
+        self.descidas_seguidas
     }
 
     fn degrau_abaixo(&self, pontos: u32) -> u32 {
@@ -85,6 +93,7 @@ impl Nitidez {
         }
         self.pontos = abaixo;
         self.desceu = Some(agora);
+        self.descidas_seguidas += 1;
         true
     }
 
@@ -95,6 +104,7 @@ impl Nitidez {
         }
         self.pontos = self.degrau_abaixo(self.pontos);
         self.teto = self.pontos;
+        self.descidas_seguidas += 1;
         true
     }
 
@@ -110,6 +120,7 @@ impl Nitidez {
             acima = self.degrau_abaixo(acima);
         }
         self.pontos = acima;
+        self.descidas_seguidas = 0;
         true
     }
 }
@@ -201,6 +212,16 @@ mod tests {
         assert!(nitidez.atrasou());
         assert_eq!(nitidez.pontos(), 967);
         assert!(!nitidez.trocou_de_tela(4000 * MB, Instant::now()));
+    }
+
+    #[test]
+    fn conta_descidas_seguidas_e_zera_ao_subir() {
+        let (mut nitidez, inicio) = (Nitidez::nova(1290, 750), Instant::now());
+        passar(&mut nitidez, 700, inicio, 0, 6);
+        assert_eq!(nitidez.descidas_seguidas(), 2); // 1290 -> 967 -> 0
+        passar(&mut nitidez, 3500, inicio, 50, 60);
+        assert!(nitidez.trocou_de_tela(3500 * MB, inicio + segundos(132)));
+        assert_eq!(nitidez.descidas_seguidas(), 0);
     }
 
     #[test]

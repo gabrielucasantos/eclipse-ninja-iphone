@@ -908,7 +908,11 @@ impl Jogo {
     /// Passa a desenhar com os pontos que `nitidez` escolheu, e anota o porquê no relatório.
     fn mudar_nitidez(&mut self, motivo: &str) {
         let (antes, agora) = (self.tamanho.pontos, self.nitidez.pontos());
-        tracing::warn!("Nitidez: de {antes} para {agora} pontos ({motivo}, {} MB livres)", livre_agora() >> 20);
+        tracing::warn!(
+            "Nitidez: de {antes} para {agora} pontos ({motivo}, {} MB livres, {} descida(s) seguida(s))",
+            livre_agora() >> 20,
+            self.nitidez.descidas_seguidas()
+        );
         self.tamanho.pontos = agora;
         self.aplicar_tamanho();
     }
