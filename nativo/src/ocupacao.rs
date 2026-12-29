@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn mede_cada_parte() {
-        let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/ocupacao/ocupacao.abc"));
+        let player = crate::jogo::tests::jogo_com(include_bytes!("../tests/ocupacao/ocupacao.abc"));
         let mut player = player.lock().unwrap();
         // Outros testes, ao mesmo tempo, também podem ter imagens.
         assert!(heap::pixel_bytes() >= 3000 * 2000 * 4);

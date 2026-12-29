@@ -153,11 +153,6 @@ impl Armazem {
         }
     }
 
-    /// Um arquivo do próprio app, na mesma pasta.
-    pub fn ao_lado(&self, nome: &str) -> PathBuf {
-        self.pasta.join(nome)
-    }
-
     fn lugar(&self, hash: &Hash) -> PathBuf {
         let nome = hex(hash);
         self.pasta.join(&nome[..2]).join(nome)

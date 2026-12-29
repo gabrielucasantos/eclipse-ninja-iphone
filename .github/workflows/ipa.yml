@@ -122,27 +122,16 @@ jobs:
           xcrun -sdk iphoneos swiftc $LIGAR -target arm64-apple-ios16.0 \
             -L"$APP/Frameworks" -o "$APP/EclipseNinja"
           strip -x "$APP/EclipseNinja"
-          cp AppNativo/Info.plist AppNativo/AppIcon*.png AppNativo/fundo.jpg AppNativo/aviso.wav "$APP/"
+          cp AppNativo/Info.plist AppNativo/AppIcon*.png AppNativo/fundo.jpg "$APP/"
           plutil -lint "$APP/Info.plist"
           codesign --force --sign - "$APP/Frameworks/libnativo.dylib"
-          codesign --force --sign - "$APP"
+          codesign --force --sign - --entitlements AppNativo/App.entitlements "$APP"
           zip -qry EclipseNinja.ipa Payload
-          # O mesmo app para distribuir: o menu só tem Relogin, Logout e Voltar ao jogo.
-          xcrun -sdk iphoneos swiftc $LIGAR -D PUBLICO -target arm64-apple-ios16.0 \
-            -L"$APP/Frameworks" -o "$APP/EclipseNinja"
-          strip -x "$APP/EclipseNinja"
-          codesign --force --sign - "$APP"
-          zip -qry EclipseNinja-publico.ipa Payload
-          ls -l *.ipa
+          ls -l EclipseNinja.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: EclipseNinja
           path: EclipseNinja.ipa
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: EclipseNinja-publico
-          path: EclipseNinja-publico.ipa
           if-no-files-found: error
       - name: Prova no simulador
         id: prova
@@ -157,7 +146,7 @@ jobs:
           xcrun -sdk iphonesimulator swiftc $LIGAR -target arm64-apple-ios16.0-simulator \
             -L"$APP/Frameworks" -o "$APP/EclipseNinja"
           sed 's/iPhoneOS/iPhoneSimulator/' AppNativo/Info.plist > "$APP/Info.plist"
-          cp AppNativo/AppIcon*.png AppNativo/fundo.jpg AppNativo/aviso.wav "$APP/"
+          cp AppNativo/AppIcon*.png AppNativo/fundo.jpg "$APP/"
           codesign --force --sign - "$APP/Frameworks/libnativo.dylib"
           codesign --force --sign - "$APP"
           ID=$(xcrun simctl list devices available | grep -E 'iPhone' | grep -oE '[0-9A-F-]{36}' | head -1)
@@ -171,7 +160,7 @@ jobs:
           SIMCTL_CHILD_EN_PROVA=1 xcrun simctl launch "$ID" local.eclipseninja.nativo
           for i in 1 2 3 4 5 6 7 8; do sleep 6; xcrun simctl io "$ID" screenshot "prova/jogo-$i.png"; done
           DADOS=$(xcrun simctl get_app_container "$ID" local.eclipseninja.nativo data)
-          cp "$DADOS/Library/Application Support/jogo/"{registro.txt,medicao.json,relatorio-eclipse-build*.txt,video.txt,video-*.png,comp.png,comp-evoluir.png,comp-padrao.png,comp-escolha.png,painel.png,agenda.png,troca.png} prova/ || true
+          cp "$DADOS/Library/Application Support/jogo/"{registro.txt,medicao.json,relatorio-eclipse-build*.txt,video.txt,video-*.png} prova/ || true
           cp ~/Library/Logs/DiagnosticReports/EclipseNinja* prova/ || true
           xcrun simctl spawn "$ID" launchctl list | grep eclipseninja
       - uses: actions/upload-artifact@v4

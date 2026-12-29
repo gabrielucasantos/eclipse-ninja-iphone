@@ -44,7 +44,7 @@ mod tests {
 
     #[test]
     fn acha_quem_segura_cada_carregador() {
-        let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/carregadores/carregadores.abc"));
+        let player = crate::jogo::tests::jogo_com(include_bytes!("../tests/carregadores/carregadores.abc"));
         let mut player = player.lock().unwrap();
         let achado = player.loader_holders(usize::MAX, Duration::MAX);
         let jeitos: Vec<_> = achado.groups.iter().map(|jeito| (jeito.count, jeito.path.as_str())).collect();

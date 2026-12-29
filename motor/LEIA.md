@@ -61,8 +61,7 @@ Ruffle `nightly-2026-12-17` (o mesmo do site) com `memoria.patch`:
   desenhos preenchidos com uma imagem prendem a textura dela, então os parados saem antes (`ShapeSlot`);
 - `Player::remove_forgotten_listeners` tira de uma lista global do jogo os objetos que ele esqueceu lá: cada luta
   deixava um `MotionPlayer` preso no `KeyboardManager`;
-- `Player::read_list` lê números de uma lista do jogo sem mudar nada: é como o app conhece os ninjas do jogador para
-  sugerir times (`nativo/src/comp.rs`); `read_texts` lê os nomes das táticas, e `read_list_on_stage` a ajuda ninja,
+- `Player::read_list` lê números de uma lista do jogo sem mudar nada; `read_texts` lê textos, e `read_list_on_stage`, uma lista
   que só existe dentro da tela que a mostra;
 - `scale9Grid` funciona (antes era ignorado): os cantos dos balões e das janelas esticadas mantêm o tamanho
   (`display_object/nine_slice.rs`). Só imagens com contorno curvo esticam por inteiro, como antes;

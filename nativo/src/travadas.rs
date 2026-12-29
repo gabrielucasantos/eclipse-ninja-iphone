@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn acha_a_funcao_que_demora() {
-        let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/esquecidos/esquecidos.abc"));
+        let player = crate::jogo::tests::jogo_com(include_bytes!("../tests/esquecidos/esquecidos.abc"));
         let mut player = player.lock().unwrap();
         stall_sampler::begin();
         let comeco = Instant::now();

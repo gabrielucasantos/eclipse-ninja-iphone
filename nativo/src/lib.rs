@@ -2,18 +2,14 @@
 //!
 //! Todas as funções `en_…` são chamadas da thread principal, menos `en_som`, que é da thread de áudio.
 
-pub mod aplicar;
 pub mod arquivos;
 pub mod carregadores;
-pub mod comp;
 pub mod conta;
 pub mod esquecidos;
 pub mod jogo;
 pub mod nitidez;
 pub mod ocupacao;
-pub mod pedidos;
 pub mod rede;
-pub mod registro;
 pub mod travadas;
 pub mod video;
 
@@ -24,7 +20,6 @@ use ruffle_core::backend::audio::AudioMixerProxy;
 use ruffle_core::stats;
 use ruffle_render::backend::RenderBackend;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -50,25 +45,12 @@ enum Fase {
     Pronto(Box<Pronto>),
 }
 
-/// O pedido de melhor time.
-#[derive(Default)]
-enum Comp {
-    #[default]
-    Pensando,
-    /// Esperando o jogo mandar o que falta, para esta aba e esta patente.
-    Pedindo(comp::Aba, usize),
-    Falhou(String),
-    Pronto(comp::Montagem, HashMap<String, Vec<u8>>),
-}
-
 pub struct App {
     pub rede: tokio::runtime::Runtime,
     cliente: reqwest::Client,
     pub armazem: Arc<Armazem>,
     antecipado: Arc<Antecipado>,
     fase: Mutex<Fase>,
-    /// Com o número do pedido: o resultado de um antigo não vale mais.
-    comp: Mutex<(u64, Comp)>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
@@ -97,7 +79,7 @@ impl App {
             .build()
             .map_err(|e| e.to_string())?;
         let armazem = Arc::new(Armazem::novo(pasta, cliente.clone()));
-        Ok(Self { rede, cliente, armazem, antecipado: Arc::default(), fase: Mutex::new(Fase::Parado), comp: Mutex::default() })
+        Ok(Self { rede, cliente, armazem, antecipado: Arc::default(), fase: Mutex::new(Fase::Parado) })
     }
 
     pub async fn preparar(&self, sessao: Sessao, avisar: impl Fn(u64, u64)) -> Result<Pronto, String> {
@@ -293,46 +275,9 @@ pub fn abrir(desenho: Box<dyn RenderBackend>, tamanho: Tamanho) -> Result<(), St
 pub extern "C" fn en_quadro() -> *mut c_char {
     let motivo = com_jogo(|jogo| {
         jogo.quadro();
-        jogo.conexao.caiu.load(Relaxed).then(|| {
-            let troca = jogo.aplicar.as_ref().and_then(aplicar::Aplicar::interrompida);
-            [Some(jogo.conexao.motivo()), troca.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")
-        })
+        jogo.conexao.caiu.load(Relaxed).then(|| jogo.conexao.motivo().to_owned())
     });
     motivo.flatten().map_or(std::ptr::null_mut(), devolver)
-}
-
-/// Liga ou desliga o autocombate, que só age dentro de uma luta do jogador.
-#[unsafe(no_mangle)]
-pub extern "C" fn en_combate(ligar: bool) {
-    let Some((publicacao, golpes)) = com_jogo(|jogo| {
-        jogo.combate.ligar(ligar);
-        (jogo.publicacao.clone(), jogo.combate.golpes.clone())
-    }) else {
-        return;
-    };
-    if !ligar || golpes.get().is_some() {
-        return;
-    }
-    app().rede.spawn(async move {
-        let lidas: Result<_, String> = async {
-            let falta = "o jogo não publica mais as fichas";
-            let habilidades = publicacao.atender(comp::HABILIDADES, 0).await?.ok_or(falta)?;
-            let dos_ninjas = publicacao.atender(comp::DOS_NINJAS, 0).await?.ok_or(falta)?;
-            let lidas = tokio::task::spawn_blocking(move || comp::combate::Golpes::ler(&habilidades, &dos_ninjas)).await;
-            lidas.map_err(|e| e.to_string())?
-        }
-        .await;
-        match lidas {
-            Ok(lidas) => _ = golpes.set(lidas),
-            Err(e) => tracing::warn!("Autocombate: sem as fichas: {e}"),
-        }
-    });
-}
-
-/// O que o autocombate tem a dizer, uma vez só, ou nulo.
-#[unsafe(no_mangle)]
-pub extern "C" fn en_aviso() -> *mut c_char {
-    com_jogo(|jogo| jogo.combate.aviso()).flatten().map_or(std::ptr::null_mut(), devolver)
 }
 
 /// Fecha o jogo e solta a memória dele; as conexões se encerram junto.
@@ -519,154 +464,6 @@ pub extern "C" fn en_imagens_criadas() -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn en_envios() -> u64 {
     ruffle_render_wgpu::submissions() as u64
-}
-
-/// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
-/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking e 7 a raposa; a patente, de 0 Genin a 5 Sábio, só
-/// conta no Ápice. Pedir outra
-/// abandona a conta da anterior.
-#[unsafe(no_mangle)]
-pub extern "C" fn en_montar_comp(aba: i32, patente: i32) {
-    let aba = comp::Aba::nova(aba);
-    com_jogo(|jogo| jogo.pedir(aba));
-    let mut comp = app().comp.lock().unwrap();
-    *comp = (comp.0 + 1, Comp::Pedindo(aba, patente.max(0) as usize));
-}
-
-/// Faz a conta com o que o jogo já mandou.
-fn montar_comp(aba: comp::Aba, patente: usize) {
-    let app = app();
-    let pedido = {
-        let mut comp = app.comp.lock().unwrap();
-        comp.1 = Comp::Pensando;
-        comp.0
-    };
-    let Some((conta, publicacao)) = com_jogo(|jogo| (jogo.conta(aba), jogo.publicacao.clone())) else {
-        app.comp.lock().unwrap().1 = Comp::Falhou("O jogo não está aberto.".into());
-        return;
-    };
-    let conta = comp::Conta { patente, ..conta };
-    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, apice: _, patente: _, registro: _, em_luta } = &conta;
-    let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
-    tracing::warn!(
-        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; bolsa: {:?}; em luta: {em_luta}",
-        ninjas.len(),
-        formacao.len(),
-        ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
-        ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count(),
-        ranking.as_ref().map(Vec::len),
-        bolsa.as_ref().map(|bolsa| (bolsa.itens.len(), bolsa.cartas.len()))
-    );
-    app.rede.spawn(async move {
-        let resultado = async {
-            let mut arquivos = Vec::new();
-            for caminho in comp::ARQUIVOS {
-                arquivos.push(publicacao.atender(caminho, 0).await?.ok_or("O jogo não publica mais as fichas.")?);
-            }
-            let (mut origens, mut da_bolsa) = (Vec::new(), Vec::new());
-            if aba == comp::Aba::Evoluir {
-                for caminho in [comp::evoluir::ALBUM, comp::evoluir::LOJA] {
-                    origens.extend(publicacao.atender(caminho, 0).await.ok().flatten());
-                }
-                for caminho in comp::pacotes::ARQUIVOS {
-                    da_bolsa.extend(publicacao.atender(caminho, 0).await.ok().flatten());
-                }
-            }
-            // A conta demora: fora das threads da rede.
-            let conta = tokio::task::spawn_blocking(move || {
-                let mut fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
-                if let [album, loja] = &origens[..]
-                    && let Err(e) = fichas.ler_origens(album, loja)
-                {
-                    tracing::warn!("Comp: sem a origem dos ninjas: {e}");
-                }
-                if let [cartas, itens, premios, vem] = &da_bolsa[..] {
-                    let catalogo = comp::pacotes::Catalogo::ler([cartas, itens, premios, vem]);
-                    fichas.pacotes = catalogo.inspect_err(|e| tracing::warn!("Comp: sem os pacotes: {e}")).ok();
-                }
-                let desistiu = || app.comp.lock().unwrap().0 != pedido;
-                comp::montar(&fichas, conta, aba, &desistiu)
-            });
-            let montagem = conta.await.map_err(|e| e.to_string())??;
-            // Sem um desenho a tela mostra só o nome.
-            let mut imagens = HashMap::new();
-            for caminho in montagem.imagens() {
-                if !imagens.contains_key(caminho)
-                    && let Ok(Some(imagem)) = publicacao.atender(caminho, 0).await
-                {
-                    imagens.insert(caminho.to_owned(), imagem);
-                }
-            }
-            Ok((montagem, imagens))
-        };
-        let resultado: Result<_, String> = resultado.await;
-        let resultado = match resultado {
-            Ok((montagem, imagens)) => Comp::Pronto(montagem, imagens),
-            Err(e) => {
-                tracing::warn!("Comp: {e}");
-                Comp::Falhou(e)
-            }
-        };
-        let mut comp = app.comp.lock().unwrap();
-        if comp.0 == pedido {
-            comp.1 = resultado;
-        }
-    });
-}
-
-/// Em JSON: `andamento` enquanto o jogo manda o que falta, `erro`, ou `montagem` e `imagens` (os bytes de cada
-/// uma); nada enquanto a conta não termina. Os pedidos ao jogo só andam aqui. Devolver com `en_liberar`.
-#[unsafe(no_mangle)]
-pub extern "C" fn en_comp() -> *mut c_char {
-    let pedindo = if let Comp::Pedindo(aba, patente) = app().comp.lock().unwrap().1 { Some((aba, patente)) } else { None };
-    if let Some((aba, patente)) = pedindo {
-        if let Some(andamento) = com_jogo(Jogo::andar_pedidos).flatten() {
-            return devolver(serde_json::json!({ "andamento": andamento }).to_string());
-        }
-        montar_comp(aba, patente);
-    }
-    match &app().comp.lock().unwrap().1 {
-        Comp::Pensando | Comp::Pedindo(..) => std::ptr::null_mut(),
-        Comp::Falhou(erro) => devolver(serde_json::json!({ "erro": erro }).to_string()),
-        Comp::Pronto(montagem, imagens) => {
-            devolver(serde_json::json!({ "montagem": montagem, "imagens": imagens }).to_string())
-        }
-    }
-}
-
-/// Quantas das últimas lutas de PvP o jogador venceu, vezes 100, mais quantas foram.
-#[unsafe(no_mangle)]
-pub extern "C" fn en_placar() -> i32 {
-    let [venceu, lutas] = com_jogo(|jogo| jogo.anotador.registro.recentes(registro::PVP)).unwrap_or_default();
-    (venceu * 100 + lutas) as i32
-}
-
-/// Põe um time na formação do jogo; anda com os quadros e sai em `en_aplicacao`. `patente` é a do Teste do Ápice, de 0
-/// Genin a 5 Sábio, ou -1 para a formação normal.
-/// `time` são quatro `ninja:casa` separados por vírgula. `resto` é o `para_o_resto` da sugestão, para deixar tudo pronto,
-/// ou vazio para mexer só na formação.
-/// # Safety
-/// `time` e `resto` devem ser textos C válidos.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn en_aplicar(patente: i32, time: *const c_char, resto: *const c_char) {
-    let (time, resto) = unsafe { (ler(time), ler(resto)) };
-    let posto = |posto: &str| posto.split_once(':').and_then(|(id, casa)| Some((id.parse().ok()?, casa.parse().ok()?)));
-    let time = time.split(',').filter_map(posto).collect();
-    let onde = u32::try_from(patente).map_or(aplicar::Onde::Normal, aplicar::Onde::Apice);
-    com_jogo(|jogo| {
-        // Uma troca no meio não pode ser abandonada.
-        if jogo.aplicar.as_ref().is_none_or(aplicar::Aplicar::acabou) {
-            jogo.aplicar = Some(aplicar::Aplicar::novo(onde, time, aplicar::etapas(onde, &resto)));
-        }
-    });
-}
-
-/// Em JSON, `andamento`, `feito` ou `erro`, com o que dizer ao jogador; em `partes`, como foi cada uma, e em `parou`, por
-/// que não foi até o fim. Nulo se nada foi pedido.
-#[unsafe(no_mangle)]
-pub extern "C" fn en_aplicacao() -> *mut c_char {
-    let estado = com_jogo(|jogo| jogo.aplicar.as_ref().map(|aplicar| aplicar.relato().to_string()));
-    estado.flatten().map_or(std::ptr::null_mut(), devolver)
 }
 
 /// Baixa os arquivos antes de jogar: todos, ou todos menos lutas e animações de história.

@@ -1,17 +1,11 @@
 //! O jogo rodando no Ruffle: arquivos vindos do armazém do app, conexões pelo túnel, som e teclado.
 
-use crate::aplicar::{Aplicar, PAGINA_DO_APICE};
 use crate::arquivos::{ORIGEM, Publicacao};
-use crate::registro::Anotador;
-use crate::comp::combate::Combate;
-use crate::comp::pacotes::Bolsa;
-use crate::comp::{Aba, Conta, Ninja, Talentos, Tatica, TimeDoRanking, principal};
 use crate::conta::{Conexao, Sessao, tunel};
 use crate::carregadores;
 use crate::esquecidos;
 use crate::nitidez::Nitidez;
 use crate::ocupacao;
-use crate::pedidos::{Dados, Pedidos, pagina_dos_talentos, tem_os_talentos};
 use crate::travadas::{Contas, Passos, Travadas};
 use async_channel::{Receiver, Sender};
 use futures::executor::{LocalPool, LocalSpawner};
@@ -44,11 +38,9 @@ use ruffle_render::backend::RenderBackend;
 use ruffle_render::quality::StageQuality;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use url::{ParseError, Url};
 
@@ -332,28 +324,10 @@ pub struct Jogo {
     nitidez: Nitidez,
     /// Quanto o palco está maior que `tamanho`, para caber uma janela alta, ou menor, na luta.
     afastado: f64,
-    /// Os ninjas da ajuda ninja vistos nesta partida, e quando procurou por eles.
-    ajudas: Option<Vec<(u32, u32)>>,
-    ajudas_vistas: Instant,
-    /// Um por conta, para as próximas partidas.
-    arquivo_das_ajudas: PathBuf,
-    /// O que a melhor comp está pedindo ao servidor.
-    pedidos: Option<Pedidos>,
-    /// Os ninjas que vieram sem atributos na lista do jogo, pelo número de cada um na conta, e quando vieram.
-    detalhes: HashMap<u32, Dados>,
-    /// Os ninjas do Teste do Ápice e o preço de cada um em fichas.
-    apice: Option<Vec<(Ninja, u32)>>,
-    pedidos_em: Option<Instant>,
-    /// Os times do ranking, com a data do arquivo.
-    arquivo_do_ranking: PathBuf,
     pub em_luta: bool,
     /// Quando a tela de luta apareceu pela última vez, e se ela está lá agora.
     ultima_luta: Instant,
     luta_aberta: bool,
-    /// As lutas do PvP e do Teste do Ápice, uma lista por conta.
-    pub anotador: Anotador,
-    /// A formação que está sendo posta no jogo, ou como acabou a última.
-    pub aplicar: Option<Aplicar>,
     carregando: bool,
     /// Quantas limpezas de memória inteiras já foram conferidas.
     limpezas: u32,
@@ -373,7 +347,6 @@ pub struct Jogo {
     voltas: u32,
     volta: Instant,
     travadas: Travadas,
-    pub combate: Combate,
 }
 
 /// Classe das janelas do jogo, e a das que já se ajustam sozinhas ao tamanho da tela.
@@ -536,89 +509,6 @@ fn ficou_lento(passou: Duration, quadros: u32, logica: Duration, desenho: Durati
         && desenho / quadros > Duration::from_millis(15)
 }
 
-/// Onde o jogo guarda os ninjas do jogador (`ModelDef.NINJA_SELF`), e o que ler de cada um. `NinjaModel.instance`
-/// tem os mesmos, mas só existe depois de abrir a seção Ninjas.
-pub const MODELO_DOS_NINJAS: &str = "base::ApplicationData";
-pub const NINJAS_DO_JOGADOR: &str = "singleton.getModel('ninja#0')";
-pub const LISTA_DOS_NINJAS: &str = "singleton.getModel('ninja#0').list";
-/// Só os que não estão no depósito: o jogo marca neles, no primeiro bit de `status`, quem está na formação normal.
-const NINJAS_A_MAO: &str = "singleton.getModel('ninja#0').bag.list";
-/// A bolsa do jogador (`ModelDef.BAG`).
-pub const BOLSA: &str = "singleton.getModel('bag')";
-pub const DADOS_DO_NINJA: [&str; 10] = [
-    "id",
-    "level",
-    "detail.attack.value",
-    "detail.ninjutsu.value",
-    "detail.lifeMax.value",
-    "secondAwakenItemInfos.curSkillId",
-    "assistCardSkillIdAry",
-    "detail.defence.value",
-    "detail.resistance.value",
-    "detail.firstAttack",
-];
-/// Os talentos do personagem principal.
-pub const MODELO_DOS_TALENTOS: &str = "majorRole.model::TalentSkillManager";
-pub const DADOS_DOS_TALENTOS: [&str; 7] = [
-    "talentPageData.specialGroupData.skillDatas.id",
-    "talentPageData.specialGroupData.skillDatas.unlockLevel",
-    "talentPageData.normalGroupData.skillDatas.id",
-    "talentPageData.normalGroupData.skillDatas.unlockLevel",
-    "talentPageData.skillGroupDatas.skillDatas.id",
-    "talentPageData.skillGroupDatas.skillDatas.unlockLevel",
-    "beast",
-];
-
-/// As táticas do jogador; o 1 é a formação comum (`NinjaSourceType.NINJA_SOURCE_TYPE_DEFAULT`).
-pub const MODELO_DAS_TATICAS: &str = "tactic.model::TacticModel";
-pub const LISTA_DAS_TATICAS: &str = "singleton.getUniqueModel(1).list";
-pub const DADOS_DA_TATICA: [&str; 4] = ["level", "positions.type", "positions.addition", "positions.additionPercent"];
-/// As telas que mostram a ajuda ninja, e onde cada uma a guarda: assim o app vê o que mudou por elas.
-const TELAS_DA_AJUDA: [(&str, &str); 2] = [
-    ("com.tencent.morefun.naruto.plugin.majorRole.view.talent::TalentPanel", "#ninjaAidItemView.#_data.#ninjaList"),
-    ("com.tencent.morefun.naruto.plugin.ninjaAid.view::NinjiaAidView", "#aidContent.#_data.#ninjaList"),
-];
-pub const DADOS_DA_AJUDA: [&str; 3] = ["ninjaId", "unlockFlag", "skillInfo.lvl"];
-const INTERVALO_DA_AJUDA: Duration = Duration::from_secs(2);
-/// Por quanto tempo vale o que o app pediu ao servidor sobre o jogador, e sobre o ranking.
-const VALIDADE_DOS_PEDIDOS: Duration = Duration::from_secs(5 * 60);
-const VALIDADE_DO_RANKING: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Os ninjas da formação normal, sem o principal.
-pub fn formacao_normal(player: &mut Player) -> Vec<u32> {
-    na_formacao(&player.read_list(MODELO_DOS_NINJAS, NINJAS_A_MAO, &["id", "status"]).unwrap_or_default())
-}
-
-fn na_formacao(ninjas: &[Vec<Vec<f64>>]) -> Vec<u32> {
-    let numero = |dados: &[Vec<f64>], i: usize| dados[i].first().map_or(0, |valor| *valor as u32);
-    let dentro = ninjas.iter().filter(|dados| numero(dados, 1) & 1 == 1).map(|dados| numero(dados, 0));
-    dentro.filter(|id| *id > 0 && principal(*id).is_none()).collect()
-}
-
-/// Os liberados e o nível de cada um; os números vêm na ordem de `DADOS_DA_AJUDA`.
-pub fn ajudas_liberadas(lista: &[Vec<Vec<f64>>]) -> Vec<(u32, u32)> {
-    let ler = |dados: &Vec<Vec<f64>>| {
-        let numero = |i: usize| dados[i].first().copied().unwrap_or(0.0);
-        (numero(1) > 0.0).then(|| (numero(0) as u32, numero(2).max(1.0) as u32))
-    };
-    lista.iter().filter_map(ler).collect()
-}
-
-/// O que o jogo já tem da bolsa, sem pedir nada. Vazia é como se ele ainda não tivesse mandado.
-pub fn ler_a_bolsa(player: &mut Player) -> Option<Bolsa> {
-    let mut ler = |lista: &str| {
-        let lidos = player.read_list(MODELO_DOS_NINJAS, &format!("{BOLSA}.{lista}"), &["id", "num"]).unwrap_or_default();
-        let numero = |dados: &[Vec<f64>], i: usize| dados[i].first().map_or(0, |valor| *valor as u32);
-        lidos.iter().map(|dados| (numero(dados, 0), numero(dados, 1))).collect::<Vec<_>>()
-    };
-    let (itens, cartas) = (ler("#_items"), ler("#_cardItems"));
-    // Um item sem nome tiraria os outros do lugar: aí valem os nomes dos arquivos.
-    let nomes = player.read_texts(MODELO_DOS_NINJAS, &format!("{BOLSA}.#_items.name")).unwrap_or_default();
-    let nomes = if nomes.len() == itens.len() { nomes } else { vec![String::new(); itens.len()] };
-    let itens: Vec<_> = itens.into_iter().zip(nomes).map(|((id, quantos), nome)| (id, quantos, nome)).collect();
-    (!itens.is_empty()).then_some(Bolsa { itens, cartas })
-}
-
 fn esquecer_lutas(player: &mut Player) {
     player.remove_forgotten_listeners(LUTA_ESQUECIDA, ATALHOS, "removeKeyboardListener", &ATALHOS_DA_LUTA);
 }
@@ -642,9 +532,6 @@ impl Jogo {
         let tarefas = LocalPool::new();
         let teclado = Rc::new(Teclado::default());
         let conexao = Arc::new(Conexao::default());
-        let arquivo_das_ajudas = publicacao.armazem.ao_lado(&format!("ajuda-ninja-{}.json", sessao.apelido()));
-        let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("times-do-ranking-3-{}.json", sessao.apelido()));
-        let anotador = Anotador::novo(publicacao.armazem.ao_lado(&format!("lutas-{}.json", sessao.apelido())));
         let mixer = AudioMixer::new(2, crate::AMOSTRAS_POR_SEGUNDO);
         let som = mixer.proxy();
         let base = Url::parse(&format!("{}/", publicacao.base(sessao.uin))).map_err(|e| e.to_string())?;
@@ -694,107 +581,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate: Combate::default() }, som))
-    }
-
-    /// O que o jogo já recebeu do servidor sobre o jogador, para esta aba. Vazio antes de entrar no mundo.
-    pub fn conta(&mut self, aba: Aba) -> Conta {
-        self.guardar_ajudas();
-        let mut player = self.player.lock().unwrap();
-        let mut lista = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &DADOS_DO_NINJA).unwrap_or_default();
-        let numeros = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &["sequence", "detail.attack.value"]);
-        for (dados, numero) in lista.iter_mut().zip(numeros.unwrap_or_default()) {
-            let valor = |i: usize| numero[i].first().copied().unwrap_or(0.0);
-            if valor(1) <= 0.0
-                && let Some(detalhes) = self.detalhes.get(&(valor(0) as u32))
-            {
-                dados.clone_from(detalhes);
-            }
-        }
-        let ninjas: Vec<_> = lista.iter().filter_map(|dados| Ninja::do_jogo(dados)).collect();
-        let formacao = formacao_normal(&mut player);
-        let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
-        let do_apice = aba == Aba::Apice && tem_os_talentos(&mut player, PAGINA_DO_APICE);
-        let pagina = if do_apice { PAGINA_DO_APICE } else { pagina_dos_talentos(&mut player) };
-        let talentos = player.read_list(MODELO_DOS_TALENTOS, &format!("instance.talentDict.{pagina}"), &DADOS_DOS_TALENTOS);
-        let talentos = talentos.and_then(|lidos| lidos.into_iter().next()).and_then(|dados| Talentos::do_jogo(&dados, nivel));
-        let taticas = player.read_list(MODELO_DAS_TATICAS, LISTA_DAS_TATICAS, &DADOS_DA_TATICA);
-        let nomes = player.read_texts(MODELO_DAS_TATICAS, &format!("{LISTA_DAS_TATICAS}.name"));
-        // Antes de o servidor mandar, a lista existe vazia.
-        let taticas = taticas.zip(nomes).filter(|(dados, nomes)| !dados.is_empty() && dados.len() == nomes.len());
-        let taticas = taticas.map(|(dados, nomes)| {
-            nomes.into_iter().zip(&dados).filter_map(|(nome, dados)| Tatica::do_jogo(nome, dados)).collect()
-        });
-        let bolsa = ler_a_bolsa(&mut player);
-        self.anotador.esquecer_as_passadas(&mut player);
-        drop(player);
-        let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
-        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), bolsa, apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }
-    }
-
-    /// Começa a pedir ao servidor o que falta para a melhor comp. Continua em `andar_pedidos`.
-    pub fn pedir(&mut self, aba: Aba) {
-        let vale = self.pedidos_em.is_some_and(|quando| quando.elapsed() < VALIDADE_DOS_PEDIDOS);
-        self.pedidos = Some(Pedidos::novo(!vale, aba == Aba::Evoluir, aba.com_ranking() && self.ranking_guardado().is_none(), aba == Aba::Apice));
-    }
-
-    /// Nada quando os pedidos acabaram; antes, o que está fazendo. No meio de uma luta não pede nada.
-    pub fn andar_pedidos(&mut self) -> Option<String> {
-        let mut pedidos = self.pedidos.take().filter(|_| !self.em_luta)?;
-        let acabou = pedidos.andar(&mut self.player.lock().unwrap(), Instant::now());
-        if !acabou {
-            let andamento = pedidos.andamento();
-            self.pedidos = Some(pedidos);
-            return Some(andamento);
-        }
-        self.detalhes.extend(std::mem::take(&mut pedidos.detalhes));
-        if let Some(ajudas) = pedidos.ajudas.take() {
-            self.trocar_ajudas(ajudas);
-        }
-        self.apice = pedidos.apice.take().or(self.apice.take());
-        if pedidos.completo {
-            self.pedidos_em = Some(Instant::now());
-        }
-        if let Some(times) = pedidos.times()
-            && let Err(e) = std::fs::write(&self.arquivo_do_ranking, serde_json::json!(times).to_string())
-        {
-            tracing::error!("Não guardou o ranking: {e}");
-        }
-        None
-    }
-
-    fn ranking_guardado(&self) -> Option<Vec<TimeDoRanking>> {
-        let data = std::fs::metadata(&self.arquivo_do_ranking).ok()?.modified().ok()?;
-        let vale = SystemTime::now().duration_since(data).is_ok_and(|idade| idade < VALIDADE_DO_RANKING);
-        serde_json::from_slice(&std::fs::read(&self.arquivo_do_ranking).ok().filter(|_| vale)?).ok()
-    }
-
-    /// Se uma tela mostra a ajuda ninja agora, guarda a lista: vale até nas próximas vezes que o app abrir.
-    fn guardar_ajudas(&mut self) {
-        self.ajudas_vistas = Instant::now();
-        let mut player = self.player.lock().unwrap();
-        let mut telas = TELAS_DA_AJUDA.iter();
-        let lista = telas.find_map(|(classe, lista)| {
-            player.read_list_on_stage(classe, lista, &DADOS_DA_AJUDA).filter(|lista| !lista.is_empty())
-        });
-        drop(player);
-        if let Some(lista) = lista {
-            self.trocar_ajudas(ajudas_liberadas(&lista));
-        }
-    }
-
-    fn trocar_ajudas(&mut self, ajudas: Vec<(u32, u32)>) {
-        if self.ajudas.as_ref() != Some(&ajudas) {
-            let texto = serde_json::json!(ajudas).to_string();
-            if let Err(e) = std::fs::write(&self.arquivo_das_ajudas, texto) {
-                tracing::error!("Não guardou a ajuda ninja: {e}");
-            }
-            self.ajudas = Some(ajudas);
-        }
-    }
-
-    fn ajudas_guardadas(&self) -> Option<Vec<(u32, u32)>> {
-        serde_json::from_slice(&std::fs::read(&self.arquivo_das_ajudas).ok()?).ok()
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default() }, som))
     }
 
     pub fn quadro(&mut self) {
@@ -821,20 +608,6 @@ impl Jogo {
         }
         if !self.de_fundo && ver_janelas {
             self.enquadrar();
-            if self.luta_aberta {
-                self.anotador.olhar(&mut self.player.lock().unwrap());
-            }
-            if self.ajudas_vistas.elapsed() >= INTERVALO_DA_AJUDA {
-                self.guardar_ajudas();
-            }
-        }
-        // Em segundo plano há só um quadro por segundo.
-        if ver_janelas || self.de_fundo {
-            self.combate.andar(&mut self.player.lock().unwrap(), agora);
-            // Neste ritmo de propósito: mais rápido o servidor poderia estranhar.
-            if let Some(aplicar) = &mut self.aplicar {
-                aplicar.andar(&mut self.player.lock().unwrap(), self.em_luta || self.luta_aberta, agora);
-            }
         }
         if ver_janelas {
             self.soltar_esquecidos();
@@ -949,8 +722,6 @@ impl Jogo {
         let aberta = player.is_on_stage(LUTA);
         if aberta {
             self.ultima_luta = Instant::now();
-        } else if self.luta_aberta {
-            self.anotador.fechou(&mut player);
         }
         let entre_lutas = self.em_luta
             && !aberta
@@ -1132,15 +903,27 @@ fn tecla(player: &mut Player, physical_key: PhysicalKey, nome: NamedKey, code: T
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use ruffle_core::tag_utils::SwfMovieData;
+    use super::swf::{DoAbc2, DoAbc2Flag, FileAttributes, Header, SymbolClassLink, Tag};
 
-    #[test]
-    fn sabe_quem_esta_na_formacao() {
-        let ninja = |id: f64, marcas: f64| vec![vec![id], vec![marcas]];
-        // O segundo bit é outra formação; o principal não conta, e um ninja pode vir sem as marcas.
-        let a_mao = [ninja(10_000_101.0, 1.0), ninja(20.0, 1.0), ninja(30.0, 3.0), ninja(40.0, 2.0), vec![vec![50.0], vec![]]];
-        assert_eq!(na_formacao(&a_mao), [20, 30]);
+    pub fn jogo_com(codigo: &[u8]) -> Arc<Mutex<Player>> {
+        let codigo = DoAbc2 { flags: DoAbc2Flag::empty(), name: "".into(), data: codigo };
+        let partes = [
+            Tag::FileAttributes(FileAttributes::IS_ACTION_SCRIPT_3),
+            Tag::DoAbc2(codigo),
+            Tag::SymbolClass(vec![SymbolClassLink { id: 0, class_name: "Principal".into() }]),
+            Tag::ShowFrame,
+        ];
+        let mut swf = Vec::new();
+        swf::write_swf(&Header::default_with_swf_version(20), &partes, &mut swf).unwrap();
+        let filme = SwfMovieData::from_data(&swf, "file:///teste.swf".into(), None, None).unwrap();
+        let player = PlayerBuilder::new().with_movie(filme).with_autoplay(true).build();
+        for _ in 0..3 {
+            player.lock().unwrap().run_frame();
+        }
+        player
     }
 
     #[test]
@@ -1175,13 +958,6 @@ mod tests {
         teclado.cursor_saiu(depois(23));
         teclado.cursor_entrou(depois(23));
         assert!(!teclado.aberto.get());
-    }
-
-    #[test]
-    fn so_conta_a_ajuda_ninja_liberada() {
-        let ninja = |id: f64, liberado: f64, nivel: &[f64]| vec![vec![id], vec![liberado], nivel.to_vec()];
-        let lista = [ninja(1.0, 1.0, &[3.0]), ninja(2.0, 0.0, &[]), ninja(3.0, 1.0, &[])];
-        assert_eq!(ajudas_liberadas(&lista), [(1, 3), (3, 1)]);
     }
 
     #[test]
