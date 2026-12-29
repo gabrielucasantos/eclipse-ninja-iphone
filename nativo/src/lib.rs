@@ -296,7 +296,7 @@ pub extern "C" fn en_quadro() -> *mut c_char {
         jogo.quadro();
         jogo.conexao.caiu.load(Relaxed).then(|| {
             let troca = jogo.aplicar.as_ref().and_then(aplicar::Aplicar::interrompida);
-            [Some(jogo.conexao.motivo()), troca].into_iter().flatten().collect::<Vec<_>>().join(" ")
+            [Some(jogo.conexao.motivo()), troca.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")
         })
     });
     motivo.flatten().map_or(std::ptr::null_mut(), devolver)
@@ -501,7 +501,7 @@ pub extern "C" fn en_envios() -> u64 {
 }
 
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
-/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice e 6 o padrão do ranking; a patente, de 0 Genin a 5 Sábio, só conta no Ápice. Pedir outra
+/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking e 7 a raposa; a patente, de 0 Genin a 5 Sábio, só conta no Ápice. Pedir outra
 /// abandona a conta da anterior.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_montar_comp(aba: i32, patente: i32) {
@@ -519,7 +519,7 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
         comp.1 = Comp::Pensando;
         comp.0
     };
-    let Some((conta, publicacao)) = com_jogo(|jogo| (jogo.conta(), jogo.publicacao.clone())) else {
+    let Some((conta, publicacao)) = com_jogo(|jogo| (jogo.conta(aba), jogo.publicacao.clone())) else {
         app.comp.lock().unwrap().1 = Comp::Falhou("O jogo não está aberto.".into());
         return;
     };
@@ -614,19 +614,20 @@ pub extern "C" fn en_comp() -> *mut c_char {
 
 /// Põe um time na formação do jogo; anda com os quadros e sai em `en_aplicacao`. `patente` é a do Teste do Ápice, de 0
 /// Genin a 5 Sábio, ou -1 para a formação normal.
-/// `time` são quatro `ninja:casa` separados por vírgula.
+/// `time` são quatro `ninja:casa` separados por vírgula. `resto` é o `para_o_resto` da sugestão, para deixar tudo pronto,
+/// ou vazio para mexer só na formação.
 /// # Safety
-/// `time` deve ser um texto C válido.
+/// `time` e `resto` devem ser textos C válidos.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn en_aplicar(patente: i32, time: *const c_char) {
-    let time = unsafe { ler(time) };
+pub unsafe extern "C" fn en_aplicar(patente: i32, time: *const c_char, resto: *const c_char) {
+    let (time, resto) = unsafe { (ler(time), ler(resto)) };
     let posto = |posto: &str| posto.split_once(':').and_then(|(id, casa)| Some((id.parse().ok()?, casa.parse().ok()?)));
     let time = time.split(',').filter_map(posto).collect();
     let onde = u32::try_from(patente).map_or(aplicar::Onde::Normal, aplicar::Onde::Apice);
     com_jogo(|jogo| {
         // Uma troca no meio não pode ser abandonada.
         if jogo.aplicar.as_ref().is_none_or(aplicar::Aplicar::acabou) {
-            jogo.aplicar = Some(aplicar::Aplicar::novo(onde, time));
+            jogo.aplicar = Some(aplicar::Aplicar::novo(onde, time, aplicar::etapas(onde, &resto)));
         }
     });
 }

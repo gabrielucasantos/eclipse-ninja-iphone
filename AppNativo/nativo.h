@@ -36,11 +36,12 @@ Numeros en_numeros(void);
 uint64_t en_pico_das_temporarias(void);
 uint64_t en_imagens_criadas(void);
 uint64_t en_envios(void);
-// 0 Força, 1 Coração, 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 padrão do ranking; a patente só conta no Ápice.
+// 0 Força, 1 Coração, 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 padrão do ranking, 7 raposa; a patente só conta no Ápice.
 void en_montar_comp(int32_t aba, int32_t patente);
 char *en_comp(void);
-// Quatro "ninja:casa" separados por vírgula; patente -1 é a formação normal. O andamento sai em en_aplicacao.
-void en_aplicar(int32_t patente, const char *time);
+// Quatro "ninja:casa" separados por vírgula; patente -1 é a formação normal. Resto é o para_o_resto da sugestão,
+// para deixar tudo pronto, ou vazio para mexer só na formação. O andamento sai em en_aplicacao.
+void en_aplicar(int32_t patente, const char *time, const char *resto);
 char *en_aplicacao(void);
 void en_baixar(bool tudo);
 void en_reparar(void);

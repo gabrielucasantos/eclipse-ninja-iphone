@@ -5042,7 +5042,7 @@ index 432b31c3..57573746 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..b415c3c1 100644
+index 2ff44500..b895c5b8 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -1,3 +1,8 @@
@@ -5133,7 +5133,7 @@ index 2ff44500..b415c3c1 100644
                  avm1,
                  avm2,
                  external_interface,
-@@ -2422,11 +2447,535 @@ impl Player {
+@@ -2422,11 +2447,539 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -5535,6 +5535,10 @@ index 2ff44500..b415c3c1 100644
 +                .find(|domain| domain.has_definition(name))?;
 +            let mut activation = Avm2Activation::from_domain(context, domain);
 +            let class = domain.get_defined_value(&mut activation, name);
++            // A class is null until the script that defines it has run without errors.
++            if matches!(class, Ok(Avm2Value::Null | Avm2Value::Undefined)) {
++                return None;
++            }
 +            match class.and_then(|class| read(&mut activation, class)) {
 +                Ok(read) => Some(read),
 +                Err(e) => {
@@ -5670,7 +5674,7 @@ index 2ff44500..b415c3c1 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -2459,14 +3008,17 @@ impl Player {
+@@ -2459,14 +3012,17 @@ impl Player {
      /// Update all AVM-based timers (such as created via setInterval).
      /// Returns the approximate amount of time until the next timer tick.
      pub fn update_timers(&mut self, dt: FloatDuration) {
@@ -5692,7 +5696,7 @@ index 2ff44500..b415c3c1 100644
          })
      }
  
-@@ -3127,6 +3679,18 @@ impl PlayerBuilder {
+@@ -3127,6 +3683,18 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -5711,7 +5715,7 @@ index 2ff44500..b415c3c1 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3379,3 +3943,1022 @@ mod frame_pacing_tests {
+@@ -3379,3 +3947,1022 @@ mod frame_pacing_tests {
          );
      }
  }
@@ -7051,13 +7055,13 @@ index 00000000..14f80ab9
 +}
 diff --git a/core/src/player/held_objects.rs b/core/src/player/held_objects.rs
 new file mode 100644
-index 00000000..e42921ab
+index 00000000..4b7570fd
 --- /dev/null
 +++ b/core/src/player/held_objects.rs
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,185 @@
 +//! Creating objects of the content from outside, to ask it for something and read the answer later.
 +
-+use super::{Player, read_items};
++use super::{Player, follow_path, read_items};
 +use crate::avm2::{
 +    Activation as Avm2Activation, ArrayObject, ArrayStorage, Error, FunctionArgs,
 +    Object as Avm2Object, Value as Avm2Value,
@@ -7065,22 +7069,26 @@ index 00000000..e42921ab
 +use crate::string::AvmString;
 +use gc_arena::{DynamicRoot, Gc, Rootable};
 +
-+/// An object that [`Player::create_and_call`] made. It isn't collected while this exists.
++/// An object that [`Player::create`] or [`Player::create_and_call`] made. It isn't collected while this exists.
 +#[derive(Clone)]
 +pub struct HeldObject(DynamicRoot<Rootable![Avm2Object<'_>]>);
 +
-+/// What to pass to the constructor of an object.
-+#[derive(Clone, Copy, Debug)]
++/// What to pass to the content.
++#[derive(Clone, Copy)]
 +pub enum Argument<'a> {
++    Null,
 +    Number(f64),
 +    Bool(bool),
 +    Text(&'a str),
 +    Numbers(&'a [f64]),
++    Held(&'a HeldObject),
++    List(&'a [Argument<'a>]),
 +}
 +
 +impl Argument<'_> {
 +    fn to_value<'gc>(self, activation: &mut Avm2Activation<'_, 'gc>) -> Avm2Value<'gc> {
 +        match self {
++            Self::Null => Avm2Value::Null,
 +            Self::Number(number) => number.into(),
 +            Self::Bool(bool) => bool.into(),
 +            Self::Text(text) => AvmString::new_utf8(activation.gc(), text).into(),
@@ -7091,7 +7099,37 @@ index 00000000..e42921ab
 +                    .collect();
 +                ArrayObject::from_storage(activation.context, storage).into()
 +            }
++            Self::Held(object) => object.fetch(activation).into(),
++            Self::List(list) => {
++                let storage: ArrayStorage<'gc> = to_values(list, activation).into_iter().collect();
++                ArrayObject::from_storage(activation.context, storage).into()
++            }
 +        }
++    }
++}
++
++fn to_values<'gc>(
++    arguments: &[Argument<'_>],
++    activation: &mut Avm2Activation<'_, 'gc>,
++) -> Vec<Avm2Value<'gc>> {
++    let arguments = arguments.iter();
++    arguments
++        .map(|argument| argument.to_value(activation))
++        .collect()
++}
++
++impl HeldObject {
++    fn fetch<'gc>(&self, activation: &mut Avm2Activation<'_, 'gc>) -> Avm2Object<'gc> {
++        *activation.context.dynamic_root.fetch(&self.0)
++    }
++
++    fn stash<'gc>(
++        value: Avm2Value<'gc>,
++        activation: &mut Avm2Activation<'_, 'gc>,
++    ) -> Option<Self> {
++        let context = &activation.context;
++        let object = Gc::new(context.gc(), value.as_object()?);
++        Some(Self(context.dynamic_root.stash(context.gc(), object)))
 +    }
 +}
 +
@@ -7105,23 +7143,59 @@ index 00000000..e42921ab
 +        method: &str,
 +    ) -> Option<HeldObject> {
 +        self.read_from_class(class_name, |activation, class| {
-+            let arguments: Vec<_> = arguments
-+                .iter()
-+                .map(|argument| argument.to_value(activation))
-+                .collect();
++            let arguments = to_values(arguments, activation);
 +            let made = class.construct(activation, FunctionArgs::from_slice(&arguments))?;
 +            let method = AvmString::new_utf8(activation.gc(), method);
 +            made.call_public_property(method, FunctionArgs::empty(), activation)?;
-+            let Some(object) = made.as_object() else {
-+                return Ok(None);
-+            };
-+            let context = &activation.context;
-+            let object = Gc::new(context.gc(), object);
-+            Ok(Some(HeldObject(
-+                context.dynamic_root.stash(context.gc(), object),
-+            )))
++            Ok(HeldObject::stash(made, activation))
 +        })
 +        .flatten()
++    }
++
++    /// Makes an object of the class `class_name` with these public `properties`, and keeps it.
++    /// Returns nothing if the content hasn't loaded that class, or if it threw an error.
++    pub fn create(
++        &mut self,
++        class_name: &str,
++        arguments: &[Argument<'_>],
++        properties: &[(&str, Argument<'_>)],
++    ) -> Option<HeldObject> {
++        self.read_from_class(class_name, |activation, class| {
++            let arguments = to_values(arguments, activation);
++            let made = class.construct(activation, FunctionArgs::from_slice(&arguments))?;
++            for (name, value) in properties {
++                let name = AvmString::new_utf8(activation.gc(), *name);
++                let value = value.to_value(activation);
++                made.set_public_property(name, value, activation)?;
++            }
++            Ok(HeldObject::stash(made, activation))
++        })
++        .flatten()
++    }
++
++    /// Calls the public `method` of what is at the end of `path`, which starts at the class
++    /// `class_name` as in [`Player::read_list`]. Returns whether it ran without errors.
++    pub fn call_at(
++        &mut self,
++        class_name: &str,
++        path: &str,
++        method: &str,
++        arguments: &[Argument<'_>],
++    ) -> bool {
++        self.read_from_class(class_name, |activation, class| {
++            let Some(target) = follow_path(activation, class, path)?.first().copied() else {
++                return Ok(false);
++            };
++            let method = AvmString::new_utf8(activation.gc(), method);
++            let arguments = to_values(arguments, activation);
++            target.call_public_property(
++                method,
++                FunctionArgs::from_slice(&arguments),
++                activation,
++            )?;
++            Ok(true)
++        })
++        .unwrap_or(false)
 +    }
 +
 +    /// Like [`Player::read_list`], but starts at `object`.
@@ -7131,14 +7205,37 @@ index 00000000..e42921ab
 +        list: &str,
 +        fields: &[&str],
 +    ) -> Option<Vec<Vec<Vec<f64>>>> {
++        self.read_from_held(object, |activation, object| {
++            read_items(activation, object, list, fields)
++        })
++    }
++
++    /// Like [`Player::read_texts`], but starts at `object`.
++    pub fn read_held_texts(&mut self, object: &HeldObject, path: &str) -> Option<Vec<String>> {
++        self.read_from_held(object, |activation, object| {
++            let values = follow_path(activation, object, path)?;
++            let texts = values.iter().map(|value| {
++                let text = value.coerce_to_string(activation)?;
++                Ok(text.to_utf8_lossy().into_owned())
++            });
++            texts.collect()
++        })
++    }
++
++    fn read_from_held<T>(
++        &mut self,
++        object: &HeldObject,
++        read: impl for<'gc> FnOnce(
++            &mut Avm2Activation<'_, 'gc>,
++            Avm2Value<'gc>,
++        ) -> Result<T, Error<'gc>>,
++    ) -> Option<T> {
 +        self.mutate_with_update_context(|context| {
-+            let object = *context.dynamic_root.fetch(&object.0);
 +            let domain = context.avm2.stage_domain();
 +            let mut activation = Avm2Activation::from_domain(context, domain);
-+            let read: Result<_, Error<'_>> =
-+                read_items(&mut activation, object.into(), list, fields);
-+            match read {
-+                Ok(items) => Some(items),
++            let object = object.fetch(&mut activation);
++            match read(&mut activation, object.into()) {
++                Ok(read) => Some(read),
 +                Err(e) => {
 +                    tracing::error!("Couldn't read a held object: {e:?}");
 +                    None

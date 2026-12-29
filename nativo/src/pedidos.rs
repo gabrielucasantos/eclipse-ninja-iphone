@@ -1,6 +1,7 @@
 //! Pede ao servidor, com os comandos do próprio jogo, o que a melhor comp precisa e o jogo só carregaria ao
 //! abrir as telas dele. São só consultas, uma de cada vez.
 
+use crate::aplicar::PAGINA_DO_APICE;
 use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, Ninja, TimeDoRanking, principal};
 use crate::jogo::{
     BOLSA, DADOS_DA_AJUDA, DADOS_DO_NINJA, LISTA_DAS_TATICAS, LISTA_DOS_NINJAS, MODELO_DAS_TATICAS, MODELO_DOS_NINJAS,
@@ -54,6 +55,8 @@ enum Passo {
     Detalhes(Vec<f64>),
     Taticas,
     Talentos,
+    /// Os do Teste do Ápice, que tem uma página só dele.
+    TalentosDoApice,
     Ajuda,
     /// Os pacotes e os fragmentos, para a aba Evoluir.
     Bolsa,
@@ -109,6 +112,7 @@ impl Pedidos {
         }
         if do_apice {
             fila.push_front(Passo::Apice);
+            fila.push_back(Passo::TalentosDoApice);
         }
         Self {
             fila,
@@ -132,7 +136,7 @@ impl Pedidos {
             Some(passo) if passo.do_ranking() => "Vendo os times do ranking…",
             Some(Passo::Bolsa) => "Vendo os pacotes da sua bolsa…",
             Some(Passo::Apice) => "Vendo os ninjas do Teste do Ápice…",
-            Some(Passo::Taticas | Passo::Talentos | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
+            Some(Passo::Taticas | Passo::Talentos | Passo::TalentosDoApice | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
             _ => "Pedindo seus ninjas ao jogo…",
         };
         texto.to_owned()
@@ -220,10 +224,13 @@ impl Pedidos {
                 pedir(player, "tactic.command::TacticQueryCommand", &[numero(1.0)])
             }
             // O próprio jogo decide se os que ele tem ainda valem.
-            Passo::Talentos => match player.read_list(MODELO_DOS_TALENTOS, "instance.getTalentAndListen(1,null,true)", &[]) {
-                Some(_) => Inicio::Pediu(None),
-                None => Inicio::Falhou,
-            },
+            Passo::Talentos | Passo::TalentosDoApice => {
+                let origem = if *passo == Passo::Talentos { 1.0 } else { DO_APICE };
+                match player.read_list(MODELO_DOS_TALENTOS, &format!("instance.getTalentAndListen({origem},null,true)"), &[]) {
+                    Some(_) => Inicio::Pediu(None),
+                    None => Inicio::Falhou,
+                }
+            }
             Passo::Ajuda if self.abaixo(NIVEL_DA_AJUDA) => Inicio::Pulou,
             Passo::Ajuda => pedir(player, "ninjaAid.commands::QueryNinjaAidCommand", &[numero(1.0)]),
             // Sem a bolsa, ler os itens faz o próprio jogo pedir ao servidor.
@@ -251,7 +258,11 @@ impl Pedidos {
     /// Nada enquanto a resposta não chega; depois, se deu certo.
     fn respondeu(&self, player: &mut Player, atual: &Atual) -> Option<bool> {
         match (&atual.passo, &atual.pedido) {
-            (Passo::Talentos, _) => tem_os_talentos(player).then_some(true),
+            (Passo::Talentos, _) => {
+                let pagina = pagina_dos_talentos(player);
+                tem_os_talentos(player, pagina).then_some(true)
+            }
+            (Passo::TalentosDoApice, _) => tem_os_talentos(player, PAGINA_DO_APICE).then_some(true),
             (Passo::Bolsa, _) => tem_a_bolsa(player).then_some(true),
             (Passo::PluginDoRanking, _) => tem_o_plugin(player).then_some(true),
             (_, Some(pedido)) => {
@@ -319,7 +330,7 @@ impl Pedidos {
                 }
                 self.apice = (!todos.is_empty()).then_some(todos);
             }
-            Passo::Taticas | Passo::Talentos | Passo::Bolsa | Passo::PluginDoRanking => {}
+            Passo::Taticas | Passo::Talentos | Passo::TalentosDoApice | Passo::Bolsa | Passo::PluginDoRanking => {}
         }
     }
 
@@ -355,9 +366,13 @@ fn no_mundo(player: &mut Player) -> bool {
     player.read_list(MODELO_DOS_NINJAS, NINJAS_DO_JOGADOR, &[]).is_some_and(|lidos| !lidos.is_empty())
 }
 
-fn tem_os_talentos(player: &mut Player) -> bool {
+/// Cada página guarda uma escolha de talentos; esta é a que vale fora dos outros modos.
+pub fn pagina_dos_talentos(player: &mut Player) -> f64 {
     let pagina = player.read_list(MODELO_DOS_TALENTOS, "instance", &["currentTalentPage"]);
-    let pagina = pagina.and_then(|lidos| lidos.first()?[0].first().copied()).unwrap_or(0.0).max(0.0);
+    pagina.and_then(|lidos| lidos.first()?[0].first().copied()).unwrap_or(0.0).max(0.0)
+}
+
+pub fn tem_os_talentos(player: &mut Player, pagina: f64) -> bool {
     let lista = format!("instance.talentDict.{pagina}.talentPageData.specialGroupData.skillDatas");
     player.read_list(MODELO_DOS_TALENTOS, &lista, &[]).is_some_and(|talentos| !talentos.is_empty())
 }
@@ -545,6 +560,15 @@ pub mod tests {
         assert!(pedidos.completo && pedidos.ajudas.is_none() && pedidos.detalhes.len() == 25);
         tudo(&mut Pedidos::novo(true, false, false, false), &mut player, RAPIDO);
         assert!(chamar(&mut player, "registro(0)").ends_with("detalhes:5 talentos ninjas:1:true detalhes:20 detalhes:5"));
+    }
+
+    #[test]
+    fn no_apice_pede_tambem_os_talentos_de_la() {
+        let player = jogo();
+        let mut player = player.lock().unwrap();
+        assert!(!tem_os_talentos(&mut player, PAGINA_DO_APICE));
+        tudo(&mut Pedidos::novo(false, false, false, true), &mut player, RAPIDO);
+        assert!(tem_os_talentos(&mut player, PAGINA_DO_APICE) && !tem_os_talentos(&mut player, 0.0));
     }
 
     #[test]

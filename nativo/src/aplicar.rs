@@ -1,12 +1,22 @@
 //! Põe no jogo a formação que a melhor comp sugere, com o mesmo comando de quando se arrasta um ninja: um de cada
-//! vez, conferindo a resposta. Se o jogo recusar algum no meio, devolve os que estavam.
-//!
-//! Talentos, invocação e tática continuam na mão do jogador.
+//! vez, conferindo a resposta. Se o jogo recusar algum no meio, devolve os que estavam. Depois, se o jogador quiser,
+//! deixa o resto pronto, uma etapa de cada vez: um problema em uma não desfaz a formação nem para as outras.
+
+mod ajuda;
+mod encaixe;
+mod equipamentos;
+mod links;
+mod mensagem;
+mod talentos;
+mod tatica;
+mod tesouros;
 
 use crate::comp::{TAMANHO_DO_TIME, principal, vez_da_casa};
 use ruffle_core::{Argument, HeldObject, Player};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+use talentos::Troca;
 
 /// O próprio jogo desiste em 15 segundos.
 const PRAZO: Duration = Duration::from_secs(20);
@@ -26,6 +36,9 @@ const VER_NINJAS: &str = "ninja.command::RequestFormationTroopCommand";
 /// por patente, de Genin a Sábio, só com o limite de fichas. Em outros o principal não pode entrar, ou só entra gente da Folha.
 const TEMA: (&str, &str) = ("base::ApplicationData", "singleton.getModel('arena.IArena').arena_theme_info");
 const TEMAS: std::ops::RangeInclusive<f64> = 101.0..=106.0;
+
+/// `TalentSkillTypeDef.THEME_SEASON`: o Teste do Ápice tem talentos só dele.
+pub const PAGINA_DO_APICE: f64 = 19.0;
 
 /// Qual formação mexer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +62,60 @@ impl Onde {
 
 /// O número do ninja na conta e a casa dele, de 0 a 8.
 type Posto = (u32, u32);
+
+/// Um ninja do time: o número na conta e o da ficha.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vez {
+    pub quem: u32,
+    pub id: u32,
+    /// Os da mesma série são o mesmo personagem; 0 é nenhuma.
+    pub serie: Option<u32>,
+}
+
+/// O que vem depois da formação.
+pub trait Etapa {
+    /// Com o artigo: "os talentos".
+    fn nome(&self) -> &'static str;
+    /// Nada enquanto não acaba; depois, o que dizer. O texto completa uma frase. A `ordem` é a de ação.
+    fn andar(&mut self, player: &mut Player, agora: Instant, ordem: &[Vez]) -> Option<Result<String, String>>;
+    /// Se já pode ter mudado algo que ainda não foi conferido.
+    fn no_ar(&self) -> bool;
+    /// Desfaz o que preparou para trocar mensagens. Chamada quando acaba e quando é abandonada.
+    fn largar(&mut self, _: &mut Player) {}
+}
+
+/// O que fazer depois da formação, pelo `para_o_resto` da sugestão: os talentos, a invocação, a tática e a ajuda ninja,
+/// separados por ponto e vírgula. Vazio não mexe em mais nada.
+pub fn etapas(onde: Onde, resto: &str) -> Vec<Box<dyn Etapa>> {
+    if resto.is_empty() {
+        return Vec::new();
+    }
+    let mut partes = resto.split(';');
+    let mut parte = || partes.next().unwrap_or_default();
+    let (talentos, invocacao, nome, qual) = (parte(), parte(), parte(), parte());
+    let talentos: Vec<u32> = talentos.split(',').filter_map(|id| id.parse().ok()).collect();
+    let mut etapas: Vec<Box<dyn Etapa>> = Vec::new();
+    if !talentos.is_empty() {
+        etapas.push(Box::new(Troca::nova(onde, talentos, invocacao.parse().ok())));
+    }
+    // No Teste do Ápice não há tática nem ajuda, todos têm os mesmos atributos e os ninjas são emprestados. Ele tem um
+    // conjunto de tesouros só dele, mas ainda não se sabe se vale e se não mexe nos outros.
+    if onde == Onde::Normal {
+        if !nome.is_empty() {
+            etapas.push(Box::new(tatica::Tatica::nova(nome.to_owned())));
+        }
+        if let Ok(qual) = qual.parse() {
+            etapas.push(Box::new(ajuda::Ajuda::nova(qual)));
+        }
+        etapas.push(Box::new(equipamentos::Equipamentos::novos()));
+        etapas.push(Box::new(links::Links::novos()));
+        etapas.push(Box::new(tesouros::Tesouros::novos()));
+    }
+    etapas
+}
+
+/// O que o jogador tem para gastar. Nada daqui deve custar, mas só o servidor sabe: se algo baixar, para.
+const CARTEIRA: [(&str, &str); 3] = [("money", "moedas"), ("yuanbao", "lingotes"), ("dianquan", "cupons")];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Passo {
@@ -109,6 +176,8 @@ enum Fase {
     Conferindo,
     /// Atualiza as listas das telas do jogo; o resultado já está decidido.
     Renovando(Estado),
+    /// A formação já está no jogo, com isto a dizer; faltam as etapas.
+    Resto(String),
 }
 
 pub struct Aplicar {
@@ -125,11 +194,17 @@ pub struct Aplicar {
     passos: usize,
     /// Por que está devolvendo os que estavam.
     voltando: Option<String>,
+    etapas: VecDeque<Box<dyn Etapa>>,
+    /// Quem age primeiro vem primeiro.
+    ordem: Vec<Vez>,
+    /// O que havia na carteira antes das etapas.
+    carteira: Vec<Option<f64>>,
     pub estado: Estado,
 }
 
 impl Aplicar {
-    pub fn novo(onde: Onde, time: Vec<(u32, u32)>) -> Self {
+    /// As `etapas` só começam se a formação der certo.
+    pub fn novo(onde: Onde, time: Vec<(u32, u32)>, etapas: Vec<Box<dyn Etapa>>) -> Self {
         let mut casas: Vec<_> = time.iter().map(|posto| posto.1).collect();
         casas.sort_unstable();
         casas.dedup();
@@ -153,6 +228,9 @@ impl Aplicar {
             alvo: Vec::new(),
             passos: 0,
             voltando: None,
+            etapas: etapas.into(),
+            ordem: Vec::new(),
+            carteira: Vec::new(),
             estado,
         }
     }
@@ -168,9 +246,77 @@ impl Aplicar {
     }
 
     /// O que dizer se o jogo caiu agora; nada se a formação está inteira.
-    pub fn interrompida(&self) -> Option<&'static str> {
+    pub fn interrompida(&self) -> Option<String> {
+        let formacao_pronta = match &self.fase {
+            Fase::Resto(_) | Fase::Renovando(Estado::Feito(_)) => true,
+            Fase::Conferindo => self.voltando.is_none(),
+            _ => false,
+        };
+        if let (Some(etapa), true, false) = (self.etapas.front(), formacao_pronta, self.acabou()) {
+            let faltam = self.faltam();
+            return Some(if etapa.no_ar() {
+                format!("A formação foi aplicada, mas o jogo caiu no meio do resto. Confira antes de lutar: {faltam}.")
+            } else {
+                format!("A formação foi aplicada, mas {faltam} não: o jogo caiu antes.")
+            });
+        }
         let no_meio = !self.acabou() && self.agora != self.alvo && self.mexeu();
-        no_meio.then_some("A troca da formação parou no meio: confira a formação no jogo antes de lutar.")
+        no_meio.then(|| "A troca da formação parou no meio: confira a formação no jogo antes de lutar.".into())
+    }
+
+    /// "os talentos, a tática e os equipamentos".
+    fn faltam(&self) -> String {
+        let nomes: Vec<_> = self.etapas.iter().map(|etapa| etapa.nome()).collect();
+        match &nomes[..] {
+            [] => String::new(),
+            [um] => (*um).to_owned(),
+            [varios @ .., ultimo] => format!("{} e {ultimo}", varios.join(", ")),
+        }
+    }
+
+    /// A etapa da vez acabou: guarda o que ela disse e passa à próxima.
+    fn passar(&mut self, player: &mut Player, mut feito: String, resultado: Result<String, String>) {
+        let senha = resultado.as_ref().is_err_and(|motivo| motivo.contains(mensagem::PEDIU_SENHA));
+        feito += &match resultado {
+            Ok(texto) => format!(" E {texto}."),
+            Err(motivo) => {
+                tracing::warn!("Aplicar: {motivo}");
+                format!(" Mas {motivo}.")
+            }
+        };
+        if let Some(mut etapa) = self.etapas.pop_front() {
+            etapa.largar(player);
+        }
+        if let Some(gastou) = self.gastou(player) {
+            feito += &gastou;
+            self.etapas.clear();
+        } else if senha && !self.etapas.is_empty() {
+            feito += &format!(" Faltou trocar {}.", self.faltam());
+            self.etapas.clear();
+        }
+        self.seguir(feito);
+    }
+
+    /// O que dizer se a carteira baixou.
+    fn gastou(&self, player: &mut Player) -> Option<String> {
+        let agora = carteira(player);
+        let gastou = CARTEIRA.iter().zip(self.carteira.iter().zip(&agora)).find_map(|((_, nome), (antes, agora))| {
+            let gastou = (*antes)? - (*agora)?;
+            (gastou > 0.0).then(|| format!("{gastou} {nome}"))
+        })?;
+        tracing::warn!("Aplicar: a carteira foi de {:?} para {agora:?}", self.carteira);
+        Some(format!(" Parei: sua conta baixou {gastou} durante a troca, e isto não devia custar nada. Me mande o relatório."))
+    }
+
+    fn seguir(&mut self, feito: String) {
+        self.estado = match self.etapas.front() {
+            None => Estado::Feito(feito),
+            Some(etapa) => {
+                let andamento = Estado::Andamento(format!("Arrumando {}…", etapa.nome()));
+                self.fase = Fase::Resto(feito);
+                andamento
+            }
+        };
     }
 
     /// Um passo. Quem chama espera um pouco entre um e outro, o que também espaça os pedidos.
@@ -187,9 +333,19 @@ impl Aplicar {
         }
         // Mexer na formação com uma luta aberta o servidor pode recusar ou, pior, aceitar pela metade.
         if em_luta {
-            if let Fase::Renovando(fim) = &self.fase {
-                self.estado = fim.clone();
-                return;
+            match &self.fase {
+                Fase::Renovando(fim) if self.etapas.is_empty() || !matches!(fim, Estado::Feito(_)) => {
+                    self.estado = fim.clone();
+                    return;
+                }
+                Fase::Renovando(Estado::Feito(feito)) | Fase::Resto(feito) => {
+                    let no_ar = self.etapas.front().is_some_and(|etapa| etapa.no_ar());
+                    let o_que = if no_ar { "confira" } else { "faltou trocar" };
+                    self.estado = Estado::Feito(format!("{feito} Uma luta abriu antes do fim: {o_que} {}.", self.faltam()));
+                    self.etapas.iter_mut().for_each(|etapa| etapa.largar(player));
+                    return;
+                }
+                _ => {}
             }
             return self.falhar(if self.mexeu() {
                 "Uma luta abriu no meio e parei. Confira a formação no jogo antes da próxima."
@@ -197,9 +353,25 @@ impl Aplicar {
                 "Saia da luta e toque de novo. Não mudei nada."
             });
         }
+        if let (Fase::Resto(feito), Some(etapa)) = (&self.fase, self.etapas.front_mut()) {
+            if let Some(resultado) = etapa.andar(player, agora, &self.ordem) {
+                let feito = feito.clone();
+                self.passar(player, feito, resultado);
+            } else if etapa.no_ar() {
+                // Não espera a etapa acabar: no máximo uma troca foi cobrada.
+                let (nome, feito) = (etapa.nome(), feito.clone());
+                if let Some(gastou) = self.gastou(player) {
+                    self.etapas.iter_mut().for_each(|etapa| etapa.largar(player));
+                    self.estado = Estado::Feito(format!("{feito}{gastou} Confira {nome} no jogo."));
+                }
+            }
+            return;
+        }
         let formacao = Argument::Number(self.onde.formacao());
         let numero = |valor: u32| Argument::Number(f64::from(valor));
         let (classe, argumentos) = match &self.fase {
+            // Sem etapas, esta fase não começa.
+            Fase::Resto(_) => return,
             Fase::Lendo | Fase::Renovando(_) => {
                 (VER_NINJAS, vec![Argument::Number(self.onde.origem()), Argument::Number(3.0), Argument::Number(-1.0)])
             }
@@ -225,7 +397,10 @@ impl Aplicar {
         };
         match (player.create_and_call(classe, &argumentos, "call"), &self.fase) {
             (Some(pedido), _) => self.pedido = Some((pedido, agora)),
-            (None, Fase::Renovando(fim)) => self.estado = fim.clone(),
+            (None, Fase::Renovando(fim)) => {
+                let fim = fim.clone();
+                self.concluir(player, fim);
+            }
             (None, _) if !self.mexeu() => self.falhar("O jogo não aceitou o pedido. Entre na sua conta e tente de novo."),
             (None, _) => self.falhar("O jogo parou de aceitar os pedidos. Confira a formação no jogo."),
         }
@@ -236,7 +411,7 @@ impl Aplicar {
         match self.fase.clone() {
             Fase::Lendo if certo => {
                 for lista in ["packageNinjas", "storageNinjas"] {
-                    self.ninjas.extend(ler(player, pedido, lista, &["id", "sequence", "cfg.occupyWidth", "cfg.occupyHeight"]));
+                    self.ninjas.extend(ler(player, pedido, lista, &["id", "sequence", "cfg.occupyWidth", "cfg.occupyHeight", "cfg.ninjaSeries"]));
                 }
                 self.fase = Fase::Vendo;
             }
@@ -285,7 +460,18 @@ impl Aplicar {
                 let fim = std::mem::replace(&mut self.estado, Estado::Andamento("Conferindo…".into()));
                 self.fase = Fase::Renovando(fim);
             }
-            Fase::Renovando(fim) => self.estado = fim,
+            Fase::Renovando(fim) => self.concluir(player, fim),
+            Fase::Resto(_) => {}
+        }
+    }
+
+    fn concluir(&mut self, player: &mut Player, fim: Estado) {
+        match fim {
+            Estado::Feito(feito) => {
+                self.carteira = carteira(player);
+                self.seguir(feito);
+            }
+            fim => self.estado = fim,
         }
     }
 
@@ -328,7 +514,12 @@ impl Aplicar {
                 return self.falhar("Um ninja deste time não está na sua conta agora. Não mudei nada.");
             };
             alvo.push((quem, *casa));
+            // O jogo dá aos dois comandos o mesmo ninja; a série só vem na lista da conta.
+            let serie = todos.iter().find(e_ele).and_then(|dados| dados[4]);
+            self.ordem.push(Vez { quem, id: *id, serie });
         }
+        let casa_de = |quem: u32| alvo.iter().find(|posto| posto.0 == quem).map(|posto| vez_da_casa(posto.1 as usize));
+        self.ordem.sort_by_key(|vez| casa_de(vez.quem));
         let grande = |dados: &Vec<Option<u32>>| dados[2].unwrap_or(1) * dados[3].unwrap_or(1) > 1;
         let envolvido = |quem: u32| alvo.iter().chain(&self.antes).any(|posto| posto.0 == quem);
         if todos.iter().any(|dados| grande(dados) && dados[1].is_some_and(envolvido)) {
@@ -347,6 +538,11 @@ impl Aplicar {
         tracing::warn!("Aplicar: {motivo}");
         self.estado = Estado::Erro(motivo.to_owned());
     }
+}
+
+fn carteira(player: &mut Player) -> Vec<Option<f64>> {
+    let lida = player.read_list("base::ApplicationData", "singleton.selfInfo", &CARTEIRA.map(|(campo, _)| campo)).unwrap_or_default();
+    (0..CARTEIRA.len()).map(|i| lida.first()?.get(i)?.first().copied()).collect()
 }
 
 /// A vez de cada um quem decide é o servidor, pela casa. Diz se é a que o app imagina.
@@ -405,7 +601,7 @@ mod tests {
         if !preparo.is_empty() {
             player.read_texts("Principal", preparo).unwrap();
         }
-        let mut aplicar = Aplicar::novo(onde, time.to_vec());
+        let mut aplicar = Aplicar::novo(onde, time.to_vec(), Vec::new());
         let comeco = Instant::now();
         for vez in 0..2000 {
             aplicar.andar(&mut player, false, comeco + Duration::from_millis(300) * vez);
@@ -515,7 +711,7 @@ mod tests {
                 if !preparo.is_empty() {
                     player.read_texts("Principal", preparo).unwrap();
                 }
-                let mut aplicar = Aplicar::novo(Onde::Normal, NOVO.to_vec());
+                let mut aplicar = Aplicar::novo(Onde::Normal, NOVO.to_vec(), Vec::new());
                 let agora = Instant::now();
                 for _ in 0..parada {
                     aplicar.andar(&mut player, false, agora);
@@ -556,7 +752,7 @@ mod tests {
             assert!(!registro.contains("tira") && !registro.contains("poe"), "{registro}");
         }
         let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/aplicar/aplicar.abc"));
-        let mut aplicar = Aplicar::novo(Onde::Normal, NOVO.to_vec());
+        let mut aplicar = Aplicar::novo(Onde::Normal, NOVO.to_vec(), Vec::new());
         aplicar.andar(&mut player.lock().unwrap(), true, Instant::now());
         assert_eq!(aplicar.estado, Estado::Erro("Saia da luta e toque de novo. Não mudei nada.".into()));
     }
@@ -566,5 +762,237 @@ mod tests {
         let (estado, registro) = aplicar("inverter(0)", Onde::Normal, &NOVO);
         assert!(matches!(estado, Estado::Erro(motivo) if motivo.contains("ordem de ação")));
         assert!(!registro.contains("tira"), "{registro}");
+    }
+
+    /// Aplica a formação e os talentos; devolve o que disse e o que o servidor recebeu, com as duas páginas no fim.
+    fn com_talentos(modo: u32, onde: Onde, talentos: &[u32], invocacao: Option<u32>) -> (String, String) {
+        let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/aplicar/aplicar.abc"));
+        let mut player = player.lock().unwrap();
+        player.read_texts("Principal", &format!("modo({modo})")).unwrap();
+        let troca = Troca::nova(onde, talentos.to_vec(), invocacao);
+        let mut aplicar = Aplicar::novo(onde, NOVO.to_vec(), vec![Box::new(troca)]);
+        let comeco = Instant::now();
+        for vez in 0..2000 {
+            aplicar.andar(&mut player, false, comeco + Duration::from_millis(300) * vez);
+            if let Estado::Feito(texto) = &aplicar.estado {
+                let texto = texto.strip_prefix("Formação aplicada no jogo. ").unwrap().to_owned();
+                return (texto, player.read_texts("Principal", "talentos(0)").unwrap().remove(0));
+            }
+            assert!(!aplicar.acabou(), "{:?}", aplicar.estado);
+            player.run_frame();
+        }
+        panic!("não acabou");
+    }
+
+    const QUER: [u32; 5] = [2, 13, 21, 32, 43];
+    /// A quarta invocação, com o número da primeira classe; a conta é da segunda.
+    const QUARTA: Option<u32> = Some(20_000_614);
+
+    #[test]
+    fn troca_os_talentos_so_da_pagina_certa() {
+        let apice = Onde::Apice(1);
+        let (texto, servidor) = com_talentos(0, apice, &QUER, QUARTA);
+        assert_eq!(texto, "E os talentos e a invocação também.");
+        assert_eq!(servidor, "19:Página:7:12012:20000004 | 000001 120124");
+        // Na normal a invocação fica como está.
+        let (texto, servidor) = com_talentos(0, Onde::Normal, &QUER, QUARTA);
+        assert_eq!(texto, "E os talentos também.");
+        assert_eq!(servidor, "1:Página:7:12012:0 | 120121 000001");
+        // O que já está certo não é enviado, e a linha que falta fica como está.
+        let (texto, servidor) = com_talentos(0, apice, &[1, 11, 21], Some(20_000_611));
+        assert_eq!((&*texto, &*servidor), ("E os talentos e a invocação já eram estes.", " | 000001 000001"));
+        assert_eq!(com_talentos(0, apice, &[2], None).1, "19:Página:7:10000:0 | 000001 100001");
+    }
+
+    #[test]
+    fn nao_envia_talento_que_nao_pode() {
+        for (modo, talentos) in [(0, &[4][..]), (0, &[99]), (0, &[0]), (8, &QUER), (9, &QUER)] {
+            let (texto, servidor) = com_talentos(modo, Onde::Apice(1), talentos, QUARTA);
+            assert!(texto.starts_with("Mas ") && texto.contains("não mexi n"), "{texto}");
+            assert_eq!(servidor, " | 000001 000001");
+        }
+    }
+
+    #[test]
+    fn diz_a_verdade_quando_o_servidor_nao_faz() {
+        for (modo, diz, servidor) in [
+            (1, "Mas o jogo não trocou os talentos: confira no jogo.", "19:Página:7:12012:20000004 | 000001 000001"),
+            // Só a resposta se perdeu.
+            (2, "E os talentos e a invocação também.", "19:Página:7:12012:20000004 | 000001 120124"),
+            (3, "Mas o jogo não trocou os talentos: confira no jogo.", "19:Página:7:12012:20000004 | 000001 000001"),
+            (4, "E os talentos também; confira a invocação, que o jogo não mostrou.", "19:Página:7:12012:20000004 | 000001 120124"),
+            (5, "E os talentos também; a invocação não: não pode.", "19:Página:7:12012:20000004 19:Página:7:12012:0 | 000001 120121"),
+            (6, "Mas o jogo pediu a segunda senha para os talentos: digite no jogo e aplique de novo.", "19:Página:7:12012:20000004 | 000001 000001"),
+            (7, "Mas o jogo recusou os talentos: erro 9.", "19:Página:7:12012:20000004 19:Página:7:12012:0 | 000001 000001"),
+        ] {
+            assert_eq!(com_talentos(modo, Onde::Apice(1), &QUER, QUARTA), (diz.to_owned(), servidor.to_owned()), "{modo}");
+        }
+    }
+
+    #[test]
+    fn talentos_so_depois_da_formacao() {
+        let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/aplicar/aplicar.abc"));
+        let mut player = player.lock().unwrap();
+        player.read_texts("Principal", "recusar(2)").unwrap();
+        let mut aplicar = Aplicar::novo(Onde::Normal, NOVO.to_vec(), vec![Box::new(Troca::nova(Onde::Normal, QUER.to_vec(), None))]);
+        while !aplicar.acabou() {
+            aplicar.andar(&mut player, false, Instant::now());
+            player.run_frame();
+        }
+        assert!(matches!(aplicar.estado, Estado::Erro(_)));
+        assert_eq!(player.read_texts("Principal", "talentos(0)").unwrap(), [" | 000001 000001"]);
+
+        // Uma luta que abre no meio para tudo, e o texto diz se já tinha enviado.
+        let mut vistos = [false; 2];
+        for parada in 0..80 {
+            let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/aplicar/aplicar.abc"));
+            let mut player = player.lock().unwrap();
+            let mut aplicar = Aplicar::novo(Onde::Normal, NOVO.to_vec(), vec![Box::new(Troca::nova(Onde::Normal, QUER.to_vec(), None))]);
+            let agora = Instant::now();
+            for _ in 0..parada {
+                aplicar.andar(&mut player, false, agora);
+                player.run_frame();
+            }
+            if aplicar.acabou() || !matches!(aplicar.fase, Fase::Resto(_) | Fase::Renovando(Estado::Feito(_))) {
+                // Conferindo, a formação já está lá e os talentos não.
+                assert!(aplicar.fase != Fase::Conferindo || aplicar.interrompida().unwrap().contains("os talentos não"));
+                continue;
+            }
+            let trocou = player.read_texts("Principal", "talentos(0)").unwrap()[0] != " | 000001 000001";
+            let aviso = aplicar.interrompida().unwrap();
+            // A resposta que já vinha é lida antes de parar.
+            for _ in 0..4 {
+                aplicar.andar(&mut player, true, agora);
+                player.run_frame();
+            }
+            let Estado::Feito(texto) = &aplicar.estado else { panic!("{:?}", aplicar.estado) };
+            if trocou {
+                assert!(texto.contains("confira os talentos") && aviso.contains("Confira"), "{texto} {aviso}");
+            }
+            vistos[usize::from(trocou)] = true;
+        }
+        assert_eq!(vistos, [true; 2]);
+    }
+
+    const RESTO: &str = "2,13,21,32,43;;Vento;7";
+
+    /// Aplica tudo com uma falha imitada; devolve o que disse, o que o servidor recebeu e como ficou.
+    fn com_tudo(falha: u32, onde: Onde) -> (String, String, String) {
+        let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/aplicar/aplicar.abc"));
+        let mut player = player.lock().unwrap();
+        player.read_texts("Principal", &format!("falhar({falha})")).unwrap();
+        let mut aplicar = Aplicar::novo(onde, NOVO.to_vec(), etapas(onde, RESTO));
+        let comeco = Instant::now();
+        for vez in 0..4000 {
+            aplicar.andar(&mut player, false, comeco + Duration::from_millis(300) * vez);
+            if let Estado::Feito(texto) = &aplicar.estado {
+                let texto = texto.strip_prefix("Formação aplicada no jogo. ").unwrap().to_owned();
+                let registro = player.read_texts("Principal", "resto(0)").unwrap().remove(0);
+                let (feitos, ficou) = registro.split_once(" | ").unwrap();
+                assert_eq!(player.read_texts("Principal", "ouvintes(0)").unwrap(), ["0"], "{falha}");
+                return (texto, feitos.to_owned(), ficou.to_owned());
+            }
+            assert!(!aplicar.acabou(), "{:?}", aplicar.estado);
+            player.run_frame();
+        }
+        panic!("não acabou: {falha} {:?}", aplicar.estado);
+    }
+
+    /// Como ficam a tática e a ajuda, as peças, os links e os tesouros quando tudo dá certo, e como estavam.
+    const PRONTO: [&str; 4] = [
+        "3 | 7",
+        "13=2 14=6 15=5 25=0 9007199254740993=3 9007199254740995=0",
+        "14700001=0:0 14700002=0:1 14700003=0:2 14700004=0:3 14700005=5:0 14700006=5:1",
+        "101=2:1 102=0:0 103=5:2",
+    ];
+    const ANTES: [&str; 4] =
+        ["2 | 5", "13=5 14=-1 15=-1 25=3 9007199254740993=0 9007199254740995=3", "14700001=3:0 14700006=0:2", "101=0:0 102=6:3"];
+
+    #[test]
+    fn deixa_tudo_pronto() {
+        let (texto, feitos, ficou) = com_tudo(0, Onde::Normal);
+        assert_eq!(
+            texto,
+            "E os talentos também. E a tática Vento também. E a ajuda ninja também. E os equipamentos também, os mais fortes com quem \
+             age primeiro. E os Assist Links também (1 ninja de fora do time cedeu cartas). E os tesouros da formação também, o melhor \
+             com quem age primeiro."
+        );
+        assert_eq!(ficou, PRONTO.join(" | "));
+        // Os de fora do time, o 6 e o 3, ficam com o que sobrou.
+        assert!(feitos.starts_with("tatica:3 ajuda:7 veste:0:9007199254740995 veste:0:25 veste:5:15 veste:2:13 veste:6:14 veste:3:"), "{feitos}");
+        // No Teste do Ápice só os talentos.
+        let (texto, feitos, ficou) = com_tudo(0, Onde::Apice(1));
+        assert_eq!((&*texto, &*feitos, ficou), ("E os talentos também.", "", ANTES.join(" | ")));
+        assert!(etapas(Onde::Normal, "").is_empty());
+    }
+
+    /// Uma etapa que dá errado não estraga as outras, e a dela volta a ser como era ou é dita.
+    #[test]
+    fn cada_etapa_cuida_do_que_da_errado() {
+        let certo = PRONTO.join(" | ");
+        for (falha, diz, qual, ficou) in [
+            (11, "recusou a tática Vento: não pode", 0, "2 | 7"),
+            (13, "não confirmou a tática Vento", 0, "2 | 7"),
+            (16, "não confirmou a tática Vento", 0, "2 | 7"),
+            (18, "não mostrou as táticas, e não mexi nelas", 0, "2 | 7"),
+            (21, "recusou a ajuda ninja: não pode", 0, "3 | 5"),
+            (23, "não confirmou a ajuda ninja", 0, "3 | 5"),
+            // Recusada uma peça, segue com a segunda melhor.
+            (31, "E os equipamentos também", 1, "13=5 14=2 15=0 25=0 9007199254740993=6 9007199254740995=3"),
+            (33, "E os equipamentos também", 1, "13=5 14=2 15=0 25=0 9007199254740993=6 9007199254740995=3"),
+            (35, "recusou uma troca de equipamento e também a volta", 1, "13=5 14=-1 15=-1 25=3 9007199254740993=-1 9007199254740995=0"),
+            (36, "o jogo não confirmou todos", 1, ANTES[1]),
+            (38, "não mostrou os equipamentos, e não mexi neles", 1, ANTES[1]),
+            (41, "e devolvi os que estavam", 2, ANTES[2]),
+            (43, "e devolvi os que estavam", 2, ANTES[2]),
+            (45, "e também a volta", 2, "14700006=0:2"),
+            (46, "o jogo não confirmou todos", 2, ANTES[2]),
+            (48, "não mostrou os Assist Links, e não mexi neles", 2, ANTES[2]),
+            // A carta que o de fora cedeu volta para ele.
+            (49, "e devolvi os que estavam", 2, ANTES[2]),
+            (51, "eles estão como antes: não pode", 3, ANTES[3]),
+            (53, "eles estão como antes: sem resposta", 3, ANTES[3]),
+            (55, "e também a volta", 3, "102=6:3"),
+            (56, "o jogo não confirmou todos", 3, ANTES[3]),
+            (58, "não mostrou os tesouros, e não mexi neles", 3, ANTES[3]),
+        ] {
+            let (texto, _, no_fim) = com_tudo(falha, Onde::Normal);
+            let mut esperado = PRONTO;
+            esperado[qual] = ficou;
+            assert_eq!(no_fim, esperado.join(" | "), "{falha}: {texto}");
+            assert!(texto.contains(diz), "{falha}: {texto}");
+        }
+        // Só a resposta se perdeu: relê e segue sem repetir.
+        for falha in [12, 22, 32, 42, 52] {
+            assert_eq!(com_tudo(falha, Onde::Normal).2, certo, "{falha}");
+        }
+        for (etapa, faltou) in [(1, "a ajuda ninja, os equipamentos"), (2, "os equipamentos"), (3, "os Assist Links e os tesouros"), (4, "os tesouros")] {
+            // A segunda senha para tudo, com um pedido só: cada outro abriria a janela de novo.
+            let (texto, feitos, _) = com_tudo(etapa * 10 + 4, Onde::Normal);
+            assert!(texto.contains("segunda senha") && texto.contains(&format!("Faltou trocar {faltou}")), "{texto}");
+            let ja = [0, 1, 2, 8][etapa as usize - 1];
+            assert_eq!(feitos.split(' ').count(), ja + 1, "{feitos}");
+            // Se algo custou, para na primeira cobrança.
+            let (texto, feitos, _) = com_tudo(etapa * 10 + 7, Onde::Normal);
+            assert!(texto.contains("baixou 30 moedas"), "{texto}");
+            assert_eq!(feitos.split(' ').count(), ja + 1, "{feitos}");
+        }
+    }
+
+    /// Uma luta que abre no meio não deixa ouvintes para trás.
+    #[test]
+    fn uma_luta_no_meio_do_resto_larga_tudo() {
+        for parada in (30..330).step_by(10) {
+            let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/aplicar/aplicar.abc"));
+            let mut player = player.lock().unwrap();
+            let mut aplicar = Aplicar::novo(Onde::Normal, NOVO.to_vec(), etapas(Onde::Normal, RESTO));
+            let agora = Instant::now();
+            for vez in 0..parada + 4 {
+                aplicar.andar(&mut player, vez >= parada, agora);
+                player.run_frame();
+            }
+            assert!(aplicar.acabou());
+            assert_eq!(player.read_texts("Principal", "ouvintes(0)").unwrap(), ["0"], "{parada} {:?}", aplicar.estado);
+        }
     }
 }

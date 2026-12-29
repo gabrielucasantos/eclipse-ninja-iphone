@@ -1,6 +1,6 @@
 //! O jogo rodando no Ruffle: arquivos vindos do armazém do app, conexões pelo túnel, som e teclado.
 
-use crate::aplicar::Aplicar;
+use crate::aplicar::{Aplicar, PAGINA_DO_APICE};
 use crate::arquivos::{ORIGEM, Publicacao};
 use crate::automatico::Automatico;
 use crate::registro::Anotador;
@@ -11,7 +11,7 @@ use crate::carregadores;
 use crate::esquecidos;
 use crate::nitidez::Nitidez;
 use crate::ocupacao;
-use crate::pedidos::{Dados, Pedidos};
+use crate::pedidos::{Dados, Pedidos, pagina_dos_talentos, tem_os_talentos};
 use crate::travadas::{Contas, Passos, Travadas};
 use async_channel::{Receiver, Sender};
 use futures::executor::{LocalPool, LocalSpawner};
@@ -693,8 +693,8 @@ impl Jogo {
         Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), automatico: Automatico::default() }, som))
     }
 
-    /// O que o jogo já recebeu do servidor sobre o jogador. Vazio antes de entrar no mundo.
-    pub fn conta(&mut self) -> Conta {
+    /// O que o jogo já recebeu do servidor sobre o jogador, para esta aba. Vazio antes de entrar no mundo.
+    pub fn conta(&mut self, aba: Aba) -> Conta {
         self.guardar_ajudas();
         let mut player = self.player.lock().unwrap();
         let mut lista = player.read_list(MODELO_DOS_NINJAS, LISTA_DOS_NINJAS, &DADOS_DO_NINJA).unwrap_or_default();
@@ -711,14 +711,10 @@ impl Jogo {
         let a_mao = player.read_list(MODELO_DOS_NINJAS, NINJAS_A_MAO, &["id", "status"]).unwrap_or_default();
         let formacao = na_formacao(&a_mao);
         let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
-        let mut ler = |lista: &str, dados: &[&str]| {
-            player.read_list(MODELO_DOS_TALENTOS, lista, dados).and_then(|lidos| lidos.into_iter().next())
-        };
-        // Cada página guarda uma escolha de talentos; a da ilusão é a página aberta.
-        let pagina = ler("instance", &["currentTalentPage"]);
-        let pagina = pagina.and_then(|dados| dados[0].first().copied()).unwrap_or(0.0).max(0.0);
-        let talentos = ler(&format!("instance.talentDict.{pagina}"), &DADOS_DOS_TALENTOS);
-        let talentos = talentos.and_then(|dados| Talentos::do_jogo(&dados, nivel));
+        let do_apice = aba == Aba::Apice && tem_os_talentos(&mut player, PAGINA_DO_APICE);
+        let pagina = if do_apice { PAGINA_DO_APICE } else { pagina_dos_talentos(&mut player) };
+        let talentos = player.read_list(MODELO_DOS_TALENTOS, &format!("instance.talentDict.{pagina}"), &DADOS_DOS_TALENTOS);
+        let talentos = talentos.and_then(|lidos| lidos.into_iter().next()).and_then(|dados| Talentos::do_jogo(&dados, nivel));
         let taticas = player.read_list(MODELO_DAS_TATICAS, LISTA_DAS_TATICAS, &DADOS_DA_TATICA);
         let nomes = player.read_texts(MODELO_DAS_TATICAS, &format!("{LISTA_DAS_TATICAS}.name"));
         // Antes de o servidor mandar, a lista existe vazia.

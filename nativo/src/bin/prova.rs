@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 async fn comps(jogo: &mut Jogo) -> Result<String, String> {
-    let conta = jogo.conta();
+    let conta = jogo.conta(comp::Aba::Pvp);
     let mut texto = format!("{conta:#?}\n");
     let mut arquivos = Vec::new();
     for caminho in comp::ARQUIVOS {

@@ -925,7 +925,7 @@ private final class Memoria {
     }
 }
 
-/// Pergunta, põe o time na formação do jogo (nativo/src/aplicar.rs) e mostra no botão como vai.
+/// Pergunta, põe no jogo a formação e, se o jogador quiser, os talentos (nativo/src/aplicar.rs) e mostra no botão como vai.
 private final class Aplicador {
     private weak var tela: UIViewController?
     private let botao: UIButton
@@ -946,20 +946,30 @@ private final class Aplicador {
     func perguntar(_ sugestao: CompViewController.Sugestao, patente: Int?) {
         guard espera == nil, let time = sugestao.paraAplicar else { return }
         let quem = sugestao.ninjas.map { separar($0.nome).0 }.joined(separator: ", ")
+        let resto = sugestao.paraOResto ?? ""
+        let muda = patente == nil
+            ? "Tudo deixa pronto também talentos, tática, ajuda ninja, equipamentos, Assist Links e tesouros: os mais fortes vão para quem age primeiro, e quem está fora do time pode ceder os dele. Não deve gastar nada: se moedas, lingotes ou cupons baixarem, para na hora. Leva até uns dois minutos."
+            : "Pode trocar também talentos e invocação pelos desta comp."
         let pergunta = UIAlertController(
             title: Self.nome,
-            message: "Troca a sua formação \(patente == nil ? "normal" : "do Teste do Ápice") por: \(quem). Talentos, invocação e tática continuam como estão no jogo.",
+            message: "Troca a sua formação \(patente == nil ? "normal" : "do Teste do Ápice") por: \(quem). \(resto.isEmpty ? "O resto continua como está no jogo." : muda)",
             preferredStyle: .alert)
+        if !resto.isEmpty {
+            let tudo = UIAlertAction(title: patente == nil ? "Tudo" : "Formação, talentos e invocação", style: .default) { [weak self] _ in
+                self?.aplicar(time, resto, patente)
+            }
+            pergunta.addAction(tudo)
+            pergunta.preferredAction = tudo
+        }
+        let nome = resto.isEmpty ? "Aplicar" : "Só a formação"
+        pergunta.addAction(UIAlertAction(title: nome, style: .default) { [weak self] _ in self?.aplicar(time, "", patente) })
         pergunta.addAction(UIAlertAction(title: "Cancelar", style: .cancel))
-        let sim = UIAlertAction(title: "Aplicar", style: .default) { [weak self] _ in self?.aplicar(time, patente) }
-        pergunta.addAction(sim)
-        pergunta.preferredAction = sim
         tela?.present(pergunta, animated: true)
     }
 
-    private func aplicar(_ time: String, _ patente: Int?) {
-        en_aplicar(Int32(patente ?? -1), time)
-        // Dura poucos segundos, e sair daqui esconderia um erro no meio da troca.
+    private func aplicar(_ time: String, _ resto: String, _ patente: Int?) {
+        en_aplicar(Int32(patente ?? -1), time, resto)
+        // Sair daqui esconderia um erro no meio da troca.
         tela?.view.isUserInteractionEnabled = false
         escrever("Aplicando…")
         espera = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] relogio in
@@ -1036,8 +1046,8 @@ final class PainelViewController: UIViewController {
     private lazy var pvp = Cartao("PvP", tamanho: 24, destaque: true) { [weak self] in self?.abrir(.pvp) }
     private lazy var apice = Cartao("Teste do Ápice") { [weak self] in self?.abrir(.apice) }
     private lazy var agenda = Cartao("Agenda") { [weak self] in self?.abrirAgenda() }
-    /// Só os três botões dele abrem.
-    private let ilusao = Cartao("Ilusão Infinita") {}
+    /// Só os botões dele abrem.
+    private let ilusao = Cartao("Ilusão e Kurama") {}
     private lazy var evoluir = Cartao("Evoluir") { [weak self] in self?.abrir(.evoluir) }
     private let aplicar = PainelViewController.botaoCheio("Aplicar no jogo")
     private lazy var aplicador = Aplicador(self, aplicar)
@@ -1059,13 +1069,7 @@ final class PainelViewController: UIViewController {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .dark
         view.backgroundColor = .black
-        let fundo = UIImageView(image: Bundle.main.path(forResource: "fundo", ofType: "jpg").flatMap(UIImage.init(contentsOfFile:)))
-        fundo.contentMode = .scaleAspectFill
-        fundo.clipsToBounds = true
-        fundo.alpha = 0.55
-        fundo.frame = view.bounds
-        fundo.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(fundo)
+        Self.porFundo(em: view)
 
         let conta = Self.botaoLeve("Conta", "person")
         conta.showsMenuAsPrimaryAction = true
@@ -1106,17 +1110,17 @@ final class PainelViewController: UIViewController {
             pvp.widthAnchor.constraint(equalTo: meio.widthAnchor, multiplier: 1.55),
         ])
 
-        let testes = zip(["Força", "Mente", "Vontade"], [CompViewController.Destino.forca, .mente, .vontade]).map { nome, destino -> UIButton in
+        let botoes = zip(["Força", "Mente", "Vontade", "Evento Kurama"], [CompViewController.Destino.forca, .mente, .vontade, .raposa]).map { nome, destino -> UIButton in
             let botao = Self.botaoLeve(nome, nil)
             botao.configuration?.attributedTitle = Self.negrito(nome, 11)
             botao.configuration?.contentInsets = .init(top: 8, leading: 4, bottom: 8, trailing: 4)
             botao.addAction(UIAction { [weak self] _ in self?.abrir(destino) }, for: .touchUpInside)
             return botao
         }
-        let fileira = UIStackView(arrangedSubviews: testes)
+        let fileira = UIStackView(arrangedSubviews: Array(botoes.prefix(3)))
         fileira.spacing = 4
         fileira.distribution = .fillProportionally
-        ilusao.mostrar([Self.apagada("Escolha o teste"), Self.folga(), fileira])
+        ilusao.mostrar([Self.apagada("Escolha onde vai lutar"), Self.folga(), fileira, botoes[3]])
         arrumar()
         relogio = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] relogio in
             guard let self else { return relogio.invalidate() }
@@ -1235,6 +1239,19 @@ final class PainelViewController: UIViewController {
     }
 
     // MARK: Peças
+
+    /// O desenho da tela de login, mais escuro, atrás de tudo o que já está em `tela`.
+    @discardableResult
+    fileprivate static func porFundo(em tela: UIView) -> UIView {
+        let fundo = UIImageView(image: Bundle.main.path(forResource: "fundo", ofType: "jpg").flatMap(UIImage.init(contentsOfFile:)))
+        fundo.contentMode = .scaleAspectFill
+        fundo.clipsToBounds = true
+        fundo.alpha = 0.55
+        fundo.frame = tela.bounds
+        fundo.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        tela.insertSubview(fundo, at: 0)
+        return fundo
+    }
 
     fileprivate static func letra(_ texto: String, _ tamanho: CGFloat, _ peso: UIFont.Weight = .regular, _ cor: UIColor = .white) -> UILabel {
         let rotulo = UILabel()
@@ -1412,7 +1429,7 @@ private final class Agenda {
                 let aviso = UNMutableNotificationContent()
                 aviso.title = evento.nome
                 aviso.body = "\(onde == 0 ? "S1 — Origem" : "S2 — Penumbra"): abre às \(Self.relogio(evento.abre))"
-                aviso.sound = .default
+                aviso.sound = UNNotificationSound(named: UNNotificationSoundName("aviso.wav"))
                 let gatilho = UNTimeIntervalNotificationTrigger(timeInterval: quando - agora, repeats: false)
                 pedidos.append((quando, UNNotificationRequest(identifier: identidade, content: aviso, trigger: gatilho)))
             }
@@ -1473,7 +1490,8 @@ private final class AgendaViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .dark
-        view.backgroundColor = Cor.fundo
+        view.backgroundColor = .black
+        PainelViewController.porFundo(em: view)
         let voltar = PainelViewController.botaoLeve("Voltar", "chevron.left")
         voltar.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
         let nome = "Agenda do \(Agenda.unica.servidor == 0 ? "S1 — Origem" : "S2 — Penumbra")"
@@ -1641,6 +1659,8 @@ final class CompViewController: UIViewController {
         /// A que persegue com o principal, e de onde ela veio.
         let invocacao: Item?
         let sobreAInvocacao: String
+        /// O que `en_aplicar` espera para deixar tudo pronto, e não só a formação.
+        let paraOResto: String?
         let tatica: String?
         /// O bônus da tática em cada casa; vazio sem tática.
         let casas: [String]
@@ -1660,6 +1680,7 @@ final class CompViewController: UIViewController {
             case sobreATatica = "sobre_a_tatica"
             case sobreAsEsotericas = "sobre_as_esotericas"
             case sobreAInvocacao = "sobre_a_invocacao"
+            case paraOResto = "para_o_resto"
             case sobreAAjuda = "sobre_a_ajuda"
             case ajudaEvoluir = "ajuda_evoluir"
             case sobreEvoluir = "sobre_evoluir"
@@ -1783,7 +1804,7 @@ final class CompViewController: UIViewController {
     }
 
     /// O que a tela monta, na ordem de `opcoes`.
-    fileprivate enum Destino: Int { case forca, mente, vontade, pvp, padrao, evoluir, apice }
+    fileprivate enum Destino: Int { case forca, mente, vontade, pvp, padrao, evoluir, apice, raposa }
 
     private static let opcoes = [
         Opcao(nome: "Teste de Força", arquivo: "forca", simbolo: "link", sobre: "Ilusão Infinita"),
@@ -1793,6 +1814,7 @@ final class CompViewController: UIViewController {
         Opcao(nome: "Padrão do ranking", arquivo: "padrao", simbolo: "chart.bar.fill", sobre: "O que o topo usa", aba: 6),
         Opcao(nome: "Evoluir", arquivo: "evoluir", simbolo: "arrow.up.circle.fill", sobre: "O que buscar", aba: 4),
         Opcao(nome: "Teste do Ápice", arquivo: "apice", simbolo: "crown.fill", sobre: "Um time por patente", aba: 5),
+        Opcao(nome: "Evento Kurama", arquivo: "raposa", simbolo: "pawprint.fill", sobre: "Raposa de Nove Caudas", aba: 7),
     ]
     /// As patentes do Teste do Ápice, na ordem que `en_montar_comp` espera. Só a tocada é montada.
     private static let patentes = [("Genin", 14), ("Chunin", 17), ("Jonin", 20), ("Kage", 23), ("Super Kage", 26), ("Sábio", 30)].map {
@@ -1857,7 +1879,8 @@ final class CompViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .dark
-        view.backgroundColor = Cor.fundo
+        view.backgroundColor = .black
+        PainelViewController.porFundo(em: view)
         let voltar = botao("Voltar", "chevron.left") { $0.dismiss(animated: true) }
         escolha.addAction(UIAction { [weak self] _ in self?.mostrar() }, for: .valueChanged)
         aplicar.addAction(UIAction { [weak self] _ in
@@ -2010,6 +2033,7 @@ final class CompViewController: UIViewController {
 
     private func mostrar() {
         folha?.removeFromSuperview()
+        // A tela já tem o fundo; só o PNG leva o dele.
         guard let nova = novaFolha() else { return }
         nova.translatesAutoresizingMaskIntoConstraints = false
         rolagem.addSubview(nova)
@@ -2039,6 +2063,8 @@ final class CompViewController: UIViewController {
     private static func png(_ desenho: FolhaDaComp) -> Data {
         let largura: CGFloat = 800
         desenho.overrideUserInterfaceStyle = .dark
+        desenho.backgroundColor = .black
+        PainelViewController.porFundo(em: desenho)
         desenho.frame = CGRect(x: 0, y: 0, width: largura, height: 2000)
         desenho.layoutIfNeeded()
         let altura = desenho.systemLayoutSizeFitting(
@@ -2125,16 +2151,13 @@ final class CompViewController: UIViewController {
     #endif
 }
 
-/// Cores da folha da comp.
+/// Cores que dizem o que é cada coisa na folha da comp; o resto usa as de `Cor`.
 private enum Tinta {
     static let laranja = UIColor(red: 1, green: 0.55, blue: 0.13, alpha: 1)
     static let dourado = UIColor(red: 1, green: 0.80, blue: 0.30, alpha: 1)
     static let azul = UIColor(red: 0.27, green: 0.62, blue: 1, alpha: 1)
     static let ciano = UIColor(red: 0.22, green: 0.78, blue: 0.80, alpha: 1)
     static let roxo = UIColor(red: 0.66, green: 0.46, blue: 1, alpha: 1)
-    static let cinza = UIColor(red: 0.76, green: 0.68, blue: 0.69, alpha: 1)
-    static let painel = UIColor(red: 0.13, green: 0.03, blue: 0.05, alpha: 0.86)
-    static let casa = UIColor(red: 0.24, green: 0.07, blue: 0.10, alpha: 0.9)
     static let escuro = UIColor(red: 0.06, green: 0.02, blue: 0.03, alpha: 1)
 
     static func doEstado(_ nome: String) -> UIColor {
@@ -2152,54 +2175,6 @@ private enum Tinta {
 private func separar(_ nome: String) -> (String, String) {
     guard let corte = nome.range(of: " [") else { return (nome, "") }
     return (String(nome[..<corte.lowerBound]), "[" + String(nome[corte.upperBound...]))
-}
-
-/// O eclipse, as nuvens e as faíscas atrás dos painéis.
-private final class FundoDaComp: UIView {
-    init() {
-        super.init(frame: .zero)
-        backgroundColor = Tinta.escuro
-        contentMode = .redraw
-    }
-
-    required init?(coder: NSCoder) { return nil }
-
-    override func draw(_ rect: CGRect) {
-        guard let tela = UIGraphicsGetCurrentContext() else { return }
-        tela.setFillColor(Tinta.escuro.cgColor)
-        tela.fill(bounds)
-        let sol = CGPoint(x: bounds.midX, y: 46)
-        brilho(tela, sol, 430, UIColor(red: 0.62, green: 0.07, blue: 0.08, alpha: 0.75))
-        // As nuvens repetem sempre nos mesmos lugares.
-        var sorteio: UInt32 = 7
-        func sortear() -> CGFloat {
-            sorteio = sorteio &* 1_664_525 &+ 1_013_904_223
-            return CGFloat(sorteio >> 16) / 65_535
-        }
-        for _ in 0..<14 {
-            let centro = CGPoint(x: sortear() * bounds.width, y: sortear() * bounds.height)
-            brilho(tela, centro, 70 + sortear() * 130, UIColor(red: 0.42, green: 0.05, blue: 0.09, alpha: 0.28))
-        }
-        brilho(tela, sol, 128, UIColor(red: 1, green: 0.42, blue: 0.10, alpha: 0.95))
-        let lua = CGRect(x: sol.x - 62, y: sol.y - 62, width: 124, height: 124)
-        tela.setFillColor(UIColor(red: 0.07, green: 0.01, blue: 0.02, alpha: 1).cgColor)
-        tela.fillEllipse(in: lua)
-        tela.setStrokeColor(UIColor(red: 1, green: 0.66, blue: 0.32, alpha: 1).cgColor)
-        tela.setLineWidth(2)
-        tela.strokeEllipse(in: lua)
-        for _ in 0..<70 {
-            let lado = 0.8 + sortear() * 2
-            let cor = Tinta.laranja.withAlphaComponent(0.25 + sortear() * 0.6)
-            tela.setFillColor(cor.cgColor)
-            tela.fillEllipse(in: CGRect(x: sortear() * bounds.width, y: sortear() * bounds.height, width: lado, height: lado))
-        }
-    }
-
-    private func brilho(_ tela: CGContext, _ centro: CGPoint, _ raio: CGFloat, _ cor: UIColor) {
-        let cores = [cor.cgColor, cor.withAlphaComponent(0).cgColor] as CFArray
-        guard let passagem = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: cores, locations: [0, 1]) else { return }
-        tela.drawRadialGradient(passagem, startCenter: centro, startRadius: 0, endCenter: centro, endRadius: raio, options: [])
-    }
 }
 
 /// As nove casas em perspectiva, com quem fica em cada uma e o bônus da tática.
@@ -2233,17 +2208,16 @@ private final class Tabuleiro: UIView {
 
     override func draw(_ rect: CGRect) {
         for numero in 0..<9 { casa(numero) }
-        deLado("RETAGUARDA", x: 7, angulo: -.pi / 2)
-        deLado("FRENTE", x: bounds.width - 7, angulo: .pi / 2)
+        deLado("Retaguarda", x: 7, angulo: -.pi / 2)
+        deLado("Frente", x: bounds.width - 7, angulo: .pi / 2)
     }
 
     private func casa(_ numero: Int) {
         let u = CGFloat(numero % 3), v = CGFloat(numero / 3)
         let ordem = ninjas.firstIndex { $0.casa == numero }
-        var cor = UIColor(red: 0.62, green: 0.20, blue: 0.24, alpha: 0.8)
+        var cor = Cor.borda
         if let ordem {
-            cor = ordem == 0 ? Tinta.dourado : Tinta.laranja
-            if ninjas[ordem].nome == "Seu personagem" { cor = Tinta.azul }
+            cor = ninjas[ordem].nome == "Seu personagem" ? .white : Cor.vermelho
         }
         let folga: CGFloat = 0.025
         let chao = UIBezierPath()
@@ -2252,7 +2226,7 @@ private final class Tabuleiro: UIView {
         chao.addLine(to: ponto(u + 1 - folga, v + 1 - folga))
         chao.addLine(to: ponto(u + folga, v + 1 - folga))
         chao.close()
-        Tinta.casa.setFill()
+        Cor.campo.setFill()
         chao.fill()
         cor.setStroke()
         chao.lineWidth = ordem == nil ? 1 : 1.8
@@ -2276,12 +2250,12 @@ private final class Tabuleiro: UIView {
         empilhar(selos, meio, quadro.maxY - 1, largura)
         Self.escrever(nome, 9, .bold, .white, CGRect(x: meio - largura / 2, y: baixo - letras, width: largura, height: 11))
         if !versao.isEmpty {
-            Self.escrever(versao, 7.5, .regular, Tinta.cinza, CGRect(x: meio - largura / 2, y: baixo - 9.5, width: largura, height: 9.5))
+            Self.escrever(versao, 7.5, .regular, Cor.apagada, CGRect(x: meio - largura / 2, y: baixo - 9.5, width: largura, height: 9.5))
         }
         let bola = CGRect(x: quadro.minX - 6, y: quadro.minY - 2, width: 17, height: 17)
         cor.setFill()
         UIBezierPath(ovalIn: bola).fill()
-        Self.escrever("\(ordem + 1)", 11, .heavy, .black, bola)
+        Self.escrever("\(ordem + 1)", 11, .heavy, cor == .white ? .black : .white, bola)
     }
 
     private func retrato(_ ninja: CompViewController.Sugestao.Membro, _ quadro: CGRect, _ cor: UIColor) {
@@ -2306,7 +2280,7 @@ private final class Tabuleiro: UIView {
     private func empilhar(_ selos: [String], _ meio: CGFloat, _ base: CGFloat, _ largura: CGFloat) {
         for (i, texto) in selos.reversed().enumerated() {
             let vida = texto.hasSuffix("Vida")
-            let cor = vida ? Cor.vermelho : (texto.hasSuffix("Ninjutsu") ? Tinta.azul : Tinta.laranja)
+            let cor = vida ? Cor.vermelho : (texto.hasSuffix("Ninjutsu") ? Tinta.azul : Cor.apagada)
             let inteiro = vida ? "♥ " + texto : texto
             let fonte = UIFont.systemFont(ofSize: 8, weight: .bold)
             let medida = (inteiro as NSString).size(withAttributes: [.font: fonte]).width + 10
@@ -2333,7 +2307,7 @@ private final class Tabuleiro: UIView {
         tela.saveGState()
         tela.translateBy(x: x, y: bounds.midY)
         tela.rotate(by: angulo)
-        Self.escrever(texto, 9, .heavy, Tinta.laranja, CGRect(x: -60, y: -6, width: 120, height: 12))
+        Self.escrever(texto, 9, .semibold, Cor.apagada, CGRect(x: -60, y: -6, width: 120, height: 12))
         tela.restoreGState()
     }
 
@@ -2372,22 +2346,15 @@ private final class FolhaDaComp: UIView {
     }
 
     private func montar(_ titulo: String, _ aEsquerda: [UIView], _ aDireita: [UIView]) {
-        let fundo = FundoDaComp()
         let esquerda = coluna(aEsquerda, 8)
         let direita = coluna(aDireita, 8)
         let lados = UIStackView(arrangedSubviews: [esquerda, direita])
         lados.spacing = 10
         lados.alignment = .top
         let tudo = coluna([cabecalho(titulo), lados], 10)
-        for parte in [fundo, tudo] {
-            parte.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(parte)
-        }
+        tudo.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(tudo)
         NSLayoutConstraint.activate([
-            fundo.topAnchor.constraint(equalTo: topAnchor),
-            fundo.bottomAnchor.constraint(equalTo: bottomAnchor),
-            fundo.leadingAnchor.constraint(equalTo: leadingAnchor),
-            fundo.trailingAnchor.constraint(equalTo: trailingAnchor),
             tudo.topAnchor.constraint(equalTo: topAnchor, constant: 14),
             tudo.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
             tudo.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
@@ -2401,16 +2368,9 @@ private final class FolhaDaComp: UIView {
     // MARK: Partes da folha
 
     private func cabecalho(_ titulo: String) -> UIView {
-        let nome = letra(titulo, 25, peso: .black)
-        nome.textAlignment = .center
-        nome.layer.shadowColor = UIColor.black.cgColor
-        nome.layer.shadowOpacity = 1
-        nome.layer.shadowRadius = 4
-        nome.layer.shadowOffset = .zero
-        let faixa = selo("✦  ECLIPSE NINJA  •  GUIA DE FORMAÇÃO E TÁTICA  ✦", Cor.vermelho, 11)
-        let tudo = coluna([nome, faixa], 7)
-        tudo.alignment = .center
-        return tudo
+        let marca = letra("Eclipse Ninja", 12, peso: .semibold, cor: Cor.apagada)
+        apertar(marca)
+        return linha([letra(titulo, 24, peso: .bold), marca])
     }
 
     /// "Gaara [Fifth Kazekage]" sem a versão, para um time caber em uma linha.
@@ -2436,36 +2396,36 @@ private final class FolhaDaComp: UIView {
 
     private func resgates(_ evolucao: CompViewController.Evolucao) -> UIView {
         let linhas = evolucao.resgates.enumerated().map { i, resgate -> UIView in
-            let ganho = letra(diferenca(resgate.ganho), 17, peso: .black, cor: Tinta.dourado)
+            let ganho = letra(diferenca(resgate.ganho), 17, peso: .black, cor: Cor.viva)
             apertar(ganho)
             let recruta = letra("Já dá para recrutar", 10, peso: .bold, cor: Tinta.ciano)
-            var partes = [letra(resgate.nome, 12, peso: .bold), letra(resgate.como, 10, cor: Tinta.cinza)]
+            var partes = [letra(resgate.nome, 12, peso: .bold), letra(resgate.como, 10, cor: Cor.apagada)]
             if resgate.recruta { partes.append(recruta) }
             let textos = coluna(partes, 1)
             return linha([numero(i + 1), figura(resgate.retrato, 38, redonda: true), textos, ganho])
         }
-        return painel("O QUE PEGAR NOS SEUS PACOTES", [letra(evolucao.sobreOsResgates, 11)] + linhas)
+        return painel("O que pegar nos seus pacotes", [letra(evolucao.sobreOsResgates, 11)] + linhas)
     }
 
     private func alvos(_ evolucao: CompViewController.Evolucao) -> UIView {
         let linhas = evolucao.alvos.enumerated().map { i, alvo -> UIView in
-            let ganho = letra("+\(decimal(alvo.ganho))", 17, peso: .black, cor: Tinta.dourado)
+            let ganho = letra("+\(decimal(alvo.ganho))", 17, peso: .black, cor: Cor.viva)
             apertar(ganho)
             let textos = coluna([
                 letra(alvo.nome, 12, peso: .bold),
-                letra("\(emTimes(alvo.usam)) \(alvo.origem)", 10, cor: Tinta.cinza),
+                letra("\(emTimes(alvo.usam)) \(alvo.origem)", 10, cor: Cor.apagada),
                 letra("Time: \(resumo(alvo.time))", 10),
             ], 1)
             return linha([numero(i + 1), figura(alvo.retrato, 38, redonda: true), textos, ganho])
         }
         let sobre = letra(evolucao.sobreOsAlvos, 11)
-        let legenda: [UIView] = linhas.isEmpty ? [] : [letra("O número dourado é quantas lutas a mais o time venceria.", 10, cor: Tinta.cinza)]
-        return painel("NINJAS PARA BUSCAR", [sobre] + legenda + linhas)
+        let legenda: [UIView] = linhas.isEmpty ? [] : [letra("O número em destaque é quantas lutas a mais o time venceria.", 10, cor: Cor.apagada)]
+        return painel("Ninjas para buscar", [sobre] + legenda + linhas)
     }
 
     private func principais(_ evolucao: CompViewController.Evolucao) -> UIView {
         let linhas = evolucao.principais.map { principal -> UIView in
-            let vence = letra("\(decimal(principal.vence)) de \(evolucao.lutas)", 13, peso: .black, cor: Tinta.dourado)
+            let vence = letra("\(decimal(principal.vence)) de \(evolucao.lutas)", 13, peso: .black, cor: Cor.viva)
             apertar(vence)
             let nome = principal.nome + (principal.atual ? " (o seu)" : "")
             var partes = [letra(nome, 12, peso: .bold, cor: principal.atual ? Tinta.ciano : .white)]
@@ -2475,12 +2435,12 @@ private final class FolhaDaComp: UIView {
                 partes.append(letra(texto, 11, peso: .bold))
             }
             let time = principal.mesmaFormacao ? "Já é o melhor time dele" : "Melhor time dele"
-            partes.append(letra("\(time): \(resumo(principal.time)). \(emTimes(principal.usam))", 10, cor: Tinta.cinza))
+            partes.append(letra("\(time): \(resumo(principal.time)). \(emTimes(principal.usam))", 10, cor: Cor.apagada))
             let textos = coluna(partes, 1)
             return linha([figura(principal.retrato, 32, redonda: true), textos, vence])
         }
-        let legenda = letra("O número dourado é quantas lutas venceria com o melhor time dele, montado com os seus ninjas.", 10, cor: Tinta.cinza)
-        return painel("SEU PERSONAGEM PRINCIPAL", [letra(evolucao.sobreOPrincipal, 11), legenda] + linhas)
+        let legenda = letra("O número em destaque é quantas lutas venceria com o melhor time dele, montado com os seus ninjas.", 10, cor: Cor.apagada)
+        return painel("Seu personagem principal", [letra(evolucao.sobreOPrincipal, 11), legenda] + linhas)
     }
 
     // MARK: Padrão do ranking
@@ -2491,61 +2451,61 @@ private final class FolhaDaComp: UIView {
 
     private func modelo(_ padrao: CompViewController.Padrao) -> UIView {
         let sobre = letra(padrao.sobreOModelo, 11)
-        guard !padrao.modelo.isEmpty else { return painel("FORMAÇÃO PARA COPIAR", [sobre]) }
-        let ordem = letra("O número é a ordem de ação. A direita é a frente.", 10, cor: Tinta.cinza)
-        return painel("FORMAÇÃO PARA COPIAR", [sobre, ordem, Tabuleiro(padrao.modelo, [], imagens)])
+        guard !padrao.modelo.isEmpty else { return painel("Formação para copiar", [sobre]) }
+        let ordem = letra("O número é a ordem de ação. A direita é a frente.", 10, cor: Cor.apagada)
+        return painel("Formação para copiar", [sobre, ordem, Tabuleiro(padrao.modelo, [], imagens)])
     }
 
     private func ordem(_ padrao: CompViewController.Padrao) -> UIView {
         let linhas = padrao.vezes.enumerated().map { i, vez in
-            linha([numero(i + 1), coluna([letra(vez.quem, 11.5, peso: .bold), letra(vez.onde, 10, cor: Tinta.cinza)], 1)])
+            linha([numero(i + 1), coluna([letra(vez.quem, 11.5, peso: .bold), letra(vez.onde, 10, cor: Cor.apagada)], 1)])
         }
-        return painel("QUEM AGE EM CADA VEZ", [letra(padrao.sobre, 11)] + linhas)
+        return painel("Quem age em cada vez", [letra(padrao.sobre, 11)] + linhas)
     }
 
     private func usados(_ padrao: CompViewController.Padrao) -> UIView {
         let linhas = padrao.ninjas.enumerated().map { i, ninja -> UIView in
-            let times = letra("\(ninja.times) de \(padrao.times)", 14, peso: .black, cor: Tinta.dourado)
+            let times = letra("\(ninja.times) de \(padrao.times)", 14, peso: .black, cor: Cor.viva)
             apertar(times)
             let tem = letra(ninja.tem ? "Você tem" : "Falta", 10, peso: .bold, cor: ninja.tem ? Tinta.ciano : Cor.vermelho)
-            let textos = coluna([letra(ninja.nome, 12, peso: .bold), letra("\(noTopo(ninja.noTopo)) \(ninja.onde)", 10, cor: Tinta.cinza), tem], 1)
+            let textos = coluna([letra(ninja.nome, 12, peso: .bold), letra("\(noTopo(ninja.noTopo)) \(ninja.onde)", 10, cor: Cor.apagada), tem], 1)
             return linha([numero(i + 1), figura(ninja.retrato, 38, redonda: true), textos, times])
         }
-        return painel("NINJAS MAIS USADOS", linhas)
+        return painel("Ninjas mais usados", linhas)
     }
 
     private func trios(_ padrao: CompViewController.Padrao) -> UIView {
         let linhas = padrao.trios.enumerated().map { i, trio -> UIView in
-            let times = letra("\(trio.times)", 14, peso: .black, cor: Tinta.dourado)
+            let times = letra("\(trio.times)", 14, peso: .black, cor: Cor.viva)
             apertar(times)
             let falta = trio.faltam.isEmpty ? "Você tem os três" : "Falta: \(resumo(trio.faltam))"
             let textos = coluna([
                 letra(resumo(trio.ninjas), 11.5, peso: .bold),
-                letra(noTopo(trio.noTopo), 10, cor: Tinta.cinza),
+                letra(noTopo(trio.noTopo), 10, cor: Cor.apagada),
                 letra(falta, 10, peso: .bold, cor: trio.faltam.isEmpty ? Tinta.ciano : Cor.vermelho),
             ], 1)
             return linha([numero(i + 1), textos, times])
         }
-        return painel("TRIOS QUE SE REPETEM", linhas + [letra("Personagem principal: \(padrao.principais).", 10.5, cor: Tinta.cinza)])
+        return painel("Trios que se repetem", linhas + [letra("Personagem principal: \(padrao.principais).", 10.5, cor: Cor.apagada)])
     }
 
     private func hoje(_ evolucao: CompViewController.Evolucao) -> UIView {
         let lutas = { (vence: Double) in "\(self.decimal(vence)) de \(evolucao.lutas) lutas" }
         let negrito = { (time: [String]) in self.letra(time.joined(separator: ", "), 11, peso: .bold) }
         guard let formacao = evolucao.formacao else {
-            return painel("PONTO DE PARTIDA", [
+            return painel("Ponto de partida", [
                 letra("O jogo não disse quais são os três ninjas da sua formação: a comparação parte do melhor time com os que você tem, que venceria \(lutas(evolucao.hoje)):", 11),
                 negrito(evolucao.timeDeHoje),
             ])
         }
         // A melhor já montada: repetir o mesmo time só confundiria.
         if evolucao.principais.contains(where: { $0.atual && $0.mesmaFormacao }) {
-            return painel("PONTO DE PARTIDA", [
+            return painel("Ponto de partida", [
                 letra("Você já usa o melhor time para os ninjas que tem. Com os melhores talentos, venceria \(lutas(formacao.vence)):", 11),
                 negrito(formacao.time),
             ])
         }
-        return painel("PONTO DE PARTIDA", [
+        return painel("Ponto de partida", [
             letra("A formação que você usa hoje, com os melhores talentos, venceria \(lutas(formacao.vence)):", 11),
             negrito(formacao.time),
             letra("Trocando os ninjas pelos melhores que você tem, venceria \(lutas(evolucao.hoje)):", 11),
@@ -2555,12 +2515,12 @@ private final class FolhaDaComp: UIView {
 
     private func confrontos(_ placar: CompViewController.Sugestao.Placar) -> [UIView] {
         // Com a força de verdade, quando veio, é o que o jogador encontraria hoje.
-        let valor = letra("\(placar.comOsAtributos ?? placar.vitorias) de \(placar.times.count)", 24, peso: .black, cor: Tinta.dourado)
+        let valor = letra("\(placar.comOsAtributos ?? placar.vitorias) de \(placar.times.count)", 24, peso: .black, cor: Cor.viva)
         apertar(valor)
         let sobre = placar.comOsAtributos == nil ? "times do ranking vencidos, em força igual" : "times do ranking vencidos hoje, com a força de cada um"
         var tudo: [UIView] = [linha([valor, letra(sobre, 11)])]
         if placar.comOsAtributos != nil {
-            tudo.append(letra("Se todos tivessem a mesma força: \(placar.vitorias) de \(placar.times.count).", 10.5, cor: Tinta.cinza))
+            tudo.append(letra("Se todos tivessem a mesma força: \(placar.vitorias) de \(placar.times.count).", 10.5, cor: Cor.apagada))
         }
         for (venceu, nome, cor) in [(true, "Ganha de", Tinta.ciano), (false, "Perde para", Cor.vermelho)] {
             let times = placar.times.filter { $0.venceu == venceu }
@@ -2574,16 +2534,16 @@ private final class FolhaDaComp: UIView {
     }
 
     private func ladoEsquerdo(_ sugestao: CompViewController.Sugestao) -> [UIView] {
-        let ordem = letra("O número é a ordem de ação. A direita é a frente.", 10, cor: Tinta.cinza)
-        var paineis = [painel("FORMAÇÃO", [ordem, Tabuleiro(sugestao.ninjas, sugestao.casas, imagens)])]
+        let ordem = letra("O número é a ordem de ação. A direita é a frente.", 10, cor: Cor.apagada)
+        var paineis = [painel("Formação", [ordem, Tabuleiro(sugestao.ninjas, sugestao.casas, imagens)])]
         var meios: [UIView] = []
         // Quando não há, a folha diz por quê.
         if sugestao.tatica != nil || !sugestao.sobreATatica.isEmpty {
-            let nome: [UIView] = sugestao.tatica.map { [letra($0, 13, peso: .bold, cor: Tinta.dourado)] } ?? []
-            meios.append(painel("TÁTICA GERAL", nome + [letra(sugestao.sobreATatica, 10.5, cor: Tinta.cinza)]))
+            let nome: [UIView] = sugestao.tatica.map { [letra($0, 13, peso: .bold, cor: Cor.viva)] } ?? []
+            meios.append(painel("Tática", nome + [letra(sugestao.sobreATatica, 10.5, cor: Cor.apagada)]))
         }
         if sugestao.ajuda != nil || !sugestao.sobreAAjuda.isEmpty {
-            meios.append(painel("AJUDA NINJA", ajuda(sugestao.ajuda, sugestao.sobreAAjuda)))
+            meios.append(painel("Ajuda ninja", ajuda(sugestao.ajuda, sugestao.sobreAAjuda)))
         }
         if !meios.isEmpty {
             let par = UIStackView(arrangedSubviews: meios)
@@ -2594,18 +2554,18 @@ private final class FolhaDaComp: UIView {
         if let evoluir = sugestao.ajudaEvoluir {
             // A mesma de cima não repete o desenho.
             let nova = evoluir.nome == sugestao.ajuda?.nome ? nil : evoluir
-            paineis.append(painel("AJUDA NINJA QUE VALE EVOLUIR", ajuda(nova, sugestao.sobreEvoluir)))
+            paineis.append(painel("Ajuda ninja que vale evoluir", ajuda(nova, sugestao.sobreEvoluir)))
         }
         if !sugestao.esotericas.isEmpty {
             let linhas = sugestao.esotericas.enumerated().map { i, vez -> UIView in
-                let numero = letra("\(i + 1)", 15, peso: .heavy, cor: Tinta.dourado)
+                let numero = letra("\(i + 1)", 15, peso: .heavy, cor: Cor.viva)
                 apertar(numero)
                 let rodadas = (vez.rodadas.count > 1 ? "Rodadas " : "Rodada ") + vez.rodadas.map(String.init).joined(separator: ", ")
-                let nomes = coluna([letra(vez.nome, 11.5, peso: .bold), letra(vez.esoterica, 10.5, cor: Tinta.cinza), letra(rodadas, 10.5, cor: Tinta.dourado)], 0)
+                let nomes = coluna([letra(vez.nome, 11.5, peso: .bold), letra(vez.esoterica, 10.5, cor: Cor.apagada), letra(rodadas, 10.5, cor: Cor.viva)], 0)
                 return linha([numero, figura(vez.retrato, 28, redonda: true), nomes])
             }
-            let guardar: [UIView] = sugestao.sobreAsEsotericas.isEmpty ? [] : [letra(sugestao.sobreAsEsotericas, 10.5, cor: Tinta.cinza)]
-            paineis.append(painel("QUAL ESOTÉRICA SOLTAR PRIMEIRO", linhas + guardar))
+            let guardar: [UIView] = sugestao.sobreAsEsotericas.isEmpty ? [] : [letra(sugestao.sobreAsEsotericas, 10.5, cor: Cor.apagada)]
+            paineis.append(painel("Qual esotérica soltar primeiro", linhas + guardar))
         }
         return paineis
     }
@@ -2617,18 +2577,18 @@ private final class FolhaDaComp: UIView {
             talentos.distribution = .fillEqually
             talentos.alignment = .top
             talentos.spacing = 6
-            paineis.append(painel("TALENTOS DO SEU PERSONAGEM", [talentos]))
-            paineis.append(painel("INVOCAÇÃO", ajuda(sugestao.invocacao, sugestao.sobreAInvocacao)))
+            paineis.append(painel("Talentos do seu personagem", [talentos]))
+            paineis.append(painel("Invocação", ajuda(sugestao.invocacao, sugestao.sobreAInvocacao)))
         }
-        if !sugestao.corrente.isEmpty { paineis.append(painel("MAIOR CORRENTE (COMBO)", [corrente(sugestao)])) }
-        paineis.append(painel("NÚMEROS DO TIME", numeros(sugestao)))
-        if let placar = sugestao.placar { paineis.append(painel("CONTRA O RANKING", confrontos(placar))) }
+        if !sugestao.corrente.isEmpty { paineis.append(painel("Maior corrente (combo)", [corrente(sugestao)])) }
+        paineis.append(painel("Números do time", numeros(sugestao)))
+        if let placar = sugestao.placar { paineis.append(painel("Contra o ranking", confrontos(placar))) }
         return paineis
     }
 
     private func ajuda(_ item: CompViewController.Item?, _ sobre: String) -> [UIView] {
         let quem: [UIView] = item.map { [linha([figura($0.icone, 34, redonda: true), letra($0.nome, 11.5, peso: .bold)])] } ?? []
-        return quem + [letra(sobre, 10.5, cor: Tinta.cinza)]
+        return quem + [letra(sobre, 10.5, cor: Cor.apagada)]
     }
 
     private func talento(_ item: CompViewController.Item) -> UIView {
@@ -2645,8 +2605,8 @@ private final class FolhaDaComp: UIView {
             let bola = numero(i + 1)
             bolas.append(bola)
             let retrato = sugestao.ninjas.first { $0.nome == elo.quem }?.retrato ?? ""
-            let nomes = coluna([letra(elo.quem, 11, peso: .bold), letra(elo.habilidade.nome, 10, cor: Tinta.cinza)], 0)
-            let depois = selo(elo.depois.uppercased(), Tinta.doEstado(elo.depois), 8.5)
+            let nomes = coluna([letra(elo.quem, 11, peso: .bold), letra(elo.habilidade.nome, 10, cor: Cor.apagada)], 0)
+            let depois = selo(elo.depois, Tinta.doEstado(elo.depois), 8.5)
             return linha([bola, figura(retrato, 27, redonda: true), figura(elo.habilidade.icone, 27, redonda: false), nomes, depois])
         }
         let tudo = coluna(linhas, 5)
@@ -2668,7 +2628,7 @@ private final class FolhaDaComp: UIView {
 
     private func numeros(_ sugestao: CompViewController.Sugestao) -> [UIView] {
         let nomes = ["Esotérica", "Perseguição", "Ataque básico"]
-        let cores = [Tinta.roxo, Tinta.laranja, Tinta.azul]
+        let cores = [Tinta.roxo, Cor.vermelho, Tinta.azul]
         let partes = zip(zip(nomes, cores), sugestao.dano).map { ($0.0, $0.1, $1) }
         let legendas = partes.map { nome, cor, quanto -> UIView in
             let ponto = UIView()
@@ -2680,27 +2640,27 @@ private final class FolhaDaComp: UIView {
         let legenda = UIStackView(arrangedSubviews: legendas + [UIView()])
         legenda.spacing = 12
         let media = String(format: "%.1f", sugestao.perseguicoesPorRodada).replacingOccurrences(of: ".", with: ",")
-        let valor = letra(media, 24, peso: .black, cor: Tinta.dourado)
+        let valor = letra(media, 24, peso: .black, cor: Cor.viva)
         apertar(valor)
         var tudo: [UIView] = [
-            letra("De onde vem o dano", 10, cor: Tinta.cinza),
+            letra("De onde vem o dano", 10, cor: Cor.apagada),
             barra(partes.map { ($0.1, $0.2) }),
             legenda,
             linha([valor, letra("perseguições por rodada, em média", 11)]),
         ]
         if !sugestao.usados.isEmpty {
-            tudo.append(letra("Uso em \(sugestao.timesDoRanking) times do ranking", 10, cor: Tinta.cinza))
+            tudo.append(letra("Uso em \(sugestao.timesDoRanking) times do ranking", 10, cor: Cor.apagada))
             let usados = UIStackView(arrangedSubviews: sugestao.usados.map { usado in
                 let retrato = sugestao.ninjas.first { $0.nome == usado.nome }?.retrato
                 let nome = letra(separar(usado.nome).0, 10, peso: .semibold)
-                let textos = coluna([nome, letra("\(usado.times)", 13, peso: .black, cor: Tinta.dourado)], 0)
+                let textos = coluna([nome, letra("\(usado.times)", 13, peso: .black, cor: Cor.viva)], 0)
                 return linha((retrato.map { [figura($0, 27, redonda: true)] } ?? []) + [textos], 5)
             })
             usados.distribution = .fillEqually
             usados.spacing = 8
             tudo.append(usados)
         }
-        tudo.append(letra("\(sugestao.observacao) Estimativa pelas fichas do jogo.", 9.5, cor: Tinta.cinza))
+        tudo.append(letra("\(sugestao.observacao) Estimativa pelas fichas do jogo.", 9.5, cor: Cor.apagada))
         return tudo
     }
 
@@ -2729,23 +2689,18 @@ private final class FolhaDaComp: UIView {
     // MARK: Peças
 
     private func painel(_ titulo: String, _ partes: [UIView]) -> UIView {
-        let estrela = letra("✦", 12, cor: Cor.vermelho)
-        apertar(estrela)
-        let traco = UIView()
-        traco.backgroundColor = Cor.vermelho.withAlphaComponent(0.55)
-        traco.heightAnchor.constraint(equalToConstant: 1).isActive = true
-        let topo = coluna([linha([letra(titulo, 11.5, peso: .heavy), estrela]), traco], 4)
+        let topo = letra(titulo, 14, peso: .bold)
         // O que sobra de altura fica embaixo, sem esticar os textos.
         let sobra = UIView()
         sobra.setContentHuggingPriority(.init(1), for: .vertical)
         let dentro = coluna([topo] + partes + [sobra], 6)
         dentro.setCustomSpacing(0, after: partes.last ?? topo)
         dentro.isLayoutMarginsRelativeArrangement = true
-        dentro.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 7, leading: 10, bottom: 9, trailing: 10)
-        dentro.backgroundColor = Tinta.painel
-        dentro.layer.cornerRadius = 9
+        dentro.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 11, trailing: 12)
+        dentro.backgroundColor = Cor.cartao
+        dentro.layer.cornerRadius = 14
         dentro.layer.borderWidth = 1
-        dentro.layer.borderColor = Cor.vermelho.withAlphaComponent(0.7).cgColor
+        dentro.layer.borderColor = Cor.borda.cgColor
         return dentro
     }
 
@@ -2786,10 +2741,10 @@ private final class FolhaDaComp: UIView {
     private func figura(_ nome: String, _ lado: CGFloat, redonda: Bool) -> UIView {
         let imagem = UIImageView(image: imagens[nome])
         imagem.contentMode = .scaleAspectFill
-        imagem.backgroundColor = Tinta.casa
+        imagem.backgroundColor = Cor.campo
         imagem.layer.cornerRadius = redonda ? lado / 2 : 5
         imagem.layer.borderWidth = 1.2
-        imagem.layer.borderColor = Tinta.laranja.cgColor
+        imagem.layer.borderColor = Cor.borda.cgColor
         imagem.clipsToBounds = true
         medir(imagem, lado, lado)
         return imagem
@@ -2887,7 +2842,6 @@ private enum Cor {
     static let apagada = UIColor(white: 0.78, alpha: 1)
     /// O vermelho das letras, mais claro que o das bordas.
     static let viva = UIColor(red: 1, green: 0.36, blue: 0.47, alpha: 1)
-    static let fundo = UIColor(red: 0.05, green: 0.02, blue: 0.04, alpha: 1)
 }
 
 final class EntradaViewController: UIViewController, UITextFieldDelegate {

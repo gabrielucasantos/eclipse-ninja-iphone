@@ -122,7 +122,7 @@ jobs:
           xcrun -sdk iphoneos swiftc $LIGAR -target arm64-apple-ios16.0 \
             -L"$APP/Frameworks" -o "$APP/EclipseNinja"
           strip -x "$APP/EclipseNinja"
-          cp AppNativo/Info.plist AppNativo/AppIcon*.png AppNativo/fundo.jpg "$APP/"
+          cp AppNativo/Info.plist AppNativo/AppIcon*.png AppNativo/fundo.jpg AppNativo/aviso.wav "$APP/"
           plutil -lint "$APP/Info.plist"
           codesign --force --sign - "$APP/Frameworks/libnativo.dylib"
           codesign --force --sign - "$APP"
@@ -146,7 +146,7 @@ jobs:
           xcrun -sdk iphonesimulator swiftc $LIGAR -target arm64-apple-ios16.0-simulator \
             -L"$APP/Frameworks" -o "$APP/EclipseNinja"
           sed 's/iPhoneOS/iPhoneSimulator/' AppNativo/Info.plist > "$APP/Info.plist"
-          cp AppNativo/AppIcon*.png AppNativo/fundo.jpg "$APP/"
+          cp AppNativo/AppIcon*.png AppNativo/fundo.jpg AppNativo/aviso.wav "$APP/"
           codesign --force --sign - "$APP/Frameworks/libnativo.dylib"
           codesign --force --sign - "$APP"
           ID=$(xcrun simctl list devices available | grep -E 'iPhone' | grep -oE '[0-9A-F-]{36}' | head -1)

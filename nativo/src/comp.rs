@@ -49,6 +49,8 @@ pub enum Aba {
     Apice,
     /// O que os times do ranking têm em comum, sem simular nada.
     Padrao,
+    /// O evento da raposa de nove caudas.
+    Raposa,
 }
 
 struct Regra {
@@ -65,7 +67,7 @@ struct Regra {
 
 const TROQUE: &str = "A Ilusão usa a formação normal do jogo: troque o time ao mudar de teste.";
 
-const REGRAS: [Regra; 4] = [
+const REGRAS: [Regra; 5] = [
     // Gamachu pode ser derrubado e lançado, e é imune a buffs e debuffs.
     Regra { titulo: "Teste de Força (Perseguição)", pesos: [1.0, 11.0, 1.0], inimigos: &[TERRA], recado: TROQUE, rodadas: 10 },
     Regra {
@@ -83,7 +85,20 @@ const REGRAS: [Regra; 4] = [
         recado: "A nota conta dano e vida; as lutas contam também cura, escudo e controle, pelo texto das habilidades.",
         rodadas: 5,
     },
+    // O 30101999 de `BattleNpcCFG.xml`: ocupa 3x3 mas é um alvo só, defende igual taijutsu e ninjutsu, não tem fraqueza
+    // e é imune a debuffs. A bomba dela é preparada na terceira rodada e cai na quarta.
+    Regra {
+        titulo: "Raposa de Nove Caudas",
+        pesos: [1.0; 3],
+        inimigos: &[0],
+        recado: "Aplique antes de entrar no evento: ele usa a formação normal. A conta é o dano nas 4 primeiras rodadas, porque na \
+            terceira ela prepara a bomba que derruba o time. Quebrar o escudo que ela levanta cancela a bomba: guarde o que puder \
+            para essa hora. Controle e debuff não pegam nela.",
+        rodadas: 4,
+    },
 ];
+/// A ficha da raposa diz que ela é imune a debuffs, e não se flutuar e cair contam: a corrente vale um pouco menos.
+const DUVIDA_DA_CORRENTE: f64 = 0.25;
 
 impl Aba {
     /// O número do botão da tela.
@@ -95,6 +110,7 @@ impl Aba {
             4 => Self::Evoluir,
             5 => Self::Apice,
             6 => Self::Padrao,
+            7 => Self::Raposa,
             _ => Self::Forca,
         }
     }
@@ -104,9 +120,17 @@ impl Aba {
         matches!(self, Self::Pvp | Self::Evoluir | Self::Padrao)
     }
 
+    /// A posição em `REGRAS` e em `Habilidade::rende`.
+    fn indice(self) -> usize {
+        match self {
+            Self::Evoluir | Self::Apice | Self::Padrao => Self::Pvp as usize,
+            Self::Raposa => REGRAS.len() - 1,
+            _ => self as usize,
+        }
+    }
+
     fn regra(self) -> &'static Regra {
-        let onde = if matches!(self, Self::Evoluir | Self::Apice | Self::Padrao) { Self::Pvp } else { self };
-        &REGRAS[onde as usize]
+        &REGRAS[self.indice()]
     }
 }
 
@@ -191,6 +215,12 @@ struct Habilidade {
     /// Quantos inimigos acerta, e o que faz além do dano.
     alvos: usize,
     apoio: duelo::Apoio,
+    /// O que a barreira da esotérica dá ao time. Só conta na raposa, como os dois abaixo.
+    barreira: Option<Bonus>,
+    /// Com a barreira de pé, quem a lançou bate sozinho no começo da vez, e não ao lançar.
+    barreira_bate: bool,
+    /// Quantos ataques padrão a esotérica dá a mais a quem a solta.
+    ataques_a_mais: usize,
 }
 
 impl Habilidade {
@@ -259,7 +289,7 @@ enum Para {
 }
 
 /// O efeito de uma passiva, tirado do texto dela. As porcentagens são inteiras: 30 é +30%.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 struct Bonus {
     /// Vazio é sempre. Com mais de um, todos somam para o mesmo teto.
@@ -286,7 +316,7 @@ struct Bonus {
     soma: Soma,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct Soma {
     ataque: f64,
@@ -335,10 +365,12 @@ fn bonus_da(id: u32) -> Option<(usize, &'static [Bonus])> {
 
 /// Um ninja da ajuda ninja que aumenta o dano do time, com os efeitos dele em cada nível.
 struct Ajuda {
+    /// O que o servidor usa.
+    numero: u32,
     id: u32,
     nome: String,
-    /// Só vale contra quem é imune a debuffs, como o chefe da Força.
-    so_na_forca: bool,
+    /// Só vale contra quem é imune a debuffs, como o chefe da Força e a raposa.
+    so_na_imune: bool,
     niveis: Vec<Vec<Bonus>>,
 }
 
@@ -359,7 +391,7 @@ fn ajudas() -> &'static BTreeMap<u32, Ajuda> {
         id: u32,
         nome: String,
         #[serde(default)]
-        so_na_forca: bool,
+        so_na_imune: bool,
         /// Como os das passivas, mas com um número por nível.
         efeitos: Vec<serde_json::Map<String, serde_json::Value>>,
     }
@@ -379,7 +411,7 @@ fn ajudas() -> &'static BTreeMap<u32, Ajuda> {
         };
         let ler = |texto: Texto| {
             let niveis = (0..NIVEIS_DA_AJUDA).map(|nivel| texto.efeitos.iter().map(|e| no_nivel(e, nivel)).collect());
-            (texto.numero, Ajuda { id: texto.id, niveis: niveis.collect(), nome: texto.nome, so_na_forca: texto.so_na_forca })
+            (texto.numero, Ajuda { numero: texto.numero, id: texto.id, niveis: niveis.collect(), nome: texto.nome, so_na_imune: texto.so_na_imune })
         };
         textos.into_iter().map(ler).collect()
     })
@@ -527,6 +559,34 @@ fn alvos(descricao: &str) -> usize {
     maior
 }
 
+/// O que a barreira dá ao time: "aumenta em 40% os atributos ataque e ninjutsu das unidades de vento". Vale até ser
+/// lançada de novo: dura três rodadas, e a recarga também é de três.
+fn ler_barreira(descricao: &str) -> Option<Bonus> {
+    const QUEM: [(&str, i32); 9] = [
+        ("água", -1), ("fogo", -2), ("fire", -2), ("vento", -3), ("relâmpago", -4), ("lightning", -4), ("terra", -5), ("earth", -5),
+        ("konoha", 1),
+    ];
+    let frase = descricao.split(". ").find(|f| f.contains("aument") && f.contains("ataque e") && f.contains("ninjutsu") && f.contains('%'))?;
+    let antes = frase[..frase.find('%')?].trim_end();
+    let quanto = antes.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    let mut grupos: Vec<i32> = QUEM.iter().filter(|(nome, _)| frase.contains(nome)).map(|(_, grupo)| *grupo).collect();
+    grupos.dedup();
+    if !descricao.contains("barreira") || grupos.is_empty() {
+        return None;
+    }
+    let soma = Soma { ataque: quanto, ninjutsu: quanto, ..Soma::default() };
+    Some(Bonus { quando: vec![Quando::Esoterica], para: Para::Time, grupos, max: 1, soma, ..Bonus::default() })
+}
+
+/// "recebe 2 ataques extra padrão".
+fn ataques_a_mais(descricao: &str) -> usize {
+    let palavras: Vec<_> = descricao.split_whitespace().collect();
+    let achado = palavras.windows(4).find(|p| {
+        matches!(p[0], "recebe" | "receives") && (p[2].starts_with("ataque") && p[3].starts_with("extra") || p[2] == "extra" && p[3] == "standard")
+    });
+    achado.and_then(|p| p[1].parse().ok()).unwrap_or(0)
+}
+
 fn ler_habilidade(linha: &Linha) -> Habilidade {
     let descricao = limpo(um(linha, "desc"));
     let tipo: u32 = numero(linha, "type");
@@ -553,8 +613,11 @@ fn ler_habilidade(linha: &Linha) -> Habilidade {
     });
     // Há passivas que batem sozinhas em toda rodada.
     if tipo > 2 {
-        rende[Aba::Pvp as usize] = apoio.golpe * quantos.min(TAMANHO_DO_TIME) as f64;
+        for aba in [Aba::Pvp, Aba::Raposa] {
+            rende[aba.indice()] = apoio.golpe * quantos.min(aba.regra().inimigos.len()) as f64;
+        }
     }
+    let barreira = ler_barreira(&descricao).filter(|_| tipo == 2);
     Habilidade {
         id: numero(linha, "id"),
         nome: um(linha, "name").to_owned(),
@@ -580,6 +643,9 @@ fn ler_habilidade(linha: &Linha) -> Habilidade {
         rende,
         alvos: quantos,
         apoio,
+        barreira_bate: barreira.is_some() && descricao.contains("antes da primeira a"),
+        barreira,
+        ataques_a_mais: if tipo == 2 { ataques_a_mais(&descricao) } else { 0 },
     }
 }
 
@@ -1017,7 +1083,7 @@ impl<'a> Unidade<'a> {
         };
         // O crítico dá metade do dano a mais.
         let aumentos = (1.0 + aumento / 100.0) * (1.0 + (do_tipo + soma.dano) / 100.0) * (1.0 + soma.critico.min(100.0) / 200.0);
-        aumentos * habilidade.rende[aba as usize]
+        aumentos * habilidade.rende[aba.indice()]
     }
 
     /// Começa ou continua alguma corrente, ou ajuda quem está nela.
@@ -1076,7 +1142,7 @@ struct Luta<'a> {
     inteiro: [f64; TAMANHO_DO_TIME],
     /// Quanto o ataque e o ninjutsu de cada um aumentam por estar com escudo.
     reforco: [f64; TAMANHO_DO_TIME],
-    /// Que parte dos adversários de pé corta a corrente. Só no duelo.
+    /// Que parte dos adversários de pé corta a corrente, no duelo e na raposa.
     blindados: f64,
     /// O que cada golpe fez, quando há um adversário para sofrer.
     golpes: Option<Vec<duelo::Golpe>>,
@@ -1123,6 +1189,12 @@ impl<'a> Luta<'a> {
                 }
             }
         }
+        // Só uma barreira fica de pé: a do primeiro que tem uma.
+        let barreiras = habilidades.iter().enumerate().flat_map(|(dono, lista)| lista.iter().map(move |h| (dono, *h)));
+        let barreira = barreiras.filter(|_| aba == Aba::Raposa).find_map(|(dono, h)| Some((dono, h.barreira.as_ref()?)));
+        if let Some((dono, bonus)) = barreira {
+            ativar(&mut ativos, bonus, Some(dono), &unidades);
+        }
         for bonus in da_ajuda {
             ativar(&mut ativos, bonus, None, &unidades);
         }
@@ -1148,7 +1220,7 @@ impl<'a> Luta<'a> {
             prontas: [0; TAMANHO_DO_TIME],
             inteiro: [1.0; TAMANHO_DO_TIME],
             reforco: [0.0; TAMANHO_DO_TIME],
-            blindados: 0.0,
+            blindados: if aba == Aba::Raposa { DUVIDA_DA_CORRENTE } else { 0.0 },
             golpes: None,
         }
     }
@@ -1239,10 +1311,15 @@ impl<'a> Luta<'a> {
                 self.prontas[quem] = rodada + habilidade.recarga.max(1);
                 ataca = habilidade.imediata;
                 self.resultado.soltaram[quem] |= 1 << rodada;
-                self.atacar(quem, i, rodada);
+                if !(self.aba == Aba::Raposa && habilidade.barreira_bate) {
+                    self.atacar(quem, i, rodada);
+                }
                 self.acontecer(Quando::Esoterica, Some(quem), rodada);
-                if self.aba == Aba::Pvp && habilidade.apoio.ataque_extra {
+                if matches!(self.aba, Aba::Pvp | Aba::Raposa) && habilidade.apoio.ataque_extra {
                     self.atacar_mais_uma_vez(rodada);
+                }
+                if self.aba == Aba::Raposa {
+                    (0..habilidade.ataques_a_mais).for_each(|_| self.atacar_na_vez(quem, rodada));
                 }
             }
         }
@@ -1251,7 +1328,11 @@ impl<'a> Luta<'a> {
 
     /// O golpe que a passiva dá sozinha, uma vez por rodada. As variantes do mesmo golpe não somam.
     fn bater_sozinho(&mut self, quem: usize) {
-        let vale = |h: &Habilidade| h.rende[self.aba as usize];
+        let da_barreira = self.habilidades[quem].iter().copied().find(|h| h.barreira_bate);
+        if let Some(barreira) = da_barreira.filter(|_| self.aba == Aba::Raposa && self.resultado.soltaram[quem] != 0) {
+            self.bater(quem, barreira, 1.0);
+        }
+        let vale = |h: &Habilidade| h.rende[self.aba.indice()];
         let golpes = self.habilidades[quem].iter().copied().filter(|h| h.tipo > 2 && vale(h) > 0.0);
         if let Some(maior) = golpes.max_by(|a, b| vale(a).total_cmp(&vale(b))) {
             self.bater(quem, maior, 1.0);
@@ -2070,6 +2151,9 @@ pub struct Sugestao {
     /// A que persegue com o principal: a equipada ou, onde todas estão liberadas, a escolhida.
     pub invocacao: Option<Item>,
     pub sobre_a_invocacao: String,
+    /// O que `en_aplicar` espera para deixar tudo pronto, separado por `;`: os números dos talentos, o da invocação onde a
+    /// comp a escolhe, o nome da tática e o número da ajuda ninja.
+    pub para_o_resto: String,
     pub tatica: Option<String>,
     /// O que a tática soma em cada casa, vazio nas que não ganham nada.
     pub casas: Vec<String>,
@@ -2274,7 +2358,7 @@ fn preparar<'a>(
     let sem_tatica = porque(taticas.as_ref().map(Vec::len), NIVEL_DAS_TATICAS, "Nenhuma das que você aprendeu (#) aumenta o dano deste time.");
     let sem_ajuda = porque(ajudas.as_ref().map(Vec::len), NIVEL_DA_AJUDA, "Nenhum dos que você liberou (#) aumenta o dano deste time.");
     let aviso = (!avisos.is_empty()).then(|| avisos.join(" "));
-    let serve = |ajuda: &&'static Ajuda| aba == Aba::Forca || !ajuda.so_na_forca;
+    let serve = |ajuda: &&'static Ajuda| matches!(aba, Aba::Forca | Aba::Raposa) || !ajuda.so_na_imune;
     let ajudas = ajudas.into_iter().flatten().filter_map(|(numero, nivel)| {
         let nivel = (nivel as usize).clamp(1, NIVEIS_DA_AJUDA) - 1;
         Some((ajuda_do(numero).filter(serve)?, nivel))
@@ -2539,6 +2623,12 @@ impl Busca<'_> {
             ninjas: ninjas.collect(),
             esotericas,
             sobre_as_esotericas,
+            para_o_resto: {
+                let ids: Vec<_> = self.escolhidos(time).map(|id| id.to_string()).collect();
+                let numero = |numero: Option<u32>| numero.map_or(String::new(), |numero| numero.to_string());
+                let nome = postos.tatica.map_or("", |i| &self.taticas[i].nome);
+                format!("{};{};{nome};{}", ids.join(","), numero(time.invocacao), numero(ajuda.map(|(ajuda, _)| ajuda.numero)))
+            },
             talentos: talentos.filter_map(|id| self.fichas.habilidades.get(id)).map(item).collect(),
             sobre_a_invocacao: match invocacao {
                 Some(_) if time.invocacao.is_some() => "Todas estão liberadas aqui: esta é a que mais rende neste time.",
@@ -2605,7 +2695,7 @@ mod tests {
         assert_eq!(nomes(Aba::Forca).iter().filter(|nome| nome.starts_with('P')).count(), 3);
         assert_eq!(nomes(Aba::Coracao).iter().filter(|nome| nome.starts_with('E')).count(), 3);
         assert!(nomes(Aba::Vontade).contains(&"A1".to_owned()));
-        assert_eq!([0, 1, 2, 3, 4, 5].map(|n| Aba::nova(n) as usize), [0, 1, 2, 3, 4, 5]);
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|n| Aba::nova(n) as usize), [0, 1, 2, 3, 4, 5, 6, 7]);
         // Quem troca de aba não espera a busca da outra.
         assert!(montar(&fichas, conta(meus(&ids)), Aba::Pvp, &|| true).is_err());
     }
@@ -2622,7 +2712,7 @@ mod tests {
         let invocacao = |id: u32| Habilidade { id, nome: format!("H{id}"), ..habilidade(1) };
         // A equipada persegue o que ninguém causa; a outra segue os ataques.
         fichas.habilidades.insert(20_000_621, invocacao(20_000_621));
-        fichas.habilidades.insert(20_000_640, Habilidade { persegue: BAIXA | ALTA | QUEDA | REPULSA, alvos: 4, vezes: 2, rende: [4.0; 4], ..invocacao(20_000_640) });
+        fichas.habilidades.insert(20_000_640, Habilidade { persegue: BAIXA | ALTA | QUEDA | REPULSA, alvos: 4, vezes: 2, rende: [4.0; REGRAS.len()], ..invocacao(20_000_640) });
         let com_forca = |mut ninja: Ninja, preco: u32| {
             let forca = 1000.0 * f64::from(preco.max(1));
             (ninja.ataque, ninja.ninjutsu, ninja.vida) = (Some(forca), Some(forca), Some(100.0));
@@ -3068,7 +3158,7 @@ mod tests {
     }
 
     fn habilidade(tipo: u32) -> Habilidade {
-        Habilidade { tipo, taijutsu: true, chance: 1.0, golpes: 1, vezes: 1, imediata: true, rende: [1.0; 4], ..Default::default() }
+        Habilidade { tipo, taijutsu: true, chance: 1.0, golpes: 1, vezes: 1, imediata: true, rende: [1.0; REGRAS.len()], ..Default::default() }
     }
 
     #[test]
@@ -3522,6 +3612,38 @@ mod tests {
         assert!(margem(None, None, 70.0) > 0.05 && margem(None, None, 30.0) < -0.05);
     }
 
+    /// Na raposa contam a barreira, quem ela ajuda e os ataques a mais; nas outras abas, não.
+    #[test]
+    fn a_raposa_conta_as_barreiras() {
+        let konoha = "Lança o A verdadeira criação de florestas profundas Barreira para 3 assaltos. Konoha ninjas no campo aliado terá o seu Ataque e Ninjutsu aumentou 40% e antes da primeira acção de Hashirama numa rodada, causa danos até 2 unidades na formação do oponente.";
+        let agua = "Lança uma barreira, aumenta o ataque e o Ninjutsu em 50% para unidades de atributos de água na sua formação. Quando esta barreira estiver ativa, os atributos de vento sofrem danos.";
+        let ler = |texto: &str| ler_barreira(&limpo(texto)).map(|b| (b.grupos, b.soma.ataque));
+        assert_eq!(ler(konoha), Some((vec![1], 40.0)));
+        assert_eq!(ler(agua), Some((vec![-1], 50.0)));
+        assert_eq!(ler("Aumenta o ataque e o ninjutsu em 20%."), None);
+        assert_eq!(ataques_a_mais(&limpo("torna-se imune a Debuffs e recebe 2 Ataques Extra Padrão.")), 2);
+
+        let campos = [("id", "9"), ("type", "2"), ("type1", "0"), ("desc", konoha), ("isImmediately", "0"), ("cd", "3")];
+        let barreira = ler_habilidade(&campos.map(|(campo, valor)| (campo.to_owned(), vec![valor.to_owned()])).into());
+        assert!(barreira.barreira_bate);
+        let padrao = habilidade(0);
+        let dano = |aba: Aba, grupo: i32, esoterica: &Habilidade| {
+            let grupos = [grupo];
+            let unidade = Unidade {
+                id: 1, nome: "", pessoa: "", serie: 0, grupos: &grupos, ataque: 100.0, ninjutsu: 100.0, vida: 100.0, defesa: 0.0,
+                resistencia: 0.0, iniciativa: None, habilidades: Vec::new(),
+            };
+            let habilidades = vec![vec![esoterica, &padrao], vec![&padrao], vec![], vec![]];
+            Luta::nova(aba, [&unidade; 4], habilidades, &[]).lutar([true; 4]).dano.round()
+        };
+        // Lança na primeira e na quarta: ela bate três vezes sozinha e ataca duas; o outro ataca quatro. Tudo com 40%.
+        assert_eq!(dano(Aba::Raposa, 1, &barreira), 1.4 * 900.0);
+        assert_eq!(dano(Aba::Raposa, 7, &barreira), 900.0);
+        let extra = Habilidade { ataques_a_mais: 2, recarga: 9, rende: [0.0; REGRAS.len()], ..habilidade(2) };
+        assert_eq!(dano(Aba::Raposa, 1, &extra), 1000.0);
+        assert_eq!(dano(Aba::Forca, 1, &extra), 2000.0);
+    }
+
     /// Golpe misto usa a média dos dois atributos, e a passiva que bate sozinha entra na conta só no PvP.
     #[test]
     fn os_golpes_mistos_e_os_das_passivas_contam() {
@@ -3536,7 +3658,7 @@ mod tests {
         let dragao = ler("4", "No início de rodadas ímpares, causa danos inevitáveis até 4 unidades na formação na frente. No início das rondas pares, executa Infusão em Fogo.");
         assert!(dragao.misto && dragao.apoio.inevitavel);
         assert_eq!((dragao.rende[Aba::Pvp as usize], dragao.rende[Aba::Forca as usize]), (4.0, 0.0));
-        assert_eq!(ler("3", "Cada vez que causa danos, aumenta o seu Ninjutsu em 5%.").rende, [0.0; 4]);
+        assert_eq!(ler("3", "Cada vez que causa danos, aumenta o seu Ninjutsu em 5%.").rende, [0.0; REGRAS.len()]);
         let apoio = |texto: &str| duelo::ler_apoio(&limpo(texto));
         assert!(apoio("Sasuke tem Super Armadura, é imune a Debuffs").armadura);
         let contra = apoio("Causa Suprimir a super armadura para 1 rodada até 7 unidades");
@@ -3766,7 +3888,7 @@ mod tests {
             let para_as_outras = conta.clone();
             let montagem = na_forca(&fichas, conta);
             println!("{quantos} ninjas em {:?}: {montagem:#?}", inicio.elapsed());
-            for aba in [Aba::Coracao, Aba::Vontade, Aba::Pvp].into_iter().filter(|_| !exato) {
+            for aba in [Aba::Coracao, Aba::Vontade, Aba::Pvp, Aba::Raposa].into_iter().filter(|_| !exato) {
                 let inicio = std::time::Instant::now();
                 let montagem = montar(&fichas, para_as_outras.clone(), aba, &|| false).unwrap();
                 println!("{aba:?} em {:?}", inicio.elapsed());

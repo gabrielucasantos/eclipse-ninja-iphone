@@ -176,6 +176,8 @@ package majorRole.commands {
     import majorRole.model.TalentSkillManager;
 
     public class RequestGetTalentCommand extends Command {
+        private var pagina:int;
+        public function RequestGetTalentCommand(pagina:int) { this.pagina = pagina; }
         override public function nome():String { return "talentos"; }
         override public function responder():void {
             var quatro:Array = [], doze:Array = [];
@@ -183,7 +185,7 @@ package majorRole.commands {
                 if (i <= 4) quatro.push({id: i, unlockLevel: 1});
                 doze.push({id: 10 + i, unlockLevel: 1});
             }
-            TalentSkillManager.instance.talentDict[0] = {beast: 0, talentPageData: {
+            TalentSkillManager.instance.talentDict[pagina] = {beast: 0, talentPageData: {
                 specialGroupData: {skillDatas: quatro},
                 normalGroupData: {skillDatas: quatro},
                 skillGroupDatas: [{skillDatas: doze}]
@@ -199,9 +201,10 @@ package majorRole.model {
     public class TalentSkillManager {
         public static var instance:TalentSkillManager = new TalentSkillManager();
         public var currentTalentPage:int = 0;
-        public var talentDict:Object = {0: {}};
+        public var talentDict:Object = {0: {}, 19: {}};
         public function getTalentAndListen(type:int, listener:Function, refresh:Boolean):Array {
-            if (type == 1 && listener == null && refresh && !talentDict[0].talentPageData) new RequestGetTalentCommand().call();
+            var pagina:int = type == 24 ? 19 : 0;
+            if (listener == null && refresh && !talentDict[pagina].talentPageData) new RequestGetTalentCommand(pagina).call();
             return [];
         }
     }

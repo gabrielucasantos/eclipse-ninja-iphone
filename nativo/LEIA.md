@@ -16,9 +16,20 @@ O Ruffle roda dentro do app, sem navegador.
   diz quanto cada ninja ajuda. Guarda 40 lutas por patente e 40 do PvP, por 90 dias, em `lutas-<conta>.json`. A melhor comp
   usa isso para sugerir um time só: mantém o que vence e troca o que perde. No relatório, as linhas começam com "Lutas:".
 - `nativo/src/aplicar.rs`: põe a comp na formação do jogo, a normal ou a do Teste do Ápice, com o comando de quando se
-  arrasta um ninja. Um de cada vez, conferindo; se o jogo recusar, devolve a formação de antes. Não mexe em talentos,
-  invocação nem tática. Só o `RequestFormationCommand` diz como a formação está: o que traz os ninjas junto esconde os
-  erros. No relatório, as linhas começam com "Aplicar:".
+  arrasta um ninja. Um de cada vez, conferindo; se o jogo recusar, devolve a formação de antes. Só o
+  `RequestFormationCommand` diz como a formação está: o que traz os ninjas junto esconde os erros. No relatório, as
+  linhas começam com "Aplicar:".
+- `nativo/src/aplicar/talentos.rs`: se o jogador quiser, troca depois os talentos e, no Teste do Ápice, a invocação, com a
+  mensagem da tela de talentos. Vai tudo junto, e o que vale é a releitura no fim. O Ápice tem a página 19, só dele; os
+  pedidos dela usam o 24.
+- As outras etapas de "Tudo", só na formação normal, em `nativo/src/aplicar/`: `tatica.rs`, `ajuda.rs`, `equipamentos.rs`,
+  `links.rs` (Assist Links; `links.txt` tem a série e os ninjas de cada carta) e `tesouros.rs`. Os mais fortes vão para quem
+  age primeiro. Cada uma lê, faz só o que falta e lê de novo; um problema em uma não para as outras. Param tudo: uma luta, a
+  segunda senha e a carteira baixar. `mensagem.rs` envia as mensagens que não têm comando pronto: sem um ouvinte, a tela de
+  espera do jogo não fecha mais. Não acrescente mensagens sem conferir no código do jogo: as vizinhas das usadas gastam itens,
+  destroem tesouros ou limpam os links dos outros ninjas.
+- `AppNativo/aviso.wav`: o som dos avisos, um trecho da música de vitória do jogo (`btl_rslt.mp3`), mais baixo.
+- O modo da raposa é a aba 7 de `comp.rs`: a comp conta as barreiras do Evento Kurama.
 - `AppNativo/`: telas, toque, teclado, som e medição.
 
 O motor é o Ruffle `nightly-2026-12-17` com `motor/memoria.patch`, em `nativo/ruffle`, e o wgpu-core com

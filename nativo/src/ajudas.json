@@ -10,7 +10,7 @@
 {"numero": 9, "id": 11007101, "nome": "Onoki [The Third Tsuchikage]", "efeitos": [{"para": "time", "grupos": [-5], "ninjutsu": [2, 4, 6, 8, 11, 14, 17, 20]}]},
 {"numero": 10, "id": 11008201, "nome": "Akatsuchi", "efeitos": [{"para": "time", "grupos": [-5], "ataque": [2, 4, 6, 8, 11, 14, 17, 20]}]},
 {"numero": 11, "id": 11000611, "nome": "Tenten", "efeitos": [{"para": "time", "critico": [2, 4, 6, 8, 11, 14, 17, 20]}]},
-{"numero": 17, "so_na_forca": true, "id": 11007801, "nome": "Torune", "efeitos": [{"para": "time", "dano": [3, 6, 9, 12, 16, 20, 25, 30]}]},
+{"numero": 17, "so_na_imune": true, "id": 11007801, "nome": "Torune", "efeitos": [{"para": "time", "dano": [3, 6, 9, 12, 16, 20, 25, 30]}]},
 {"numero": 18, "id": 11013801, "nome": "Kotetsu", "efeitos": [{"para": "time", "perseguicao": [4, 8, 12, 18, 24, 32, 40, 50]}]},
 {"numero": 21, "id": 11005211, "nome": "Suigetsu", "efeitos": [{"quando": ["baixa"], "de": [], "para": "quem", "ataque": [1, 1, 2, 2, 3, 3, 4, 4], "ninjutsu": [0, 1, 1, 2, 2, 3, 3, 4]}]},
 {"numero": 22, "id": 11005311, "nome": "Jugo", "efeitos": [{"quando": ["alta"], "de": [], "para": "quem", "ataque": [1, 1, 2, 2, 3, 3, 4, 4], "ninjutsu": [0, 1, 1, 2, 2, 3, 3, 4]}]},
