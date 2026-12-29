@@ -4,6 +4,7 @@
 //! Uma derrota não diz qual ninja foi mal, só que aquele time perdeu. Por isso há duas contas: quanto cada time
 //! inteiro vence, e quanto cada ninja ajuda, que só aparece comparando as lutas com e sem ele, dos dois lados.
 
+use crate::jogo::formacao_normal;
 use ruffle_core::Player;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -33,7 +34,7 @@ const SITUACAO: &str = "singleton.getModel('battleStart')";
 const EVENTO: &str = "singleton.getModel('arena.IArena').arena_theme_info";
 const PATENTES: usize = 6;
 /// Os `FightStartType` do Ápice (`ARENA_THEME`) e do PvP de um contra um: `PVP_LEISURE_ARENA`, `PVP_ARENA`,
-/// `RANK_BATTLE` e `FAIR_PK`, a Ranked Battle.
+/// `RANK_BATTLE` e `FAIR_PK`, a Ranked Battle. O servidor também manda o Ápice com um dos tipos do PvP: `do_apice` separa.
 const DO_APICE: i32 = 67;
 const DO_PVP: [i32; 4] = [10, 11, 15, 71];
 /// O campo das lutas de PvP: os menores são as patentes do Ápice. A build 28 separava em dois modos, acima deste.
@@ -208,23 +209,37 @@ impl Registro {
 struct Vista {
     /// Muda a cada luta.
     numero: f64,
-    campo: Option<usize>,
+    tipo: i32,
     meus: Vec<u32>,
     deles: Vec<u32>,
     /// Se venceu, com a tela do resultado aberta.
     resultado: Option<bool>,
 }
 
+fn numeros(lido: Option<Vec<Vec<Vec<f64>>>>) -> Vec<Option<f64>> {
+    let campos = lido.and_then(|itens| itens.into_iter().next()).unwrap_or_default();
+    campos.into_iter().map(|campo| campo.first().copied()).collect()
+}
+
+/// Em que campo contar a luta deste time.
+fn campo(player: &mut Player, tipo: i32, meus: &[u32]) -> Option<usize> {
+    let patente = numeros(player.read_list(APLICACAO, EVENTO, &["level"])).first().copied().flatten();
+    let patente = patente.and_then(|patente| (patente as usize).checked_sub(1)).filter(|patente| *patente < PATENTES);
+    if tipo == DO_APICE || (patente.is_some() && do_apice(player, meus)) { patente } else { Some(PVP) }
+}
+
+/// O Ápice tem uma formação só dele: um time que não é o da formação normal veio de lá.
+fn do_apice(player: &mut Player, meus: &[u32]) -> bool {
+    let normal = formacao_normal(player);
+    !normal.is_empty() && !meus.iter().all(|id| normal.contains(id))
+}
+
 fn ver(player: &mut Player) -> Option<Vista> {
-    fn numeros(lido: Option<Vec<Vec<Vec<f64>>>>) -> Vec<Option<f64>> {
-        let campos = lido.and_then(|itens| itens.into_iter().next()).unwrap_or_default();
-        campos.into_iter().map(|campo| campo.first().copied()).collect()
-    }
     let dados = numeros(player.read_list(DADOS, "singleton", &["fightType", "isReplay", "isSharedReplaying"]));
     let [Some(tipo), repete, repete_outro] = dados[..] else { return None };
     let sim = |valor: Option<f64>| valor.is_some_and(|valor| valor > 0.0);
-    let do_pvp = DO_PVP.contains(&(tipo as i32));
-    if !(tipo as i32 == DO_APICE || do_pvp) || sim(repete) || sim(repete_outro) {
+    let tipo = tipo as i32;
+    if !(tipo == DO_APICE || DO_PVP.contains(&tipo)) || sim(repete) || sim(repete_outro) {
         return None;
     }
     let situacao = numeros(player.read_list(APLICACAO, SITUACAO, &["startTime", "isWatch", "isWin"]));
@@ -239,13 +254,7 @@ fn ver(player: &mut Player) -> Option<Vista> {
     };
     let (meus, deles) = (lado("ours"), lado("theirs"));
     let acabou = player.read_list_on_stage(LUTA, "#fightOverView", &[]).is_some_and(|tela| !tela.is_empty());
-    let campo = if tipo as i32 == DO_APICE {
-        let patente = numeros(player.read_list(APLICACAO, EVENTO, &["level"])).first().copied().flatten();
-        patente.and_then(|patente| (patente as usize).checked_sub(1)).filter(|patente| *patente < PATENTES)
-    } else {
-        Some(PVP)
-    };
-    Some(Vista { numero, campo, meus, deles, resultado: acabou.then(|| sim(venceu)) })
+    Some(Vista { numero, tipo, meus, deles, resultado: acabou.then(|| sim(venceu)) })
 }
 
 /// Uma luta que está acontecendo.
@@ -292,7 +301,9 @@ impl Anotador {
         juntar(&mut atual.meus, vista.meus);
         juntar(&mut atual.deles, vista.deles);
         // Ao vencer ele pode subir: vale a patente em que a luta começou.
-        atual.campo = atual.campo.or(vista.campo);
+        if atual.campo.is_none() && atual.meus.len() == 3 {
+            atual.campo = campo(player, vista.tipo, &atual.meus);
+        }
         if let Some(venceu) = vista.resultado {
             self.anotar(venceu);
         }
@@ -502,6 +513,17 @@ mod tests {
         olhar(&mut anotador, &mut player);
         anotador.fechou(&mut player);
         assert_eq!(anotador.registro.lutas.len(), 6);
+        // O servidor manda o Ápice com o tipo do PvP: o time que não é o da formação normal veio de lá.
+        for (tipo, formacao, campo) in [(71, 11_000_020, Some(3)), (71, 11_000_000, Some(PVP)), (67, 11_000_000, Some(3))] {
+            chamar(&mut player, "fechar(0)");
+            chamar(&mut player, &format!("formar({formacao})"));
+            chamar(&mut player, &format!("lutar({tipo},4)"));
+            olhar(&mut anotador, &mut player);
+            chamar(&mut player, "acabar(true)");
+            olhar(&mut anotador, &mut player);
+            assert_eq!(anotador.registro.lutas.last().unwrap().campo, campo, "{tipo} {formacao}");
+        }
+        assert_eq!(anotador.registro.lutas.len(), 9);
         // Continua na próxima vez que o app abrir.
         assert_eq!(Anotador::novo(arquivo).registro, anotador.registro);
         std::fs::remove_dir_all(pasta).unwrap();

@@ -5,8 +5,9 @@ package base {
         public static var singleton:ApplicationData = new ApplicationData();
         public static var luta:Object = {isWin: false, startTime: -1, isWatch: false};
         public static var arena:Object = {arena_theme_info: null};
+        public static var ninjas:Object = {bag: {list: []}};
         public function getModel(nome:String):Object {
-            return nome == "battleStart" ? luta : nome == "arena.IArena" ? arena : null;
+            return nome == "ninja#0" ? ninjas : nome == "battleStart" ? luta : nome == "arena.IArena" ? arena : null;
         }
     }
 }
@@ -61,6 +62,12 @@ package {
             meus = time(11000000);
             tela = new BattleView({ours: [{ninjas: meus}], theirs: [{ninjas: time(11000010).sortOn("id")}]});
             eu.addChild(tela);
+            return "";
+        }
+
+        // A formação normal; quem está nela tem o status ímpar.
+        public static function formar(base:int):String {
+            ApplicationData.ninjas.bag.list = [1, 2, 3].map(function(i:int, ..._):Object { return {id: base + i, status: 1}; });
             return "";
         }
 

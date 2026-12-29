@@ -586,7 +586,11 @@ const INTERVALO_DA_AJUDA: Duration = Duration::from_secs(2);
 const VALIDADE_DOS_PEDIDOS: Duration = Duration::from_secs(5 * 60);
 const VALIDADE_DO_RANKING: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Os ninjas da formação normal, sem o principal, pelos números e marcas de cada um.
+/// Os ninjas da formação normal, sem o principal.
+pub fn formacao_normal(player: &mut Player) -> Vec<u32> {
+    na_formacao(&player.read_list(MODELO_DOS_NINJAS, NINJAS_A_MAO, &["id", "status"]).unwrap_or_default())
+}
+
 fn na_formacao(ninjas: &[Vec<Vec<f64>>]) -> Vec<u32> {
     let numero = |dados: &[Vec<f64>], i: usize| dados[i].first().map_or(0, |valor| *valor as u32);
     let dentro = ninjas.iter().filter(|dados| numero(dados, 1) & 1 == 1).map(|dados| numero(dados, 0));
@@ -710,8 +714,7 @@ impl Jogo {
             }
         }
         let ninjas: Vec<_> = lista.iter().filter_map(|dados| Ninja::do_jogo(dados)).collect();
-        let a_mao = player.read_list(MODELO_DOS_NINJAS, NINJAS_A_MAO, &["id", "status"]).unwrap_or_default();
-        let formacao = na_formacao(&a_mao);
+        let formacao = formacao_normal(&mut player);
         let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
         let do_apice = aba == Aba::Apice && tem_os_talentos(&mut player, PAGINA_DO_APICE);
         let pagina = if do_apice { PAGINA_DO_APICE } else { pagina_dos_talentos(&mut player) };

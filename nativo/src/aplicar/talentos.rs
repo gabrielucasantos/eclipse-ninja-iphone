@@ -28,6 +28,12 @@ fn invocacao(habilidade: u32, classe: u32) -> Option<(u32, u32)> {
     Some((INVOCACAO + qual, HABILIDADE_DA_INVOCACAO + qual + 100 * classe))
 }
 
+/// O jogo pode mostrar a habilidade de outra classe, mas a invocação é a mesma.
+fn mesma_invocacao(uma: u32, outra: u32) -> bool {
+    let qual = |habilidade| invocacao(habilidade, 1);
+    qual(uma).is_some() && qual(uma) == qual(outra)
+}
+
 /// Uma opção de uma linha: a habilidade, o nível que a libera e se é a escolhida.
 type Opcao = (u32, f64, bool);
 
@@ -191,7 +197,7 @@ impl Troca {
             return Some(match (&self.sem_a_invocacao, invocacao) {
                 (Some(motivo), _) => Ok(format!("os talentos também; a invocação não: {motivo}")),
                 (None, None) => Ok("os talentos também".into()),
-                (None, Some(certa)) if certa == pagina.invocacao => Ok("os talentos e a invocação também".into()),
+                (None, Some(certa)) if mesma_invocacao(certa, pagina.invocacao) => Ok("os talentos e a invocação também".into()),
                 (None, Some(_)) if pagina.invocacao == 0 => Ok("os talentos também; confira a invocação, que o jogo não mostrou".into()),
                 (None, Some(_)) => Ok("os talentos também; a invocação o jogo não trocou".into()),
             });
@@ -210,7 +216,7 @@ impl Troca {
             match invocacao(habilidade, classe as u32) {
                 _ if nivel < NIVEL_DA_INVOCACAO => self.sem_a_invocacao = Some("libera no nível 50".into()),
                 None => self.sem_a_invocacao = Some("não sei qual é".into()),
-                Some((_, certa)) if certa == pagina.invocacao => {}
+                Some((_, certa)) if mesma_invocacao(certa, pagina.invocacao) => {}
                 Some(achada) => nova = Some(achada),
             }
         }
@@ -297,4 +303,15 @@ fn enviar(player: &mut Player, pagina: &Pagina, escolhas: &[Option<usize>], invo
     // Os dois últimos são os que o jogo usa quando não diz nada: qualquer conexão.
     let mensagem = [Argument::Number(MUDAR), Argument::Held(&pedido), Argument::Held(&resposta), Argument::Held(&comando), Argument::Bool(true), Argument::Number(0.0)];
     player.call_at("base::ProtocalUtil", "instance", "sendMessage", &mensagem).then_some((resposta, comando))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_invocacao_vale_na_forma_de_qualquer_classe() {
+        // Pedida na classe 3, o jogo mostrou a mesma na classe 5.
+        assert!(super::mesma_invocacao(20_000_822, 20_001_022));
+        assert!(!super::mesma_invocacao(20_000_822, 20_001_050));
+        assert!(!super::mesma_invocacao(20_000_822, 0));
+    }
 }
