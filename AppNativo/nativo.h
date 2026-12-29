@@ -48,7 +48,6 @@ int32_t en_placar(void);
 // para deixar tudo pronto, ou vazio para mexer só na formação. O andamento sai em en_aplicacao.
 void en_aplicar(int32_t patente, const char *time, const char *resto);
 // saudar, missoes, arvore, presentes, fontes e atividade, separados por vírgula. O andamento também sai em en_aplicacao.
-void en_rotina(const char *itens);
 char *en_aplicacao(void);
 void en_baixar(bool tudo);
 void en_reparar(void);

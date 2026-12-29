@@ -668,20 +668,6 @@ pub unsafe extern "C" fn en_aplicar(patente: i32, time: *const c_char, resto: *c
     });
 }
 
-/// Faz a rotina diária: `itens` são os marcados, separados por vírgula, dos que `aplicar/rotina.rs` conhece. Também anda com
-/// os quadros e sai em `en_aplicacao`.
-/// # Safety
-/// `itens` deve ser um texto C válido.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn en_rotina(itens: *const c_char) {
-    let itens = unsafe { ler(itens) };
-    com_jogo(|jogo| {
-        if jogo.aplicar.as_ref().is_none_or(aplicar::Aplicar::acabou) {
-            jogo.aplicar = Some(aplicar::Aplicar::rotina(&itens));
-        }
-    });
-}
-
 /// Em JSON, `andamento`, `feito` ou `erro`, com o que dizer ao jogador; em `partes`, como foi cada uma, e em `parou`, por
 /// que não foi até o fim. Nulo se nada foi pedido.
 #[unsafe(no_mangle)]

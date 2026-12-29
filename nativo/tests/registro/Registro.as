@@ -84,6 +84,11 @@ package {
             return "";
         }
 
+        public static function edicao(inicio:Number, fim:Number):String {
+            ApplicationData.arena.arena_theme_info = {level: 1, beginTime: inicio, endTime: fim};
+            return "";
+        }
+
         public static function fechar(_:int):String {
             if (tela) eu.removeChild(tela);
             tela = null;

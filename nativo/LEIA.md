@@ -13,7 +13,8 @@ O Ruffle roda dentro do app, sem navegador.
 - `nativo/src/travadas.rs`: a cada travada de mais de meio segundo, anota as partes, a função, as animações na tela e a
   memória. Aparece nos erros do relatório, em linhas que começam com "Travada".
 - `nativo/src/registro.rs`: anota sozinho cada luta do PvP e do Teste do Ápice (os dois times, a patente e o resultado) e
-  diz quanto cada ninja ajuda. Guarda 40 lutas por patente e 40 do PvP, por 90 dias, em `lutas-<conta>.json`. A melhor comp
+  diz quanto cada ninja ajuda. Guarda 40 lutas por patente e 40 do PvP, por 30 dias, em `lutas-<conta>.json`;
+  quando começa outra edição do Ápice, as lutas da anterior saem. A melhor comp
   usa isso para sugerir um time só: mantém o que vence e troca o que perde. No PvP a comp é sempre o trio mais
   forte do ranking que o jogador já tem, ou o próximo se ele perder demais. No relatório, as linhas começam com "Lutas:".
 - `nativo/src/aplicar.rs`: põe a comp na formação do jogo, a normal ou a do Teste do Ápice, com o comando de quando se
@@ -30,8 +31,6 @@ O Ruffle roda dentro do app, sem navegador.
   segunda senha e a carteira baixar. `mensagem.rs` envia as mensagens que não têm comando pronto: sem um ouvinte, a tela de
   espera do jogo não fecha mais. Não acrescente mensagens sem conferir no código do jogo: as vizinhas das usadas gastam itens,
   destroem tesouros ou limpam os links dos outros ninjas.
-- `nativo/src/aplicar/rotina.rs`: a rotina diária (saudar, missões da casa, árvore, fontes, baús da atividade e, só se marcado,
-  presentes por moedas), com as mensagens do modo offline do jogo. Não acrescente mensagens de compra.
 - `nativo/src/comp/combate.rs`: o autocombate. Desligado até o jogador ligar, e só age dentro de uma luta dele: aperta Q, W, E
   ou R, uma tecla por segundo, no máximo. Escolhe pelo dano, controle, cura e escudo do texto da esotérica, por quem age
   antes e pelo chakra desta rodada e da próxima. Marca como alvo o inimigo que mais segura a comp do

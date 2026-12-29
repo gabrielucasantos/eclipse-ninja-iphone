@@ -728,6 +728,7 @@ impl Jogo {
             nomes.into_iter().zip(&dados).filter_map(|(nome, dados)| Tatica::do_jogo(nome, dados)).collect()
         });
         let bolsa = ler_a_bolsa(&mut player);
+        self.anotador.esquecer_as_passadas(&mut player);
         drop(player);
         let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
         Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), bolsa, apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }

@@ -13,8 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Quantas lutas guardar de cada campo: as antigas saem quando entram novas.
 const POR_CAMPO: usize = 40;
-/// Depois disso o jogo já mudou, em segundos.
-const VALIDADE: u64 = 90 * 24 * 3600;
+/// Depois disso os times que se enfrentam já mudaram, em segundos.
+const VALIDADE: u64 = 30 * DIA;
+const DIA: u64 = 24 * 3600;
 /// Um time começa valendo como quem venceu 6 de 8 (75%): uma derrota só não o condena, e uma vitória só não o consagra.
 const VITORIAS_DE_SAIDA: f64 = 6.0;
 const LUTAS_DE_SAIDA: f64 = 8.0;
@@ -94,6 +95,11 @@ impl Registro {
         });
         lutas.reverse();
         self.lutas = lutas;
+    }
+
+    /// Cada edição do Ápice muda os ninjas e os rivais: as lutas de antes desta saem, e as do PvP ficam.
+    fn nova_edicao(&mut self, inicio: u64) {
+        self.lutas.retain(|luta| luta.campo.is_some_and(|campo| campo >= PVP) || luta.quando >= inicio);
     }
 
     fn do_campo(&self, campo: usize) -> impl Iterator<Item = &Luta> {
@@ -234,6 +240,15 @@ fn do_apice(player: &mut Player, meus: &[u32]) -> bool {
     !normal.is_empty() && !meus.iter().all(|id| normal.contains(id))
 }
 
+/// Quando a edição do Ápice que está aberta começou. Datas que não são de uma edição (zero, de um dia só ou que não
+/// incluem agora) não valem: apagariam lutas à toa.
+fn inicio_da_edicao(player: &mut Player, agora: u64) -> Option<u64> {
+    let datas = numeros(player.read_list(APLICACAO, EVENTO, &["beginTime", "endTime"]));
+    let [Some(inicio), Some(fim)] = datas[..] else { return None };
+    let (inicio, fim) = (inicio as u64, fim as u64);
+    (inicio > 0 && fim > inicio + DIA && (inicio..=fim).contains(&agora)).then_some(inicio)
+}
+
 fn ver(player: &mut Player) -> Option<Vista> {
     let dados = numeros(player.read_list(DADOS, "singleton", &["fightType", "isReplay", "isSharedReplaying"]));
     let [Some(tipo), repete, repete_outro] = dados[..] else { return None };
@@ -290,6 +305,24 @@ impl Anotador {
         Self { arquivo, registro, atual: None }
     }
 
+    /// Esquece as lutas das edições passadas do Ápice, se o jogo disser quando esta começou.
+    pub fn esquecer_as_passadas(&mut self, player: &mut Player) {
+        let Some(inicio) = inicio_da_edicao(player, agora()) else { return };
+        let antes = self.registro.lutas.len();
+        self.registro.nova_edicao(inicio);
+        let sairam = antes - self.registro.lutas.len();
+        if sairam > 0 {
+            tracing::warn!("Lutas: edição nova do Ápice, {sairam} lutas das passadas saíram");
+            self.guardar();
+        }
+    }
+
+    fn guardar(&self) {
+        if let Err(e) = std::fs::write(&self.arquivo, serde_json::json!(self.registro).to_string()) {
+            tracing::error!("Não guardou as lutas: {e}");
+        }
+    }
+
     /// Chamar algumas vezes por segundo enquanto a tela da luta está aberta.
     pub fn olhar(&mut self, player: &mut Player) {
         // Sem número a luta já acabou e a tela dela ainda não saiu: o jogo também esqueceu se era só para assistir.
@@ -319,9 +352,7 @@ impl Anotador {
         let luta = Luta { campo: atual.campo, meus: tres(meus), deles: atual.deles.clone(), venceu, quando: agora() };
         tracing::warn!("Lutas: anotou {luta:?}");
         self.registro.anotar(luta);
-        if let Err(e) = std::fs::write(&self.arquivo, serde_json::json!(self.registro).to_string()) {
-            tracing::error!("Não guardou as lutas: {e}");
-        }
+        self.guardar();
     }
 
     /// A tela da luta fechou. O servidor pode mandar não abrir a do resultado, e no Ápice quem o mostra é a tela da arena:
@@ -525,6 +556,19 @@ mod tests {
         }
         assert_eq!(anotador.registro.lutas.len(), 9);
         // Continua na próxima vez que o app abrir.
+        assert_eq!(Anotador::novo(arquivo.clone()).registro, anotador.registro);
+        // Datas que não são de uma edição não apagam nada.
+        let hoje = agora();
+        for (inicio, fim) in [(0, 0), (hoje - 60, hoje + 3600), (hoje + DIA, hoje + 9 * DIA)] {
+            chamar(&mut player, &format!("edicao({inicio},{fim})"));
+            anotador.esquecer_as_passadas(&mut player);
+            assert_eq!(anotador.registro.lutas.len(), 9);
+        }
+        // Uma edição nova leva as lutas da anterior, e só as do Ápice.
+        anotador.registro.lutas.iter_mut().for_each(|luta| luta.quando -= 3 * DIA);
+        chamar(&mut player, &format!("edicao({},{})", hoje - DIA, hoje + 5 * DIA));
+        anotador.esquecer_as_passadas(&mut player);
+        assert!(anotador.registro.lutas.len() == 3 && anotador.registro.lutas.iter().all(|luta| luta.campo == Some(PVP)));
         assert_eq!(Anotador::novo(arquivo).registro, anotador.registro);
         std::fs::remove_dir_all(pasta).unwrap();
     }

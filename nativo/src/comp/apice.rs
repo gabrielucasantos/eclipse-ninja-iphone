@@ -40,6 +40,8 @@ const DA_FICHA: f64 = 0.01;
 /// a simulação exagera quem só persegue.
 const DO_PVP: f64 = 2.0;
 const JUNTOS: f64 = 0.15;
+/// Quanto pesa ser um dos times mais usados com o principal dele.
+const COM_O_PRINCIPAL: f64 = 0.1;
 /// Quanto pesa o que as lutas dele ensinaram.
 const DO_REGISTRO: f64 = 1.5;
 /// Quantos dos times de verdade entram na busca e lutam contra os outros.
@@ -86,6 +88,7 @@ impl<'a> Apice<'a> {
             2 => JUNTOS / 2.0,
             _ => 0.0,
         };
+        let conjunto = conjunto + if self.busca.da_classe(&escolha.time) { COM_O_PRINCIPAL } else { 0.0 };
         self.vence(escolha, rivais) + DA_FICHA * f64::from(dos_ninjas) + DO_PVP * forca / (TAMANHO_DO_TIME - 1) as f64 + conjunto + DO_REGISTRO * self.busca.aprendido(&escolha.time)
     }
 
@@ -200,7 +203,10 @@ impl<'a> Apice<'a> {
             .step_by(passo)
             .enumerate()
             .filter_map(|(i, quem)| self.completar(self.candidatos[quem], i * 5 + 1, limite));
-        let mut saidas: Vec<Escolha> = de_verdade.into_iter().chain(outras).take(SAIDAS).collect();
+        let da_classe = self.busca.times_da_classe().filter_map(|time| self.com_estes(*time, limite));
+        let repetido = |escolha: &Escolha| self.busca.da_classe(&escolha.time);
+        let de_verdade = de_verdade.into_iter().filter(|escolha| !repetido(escolha));
+        let mut saidas: Vec<Escolha> = da_classe.chain(de_verdade).chain(outras).take(SAIDAS).collect();
         let mut rivais: Vec<_> = saidas.iter().take(RIVAIS).map(|escolha| self.rival(escolha)).collect();
         if let Some(contra) = Adversarios::dos_times(fixos.clone()).or_else(|| Adversarios::dos_times(rivais.clone()))
             && let Some(mantido) = aprovados.iter().find_map(|time| self.manter(*time, limite, &contra, desistiu))
@@ -271,6 +277,7 @@ impl<'a> Apice<'a> {
         if self.juntos(&tres) == tres.len() {
             texto += " Os três jogam juntos em times do topo.";
         }
+        texto += if self.busca.da_classe(&escolha.time) { meta::DA_CLASSE } else { "" };
         texto += " Todos lutam no nível 100 com a mesma vida; o time foi testado contra os do topo do PvP que cabem neste limite.";
         Sugestao {
             observacao: texto,

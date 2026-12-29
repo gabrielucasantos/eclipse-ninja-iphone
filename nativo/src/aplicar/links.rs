@@ -1,5 +1,6 @@
-//! Os Assist Links: quatro cartas por ninja, e cada carta em um ninja só. As cartas cobrem primeiro o
-//! elemento em que o ninja é mais fraco, e depois vale a força. Quem age primeiro escolhe primeiro.
+//! Os Assist Links: quatro cartas por ninja, e cada carta em um ninja só. Primeiro entram as do
+//! elemento em que o ninja é mais fraco (terra recebe relâmpago, fogo recebe água), e depois vale a força.
+//! Quem age primeiro escolhe primeiro.
 //! Só duas mensagens, ler e pôr ou tirar: as vizinhas gastam itens (196803) ou limpam os outros ninjas (196805).
 
 use super::encaixe::{Encaixe, feito, iguais, proximo};
@@ -25,7 +26,7 @@ const NIVEL_DA_CONJUNTA: f64 = 25.0;
 /// As melhores por nível e as melhores por grau de ligação que entram na conta.
 const CANDIDATAS: usize = 14;
 /// E as de cada elemento em que ele é fraco.
-const DO_ELEMENTO: usize = 6;
+const DO_ELEMENTO: usize = 10;
 /// A porcentagem de resistência a cada elemento, na ordem dos números das cartas: água, fogo, vento, relâmpago e terra.
 type Resistencias = [f64; 5];
 const VER_DETALHES: &str = "ninja.command::RequestNinjaDetailCommand";
@@ -93,15 +94,24 @@ fn fraqueza(sem: &Resistencias, cartas: &[Link]) -> f64 {
     sem.iter().zip(protege(cartas)).map(|(sem, soma)| (sem + soma).min(0.0).powi(2)).sum()
 }
 
-/// Primeiro cobre as fraquezas; entre as que cobrem igual, a mais forte.
-fn nota(cartas: &[Link], faixas: &[Faixa], sem: &Resistencias) -> (f64, f64) {
+/// O elemento em que ele é mais fraco; nada se não é fraco em nenhum.
+fn mais_fraco(sem: &Resistencias) -> Option<usize> {
+    (0..sem.len()).filter(|elemento| sem[*elemento] < 0.0).min_by(|a, b| sem[*a].total_cmp(&sem[*b]))
+}
+
+/// Quantas são do elemento em que ele é mais fraco, o quanto cobrem as fraquezas e a força, nesta ordem.
+type Nota = (usize, f64, f64);
+
+/// O jogador quer as do elemento sempre, mesmo as de nível baixo, que ainda não somam resistência.
+fn nota(cartas: &[Link], faixas: &[Faixa], sem: &Resistencias) -> Nota {
+    let do_fraco = mais_fraco(sem).map_or(0, |fraco| cartas.iter().filter(|link| link.elemento == Some(fraco)).count());
     let ligacao: f64 = cartas.iter().map(|link| link.ligacao).sum();
     let nivel = f64::from(cartas.iter().map(|link| link.nivel).sum::<u32>());
     let extra = faixas.iter().filter(|faixa| ligacao >= faixa.0 && nivel >= faixa.1).map(|faixa| faixa.2).fold(0.0, f64::max);
     let forca: f64 = cartas.iter().map(|link| FORCA_DO_NIVEL[(link.nivel as usize).min(FORCA_DO_NIVEL.len() - 1)]).sum();
     // O degrau e a ligação só desempatam.
     let forca = (forca * (1.0 + extra / 100.0)).round() + degrau(cartas) as f64 / 10.0 + ligacao.min(1e6) / 1e8;
-    (-fraqueza(sem, cartas), forca)
+    (do_fraco, -fraqueza(sem, cartas), forca)
 }
 
 /// As melhores cartas para um ninja entre as `livres`. Fica com as de hoje se nenhuma troca soma nada.
@@ -132,7 +142,7 @@ fn combinam(cartas: &[Link]) -> bool {
     (1..series.len()).all(|i| !series[..i].contains(&series[i]))
 }
 
-fn tentar(candidatas: &[Link], de: usize, escolhidas: &mut Vec<Link>, faixas: &[Faixa], sem: &Resistencias, melhor: &mut ((f64, f64), Vec<Link>)) {
+fn tentar(candidatas: &[Link], de: usize, escolhidas: &mut Vec<Link>, faixas: &[Faixa], sem: &Resistencias, melhor: &mut (Nota, Vec<Link>)) {
     if !combinam(escolhidas) {
         return;
     }
@@ -521,7 +531,7 @@ mod tests {
         assert_eq!(fica, hoje);
     }
 
-    /// Com -17% de relâmpago entram as de relâmpago, mesmo mais fracas, enquanto somarem mais proteção.
+    /// Com -17% de relâmpago entram as de relâmpago, mesmo mais fracas.
     #[test]
     fn cobre_a_maior_fraqueza() {
         let do_elemento = |elemento: usize, nivel: u32, quantas: usize| {
@@ -541,13 +551,21 @@ mod tests {
         let livres = [do_elemento(0, 9, 20), do_elemento(3, 8, 4)].concat();
         assert_eq!(elementos(&livres, &[], raio), [3, 3, 3, 3]);
         assert_eq!(elementos(&livres, &[], Resistencias::default()), [0, 0, 0, 0]);
-        // Quatro de nível 3 não chegam ao primeiro degrau: não protegem nada. Duas com duas de nível 9 chegam ao segundo e somam 4%.
+        // Mesmo as que ainda não chegam ao primeiro degrau; só faltando é que entram outras.
         let fracas = [do_elemento(0, 9, 4), do_elemento(3, 3, 4)].concat();
-        assert_eq!(elementos(&fracas, &[], raio), [0, 0, 3, 3]);
-        // Duas fraquezas: a maior primeiro, e o que passa de zero não conta.
+        assert_eq!(elementos(&fracas, &[], raio), [3, 3, 3, 3]);
+        assert_eq!(elementos(&fracas[..6], &[], raio), [0, 0, 3, 3]);
+        // Duas fraquezas: vale a maior.
         let duas = [do_elemento(0, 8, 4), do_elemento(3, 8, 4)].concat();
         assert_eq!(elementos(&duas, &[], [-3.0, 0.0, 0.0, -20.0, 0.0]), [3, 3, 3, 3]);
-        assert_eq!(elementos(&duas, &[], [-3.0, 0.0, 0.0, -9.0, 0.0]), [0, 3, 3, 3]);
+        assert_eq!(elementos(&duas, &[], [-3.0, 0.0, 0.0, -9.0, 0.0]), [3, 3, 3, 3]);
+        // Cada elemento recebe o que o vence: água, fogo, vento, relâmpago e terra.
+        let de_tudo: Vec<Link> = (0..5).flat_map(|elemento| do_elemento(elemento, 5, 4)).collect();
+        for fraco in 0..5 {
+            let mut sem = [5.0; 5];
+            sem[fraco] = -15.0;
+            assert_eq!(elementos(&de_tudo, &[], sem), [fraco; 4]);
+        }
         // O que as cartas de hoje já somam não esconde a fraqueza.
         let mut links = Links::novos();
         let hoje = do_elemento(3, 8, 4);

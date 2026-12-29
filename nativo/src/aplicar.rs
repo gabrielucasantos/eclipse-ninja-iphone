@@ -7,7 +7,6 @@ mod encaixe;
 mod equipamentos;
 mod links;
 mod mensagem;
-mod rotina;
 mod talentos;
 mod tatica;
 mod tesouros;
@@ -81,10 +80,6 @@ pub trait Etapa {
     fn andar(&mut self, player: &mut Player, agora: Instant, ordem: &[Vez]) -> Option<Result<String, String>>;
     /// Se já pode ter mudado algo que ainda não foi conferido.
     fn no_ar(&self) -> bool;
-    /// Quantas moedas o jogador deixou gastar até agora nesta etapa.
-    fn pode_gastar(&self) -> f64 {
-        0.0
-    }
     /// Desfaz o que preparou para trocar mensagens. Chamada quando acaba e quando é abandonada.
     fn largar(&mut self, _: &mut Player) {}
 }
@@ -258,10 +253,6 @@ pub struct Aplicar {
     ordem: Vec<Vez>,
     /// O máximo que havia na carteira desde o começo das etapas.
     carteira: Vec<Option<f64>>,
-    /// As moedas que as etapas que já acabaram podiam gastar.
-    permitido: f64,
-    /// Se é a rotina diária, que não mexe na formação.
-    rotina: bool,
     /// As partes que já acabaram ou que não vão mais acontecer.
     partes: Vec<Parte>,
     /// Por que parou antes do fim, se não foi por uma das partes.
@@ -298,24 +289,10 @@ impl Aplicar {
             etapas: etapas.into(),
             ordem: Vec::new(),
             carteira: Vec::new(),
-            permitido: 0.0,
-            rotina: false,
             partes: Vec::new(),
             parou: None,
             estado,
         }
-    }
-
-    /// A rotina diária, com os itens marcados separados por vírgula: só etapas, sem mexer na formação.
-    pub fn rotina(marcados: &str) -> Self {
-        let mut rotina = Self::novo(Onde::Normal, Vec::new(), rotina::etapas(marcados));
-        rotina.rotina = true;
-        if rotina.etapas.is_empty() {
-            rotina.estado = Estado::Erro("Escolha o que fazer.".into());
-        } else {
-            rotina.seguir(String::new());
-        }
-        rotina
     }
 
     pub fn acabou(&self) -> bool {
@@ -326,7 +303,6 @@ impl Aplicar {
     pub fn relato(&self) -> serde_json::Value {
         let mut partes = self.partes.clone();
         match &self.estado {
-            _ if self.rotina => {}
             Estado::Erro(motivo) => partes.push(Parte::nova("a formação", Como::Falhou, motivo)),
             _ if partes.is_empty() => partes.push(Parte::nova("a formação", Como::Andando, "")),
             _ => {}
@@ -366,9 +342,7 @@ impl Aplicar {
         };
         if let (Some(etapa), true, false) = (self.etapas.front(), formacao_pronta, self.acabou()) {
             let faltam = self.faltam();
-            return Some(if self.rotina {
-                format!("A rotina parou no meio, e faltou conferir ou fazer: {faltam}.")
-            } else if etapa.no_ar() {
+            return Some(if etapa.no_ar() {
                 format!("A formação foi aplicada, mas o jogo caiu no meio do resto. Confira antes de lutar: {faltam}.")
             } else {
                 format!("A formação foi aplicada, mas {faltam} não: o jogo caiu antes.")
@@ -406,7 +380,6 @@ impl Aplicar {
             }
         };
         if let Some(mut etapa) = self.etapas.pop_front() {
-            self.permitido += etapa.pode_gastar();
             etapa.largar(player);
         }
         if let Some(gastou) = self.gastou(player) {
@@ -420,19 +393,15 @@ impl Aplicar {
         self.seguir(feito);
     }
 
-    /// O que dizer se a carteira baixou mais do que o jogador deixou.
+    /// O que dizer se a carteira baixou.
     fn gastou(&mut self, player: &mut Player) -> Option<String> {
         let agora = carteira(player);
-        let permitido = self.permitido + self.etapas.front().map_or(0.0, |etapa| etapa.pode_gastar());
-        let gastou = CARTEIRA.iter().zip(self.carteira.iter().zip(&agora)).find_map(|((campo, nome), (antes, agora))| {
-            let gastou = (*antes)? - (*agora)? - if *campo == "money" { permitido } else { 0.0 };
+        let gastou = CARTEIRA.iter().zip(self.carteira.iter().zip(&agora)).find_map(|((_, nome), (antes, agora))| {
+            let gastou = (*antes)? - (*agora)?;
             (gastou > 0.0).then(|| format!("{gastou} {nome}"))
         });
-        // Um prêmio que chegou não pode esconder uma cobrança de depois. Já com uma compra no meio, a baixa dela pode não
-        // ter chegado ainda, e contar o que há agora daria alarme falso.
-        if permitido == 0.0 {
-            self.carteira = self.carteira.iter().zip(&agora).map(|(antes, agora)| antes.zip(*agora).map(|(a, b)| a.max(b)).or(*antes).or(*agora)).collect();
-        }
+        // Um prêmio que chegou não pode esconder uma cobrança de depois.
+        self.carteira = self.carteira.iter().zip(&agora).map(|(antes, agora)| antes.zip(*agora).map(|(a, b)| a.max(b)).or(*antes).or(*agora)).collect();
         let gastou = gastou?;
         tracing::warn!("Aplicar: a carteira foi de {:?} para {agora:?}", self.carteira);
         Some(format!(" Parei: sua conta baixou {gastou}, e isto não devia custar nada. Me mande o relatório."))
@@ -461,9 +430,6 @@ impl Aplicar {
             }
             return;
         }
-        if self.rotina && self.carteira.is_empty() {
-            self.carteira = carteira(player);
-        }
         // Mexer na formação com uma luta aberta o servidor pode recusar ou, pior, aceitar pela metade.
         if em_luta {
             match &self.fase {
@@ -474,7 +440,7 @@ impl Aplicar {
                 Fase::Renovando(Estado::Feito(feito)) | Fase::Resto(feito) => {
                     let no_ar = self.etapas.front().is_some_and(|etapa| etapa.no_ar());
                     let o_que = if no_ar { "confira" } else { "faltou trocar" };
-                    if self.partes.is_empty() && !self.rotina {
+                    if self.partes.is_empty() {
                         self.partes.push(Parte::nova("a formação", Como::Certo, ""));
                     }
                     self.estado = Estado::Feito(format!("{feito} Uma luta abriu antes do fim: {o_que} {}.", self.faltam()));
@@ -1165,136 +1131,6 @@ mod tests {
             let (texto, feitos, _) = com_tudo(etapa * 10 + 7, Onde::Normal);
             assert!(texto.contains("baixou 30 moedas"), "{texto}");
             assert_eq!(feitos.split(' ').count(), ja + 1, "{feitos}");
-        }
-    }
-
-    const ROTINA: &str = "saudar,missoes,arvore,presentes,fontes,atividade";
-    const TUDO_DO_DIA: &str = "casa sauda recebe-amigos recebe:0 envia:0:4 envia:1:1 colhe:2 rega devolve rega:4 rega:2 compra:1 compra:4 \
-                               banho ensaboa ensaboa bau:2 bau:3";
-
-    /// Faz a rotina com um preparo; devolve a lista da tela, por que parou e o que o servidor recebeu.
-    fn rotina(marcados: &str, preparos: &[&str]) -> (Vec<String>, String, String) {
-        let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/aplicar/aplicar.abc"));
-        let mut player = player.lock().unwrap();
-        for preparo in preparos {
-            player.read_texts("Principal", preparo).unwrap();
-        }
-        let mut aplicar = Aplicar::rotina(marcados);
-        let comeco = Instant::now();
-        for vez in 0..4000 {
-            aplicar.andar(&mut player, false, comeco + Duration::from_millis(300) * vez);
-            if aplicar.acabou() {
-                assert_eq!(player.read_texts("Principal", "ouvintes(0)").unwrap(), ["0"], "{preparos:?}");
-                let relato = aplicar.relato();
-                let texto = |parte: &serde_json::Value, qual: &str| parte[qual].as_str().unwrap_or_default().to_owned();
-                let partes = relato["partes"].as_array().unwrap().iter();
-                let partes = partes.map(|parte| format!("{} {}: {}", texto(parte, "nome"), texto(parte, "como"), texto(parte, "texto"))).collect();
-                return (partes, texto(&relato, "parou"), player.read_texts("Principal", "rotina(0)").unwrap().remove(0));
-            }
-            player.run_frame();
-        }
-        panic!("não acabou: {preparos:?} {:?}", aplicar.estado);
-    }
-
-    #[test]
-    fn a_rotina_faz_o_dia_inteiro() {
-        let (partes, parou, feitos) = rotina(ROTINA, &[]);
-        assert_eq!(partes, [
-            "Ida para casa certo: Você está em casa",
-            "Saudação certo: Saudei todos os que visitavam",
-            "Missões certo: Recebi 1, recebi as que fiz para amigos, enviei 2",
-            "Árvore certo: Colhi o prêmio, reguei a sua, reguei a de 2 amigos",
-            "Presentes certo: Comprei 2 por 700 moedas, faltaram moedas",
-            "Fontes certo: Ajudei 2 amigos; você está no banho: feche a tela das fontes quando quiser sair",
-            "Atividade certo: Abri 2 baús",
-        ]);
-        assert_eq!((&*parou, &*feitos), ("", TUDO_DO_DIA));
-        // Sem marcar os presentes, nada é comprado; e a atividade sozinha não sai da vila.
-        assert!(!rotina("saudar,missoes,arvore,fontes,atividade", &[]).2.contains("compra"));
-        assert_eq!(rotina("atividade", &[]).2, "bau:2 bau:3");
-        assert_eq!(Aplicar::rotina("").estado, Estado::Erro("Escolha o que fazer.".into()));
-    }
-
-    #[test]
-    fn a_rotina_de_um_dia_ja_feito_nao_muda_nada() {
-        let (partes, _, feitos) = rotina(ROTINA, &["parado(0)"]);
-        assert_eq!(feitos, "casa fecha-fontes");
-        assert!(partes.iter().all(|parte| parte.contains(" certo: ")), "{partes:?}");
-        for texto in ["Ninguém para saudar", "Todas já estavam", "Nada para regar", "Nenhum à venda", "energia já está cheia", "Nenhum baú"] {
-            assert!(partes.iter().any(|parte| parte.contains(texto) || parte.contains(&texto.to_lowercase())), "{texto}: {partes:?}");
-        }
-    }
-
-    /// Uma recusa ou um silêncio só atinge a parte dela, sem repetir o pedido.
-    #[test]
-    fn cada_parte_da_rotina_cuida_do_que_da_errado() {
-        for (como, qual, parte, diz, some) in [
-            ("recusa", 260_873, 1, "recusou: não pode", ""),
-            ("cala", 260_873, 1, "não respondeu", ""),
-            ("recusa", 199_425, 2, "recusou", "recebe-amigos recebe:0 envia:0:4 envia:1:1"),
-            ("recusa", 199_427, 2, "recusou", "envia:0:4 envia:1:1"),
-            ("recusa", 199_426, 2, "recusou: erro 9", "envia:1:1"),
-            ("cala", 199_426, 2, "não respondeu", "envia:1:1"),
-            ("recusa", 199_447, 3, "recusou", "rega devolve rega:4 rega:2"),
-            ("cala", 199_441, 3, "não respondeu", "rega:4 rega:2"),
-            ("cala", 199_440, 3, "não respondeu", "rega:2"),
-            ("recusa", 260_871, 4, "recusou", "compra:4"),
-            ("recusa", 2, 5, "não deixou entrar", "banho ensaboa ensaboa"),
-            ("cala", 2, 5, "não confirmou o banho", "ensaboa ensaboa"),
-            ("recusa", 251_138, 6, "recusou", "bau:2 bau:3"),
-            ("recusa", 261_921, 6, "recusou", "bau:3"),
-        ] {
-            let (partes, parou, feitos) = rotina(ROTINA, &[&format!("estragar('{como}',{qual})")]);
-            assert!(partes[parte].contains(diz), "{como} {qual}: {partes:?}");
-            assert_eq!(partes.iter().filter(|parte| parte.contains(" certo: ")).count(), 6, "{como} {qual}: {partes:?}");
-            assert_eq!(parou, "");
-            let mut esperado: Vec<_> = TUDO_DO_DIA.split_whitespace().collect();
-            esperado.retain(|feito| !some.split(' ').any(|outro| outro == *feito));
-            assert_eq!(feitos, esperado.join(" "), "{como} {qual}");
-        }
-        // As árvores dos amigos podem ser recusadas uma a uma: desiste na terceira, e o que já fez vale.
-        let (partes, _, feitos) = rotina("arvore", &["estragar('recusa',199440)"]);
-        assert_eq!(partes[1], "Árvore certo: Colhi o prêmio, reguei a sua, o jogo recusou o resto dos amigos");
-        assert_eq!(feitos, "casa colhe:2 rega devolve rega:4 rega:2 rega:1");
-        // Sem chegar em casa, só a atividade anda.
-        for preparo in ["estragar('cala',26)", "naEquipe(0)"] {
-            let (partes, _, feitos) = rotina(ROTINA, &[preparo]);
-            assert_eq!(partes.iter().filter(|parte| parte.contains(" falhou: ")).count(), 6, "{partes:?}");
-            assert!(feitos.ends_with("bau:2 bau:3") && !feitos.contains("sauda"), "{feitos}");
-        }
-    }
-
-    /// Uma cobrança para tudo, mesmo escondida por um prêmio que veio antes ou por uma compra permitida.
-    #[test]
-    fn a_rotina_para_na_primeira_cobranca() {
-        for (qual, ultimo) in [(260_873, "sauda"), (199_426, "envia:0:4"), (199_446, "rega"), (199_440, "rega:4"), (260_871, "compra:1"), (261_921, "bau:2")] {
-            let (partes, parou, feitos) = rotina(ROTINA, &[&format!("estragar('cobra',{qual})")]);
-            assert!(parou.contains("baixou 30 moedas"), "{qual}: {parou} {partes:?}");
-            assert!(feitos.ends_with(ultimo), "{qual}: {feitos}");
-        }
-        // A segunda senha também: cada pedido novo abriria a janela outra vez.
-        let (partes, _, feitos) = rotina(ROTINA, &["estragar('senha',199427)"]);
-        assert!(partes[2].contains("segunda senha") && partes[3..].iter().all(|parte| parte.contains(" faltou: ")), "{partes:?}");
-        assert!(feitos.ends_with("recebe:0"), "{feitos}");
-    }
-
-    #[test]
-    fn uma_luta_no_meio_da_rotina_larga_tudo() {
-        for parada in (0..200).step_by(7) {
-            let player = crate::pedidos::tests::jogo_com(include_bytes!("../tests/aplicar/aplicar.abc"));
-            let mut player = player.lock().unwrap();
-            let mut aplicar = Aplicar::rotina(ROTINA);
-            let agora = Instant::now();
-            for vez in 0..parada + 4 {
-                if vez == parada && !aplicar.acabou() {
-                    assert!(aplicar.interrompida().unwrap().starts_with("A rotina parou"));
-                }
-                aplicar.andar(&mut player, vez >= parada, agora);
-                player.run_frame();
-            }
-            assert!(aplicar.acabou());
-            assert_eq!(aplicar.relato()["partes"].as_array().unwrap().len(), 7);
-            assert_eq!(player.read_texts("Principal", "ouvintes(0)").unwrap(), ["0"], "{parada} {:?}", aplicar.estado);
         }
     }
 

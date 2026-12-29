@@ -954,16 +954,14 @@ private final class QuadroDaTroca: UIView {
     }
 
     private let titulo = PainelViewController.letra("", 18, .bold)
-    private let falhou: String
     private let motivo = PainelViewController.apagada("")
     private let lista = UIStackView()
     private let fechar = PainelViewController.botaoCheio("OK")
     private var partes: [Troca.Parte] = []
 
-    init(em tela: UIView, _ nome: String = "Aplicando no jogo…", falhou: String = "Não deu para aplicar") {
-        self.falhou = falhou
+    init(em tela: UIView) {
         super.init(frame: tela.bounds)
-        titulo.text = nome
+        titulo.text = "Aplicando no jogo…"
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
         backgroundColor = UIColor.black.withAlphaComponent(0.72)
         accessibilityViewIsModal = true
@@ -1022,7 +1020,7 @@ private final class QuadroDaTroca: UIView {
         }
         guard troca.andamento == nil else { return }
         let certo = partes.allSatisfy { $0.como == "certo" } && troca.parou == nil
-        titulo.text = troca.erro != nil ? falhou : certo ? "Pronto" : "Terminou, mas confira"
+        titulo.text = troca.erro != nil ? "Não deu para aplicar" : certo ? "Pronto" : "Terminou, mas confira"
         motivo.text = troca.parou
         motivo.isHidden = troca.parou == nil
         fechar.isHidden = false
@@ -1058,72 +1056,6 @@ private final class QuadroDaTroca: UIView {
         tudo.alignment = .center
         return tudo
     }
-}
-
-/// O que a rotina diária faz (nativo/src/aplicar/rotina.rs), com o que o jogador marcou.
-private final class QuadroDaRotina: UIView {
-    /// O nome que o motor conhece, o da tela, o que é, e se já vem marcado.
-    private static let itens = [
-        ("saudar", "Saudar quem visita", "Na sua casa", true),
-        ("missoes", "Missões da casa", "Recebe e envia", true),
-        ("arvore", "Árvore", "Rega, rega a dos amigos e colhe", true),
-        ("fontes", "Fontes termais", "Entra no banho e ajuda amigos", true),
-        ("atividade", "Baús da atividade", "Os que os pontos do dia já abrem", true),
-        ("presentes", "Presentes da loja", "Gasta moedas, um de cada", false),
-    ]
-    private static let guardado = "itensDaRotina"
-    private var marcados: Set<String>
-
-    init(em tela: UIView, aoComecar: @escaping (String) -> Void) {
-        let deSaida = Self.itens.filter { $0.3 }.map { $0.0 }
-        marcados = Set(UserDefaults.standard.stringArray(forKey: Self.guardado) ?? deSaida)
-        super.init(frame: tela.bounds)
-        autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        backgroundColor = UIColor.black.withAlphaComponent(0.72)
-        accessibilityViewIsModal = true
-        let comecar = PainelViewController.botaoCheio("Começar")
-        comecar.isEnabled = !marcados.isEmpty
-        let linhas = Self.itens.map { item, nome, texto, _ -> UIView in
-            let chave = UISwitch()
-            chave.isOn = marcados.contains(item)
-            chave.onTintColor = Cor.vermelho
-            chave.accessibilityLabel = nome
-            chave.addAction(UIAction { [weak self, weak chave, weak comecar] _ in
-                guard let self, let chave else { return }
-                if chave.isOn { marcados.insert(item) } else { marcados.remove(item) }
-                UserDefaults.standard.set(marcados.sorted(), forKey: Self.guardado)
-                comecar?.isEnabled = !marcados.isEmpty
-            }, for: .valueChanged)
-            let rotulo = PainelViewController.letra(nome, 14, .semibold)
-            rotulo.widthAnchor.constraint(equalToConstant: 150).isActive = true
-            let linha = UIStackView(arrangedSubviews: [rotulo, PainelViewController.apagada(texto), chave])
-            linha.spacing = 10
-            linha.alignment = .center
-            return linha
-        }
-        let cancelar = PainelViewController.botaoLeve("Cancelar", nil)
-        cancelar.addAction(UIAction { [weak self] _ in self?.removeFromSuperview() }, for: .touchUpInside)
-        comecar.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            removeFromSuperview()
-            aoComecar(marcados.sorted().joined(separator: ","))
-        }, for: .touchUpInside)
-        let botoes = UIStackView(arrangedSubviews: [cancelar, comecar])
-        botoes.spacing = 10
-        botoes.distribution = .fillEqually
-        let recado = PainelViewController.apagada("Leva você para casa. Não gasta nada, menos os presentes.")
-        let caixa = QuadroDaTroca.caixa([PainelViewController.letra("Rotina diária", 18, .bold), recado] + linhas + [botoes])
-        caixa.spacing = 6
-        addSubview(caixa)
-        tela.addSubview(self)
-        NSLayoutConstraint.activate([
-            caixa.centerXAnchor.constraint(equalTo: centerXAnchor),
-            caixa.centerYAnchor.constraint(equalTo: centerYAnchor),
-            caixa.widthAnchor.constraint(equalToConstant: 540),
-        ])
-    }
-
-    required init?(coder: NSCoder) { return nil }
 }
 
 /// Pergunta, põe no jogo a formação e, se o jogador quiser, o resto (nativo/src/aplicar.rs), e mostra em lista como vai.
@@ -1163,15 +1095,6 @@ private final class Aplicador {
         guard let tela else { return }
         en_aplicar(Int32(patente ?? -1), time, resto)
         acompanhar(QuadroDaTroca(em: tela.view))
-    }
-
-    func perguntarARotina() {
-        guard espera == nil, let tela else { return }
-        _ = QuadroDaRotina(em: tela.view) { [weak self] itens in
-            guard let self, let tela = self.tela else { return }
-            en_rotina(itens)
-            acompanhar(QuadroDaTroca(em: tela.view, "Fazendo a rotina…", falhou: "Não deu para fazer a rotina"))
-        }
     }
 
     private func acompanhar(_ novo: QuadroDaTroca) {
@@ -1280,11 +1203,9 @@ final class PainelViewController: UIViewController {
         ])
         let voltar = Self.botaoLeve("Voltar ao jogo", "xmark")
         voltar.addAction(UIAction { [weak self] _ in self?.dismiss(animated: true) }, for: .touchUpInside)
-        let rotina = Self.botaoLeve("Rotina", "checklist")
-        rotina.addAction(UIAction { [weak self] _ in self?.aplicador.perguntarARotina() }, for: .touchUpInside)
         combate.addAction(UIAction { [weak self] _ in self?.mudarOAutocombate() }, for: .touchUpInside)
         pintarOAutocombate()
-        let topo = UIStackView(arrangedSubviews: [Self.letra("Eclipse Ninja", 21, .bold), UIView(), combate, rotina, conta, voltar])
+        let topo = UIStackView(arrangedSubviews: [Self.letra("Eclipse Ninja", 21, .bold), UIView(), combate, conta, voltar])
         topo.spacing = 10
         topo.alignment = .center
         topo.heightAnchor.constraint(equalToConstant: 36).isActive = true
@@ -1464,7 +1385,7 @@ final class PainelViewController: UIViewController {
 
     private func arrumarAgenda() {
         let agora = Date().timeIntervalSince1970
-        let proximos = Agenda.unica.eventos().filter { $0.abre > agora }.sorted { $0.abre < $1.abre }.prefix(3)
+        let proximos = Agenda.unica.eventos().filter { $0.abre > agora && !$0.porDias }.sorted { $0.abre < $1.abre }.prefix(3)
         guard !proximos.isEmpty else {
             agenda.mostrar([Self.apagada("Sem agenda disponível agora."), Self.folga(), Self.letra("Ver tudo ›", 14, .bold, Cor.viva)])
             return
@@ -1580,6 +1501,9 @@ final class PainelViewController: UIViewController {
 private struct Evento: Codable {
     let nome: String
     let abre, fecha: Double
+
+    /// Os de horário fixo duram horas; os que ficam dias no ar são campanhas, com prazo para acabar.
+    var porDias: Bool { fecha - abre > 24 * 3600 }
 }
 
 /// A agenda que o servidor publica para o launcher. É uma leitura sem login: não passa pela conta nem pelo jogo.
@@ -1814,7 +1738,11 @@ private final class AgendaViewController: UIViewController {
         let eventos = Agenda.unica.eventos()
         let abertos = eventos.filter { $0.abre <= agora }.sorted { $0.fecha < $1.fecha }
         let proximos = eventos.filter { $0.abre > agora }.sorted { $0.abre < $1.abre }
-        for (titulo, parte) in [("Vem aí", proximos), ("Aberto agora", abertos)] where !parte.isEmpty {
+        let partes = [
+            ("Horário fixo · vem aí", proximos.filter { !$0.porDias }), ("Horário fixo · aberto agora", abertos.filter { !$0.porDias }),
+            ("Por tempo limitado · vem aí", proximos.filter { $0.porDias }), ("Por tempo limitado · aberto agora", abertos.filter { $0.porDias }),
+        ]
+        for (titulo, parte) in partes where !parte.isEmpty {
             lista.addArrangedSubview(PainelViewController.letra(titulo, 14, .bold, Cor.viva))
             parte.forEach { lista.addArrangedSubview(linha($0, agora)) }
         }
@@ -2426,7 +2354,8 @@ final class CompViewController: UIViewController {
         }
         let agora = Date().timeIntervalSince1970
         let eventos = [Evento(nome: "Evento Kurama", abre: agora + 2520, fecha: agora + 4000), Evento(nome: "Base Ninja", abre: agora - 60, fecha: agora + 9000),
-                       Evento(nome: "Guerra dos Clãs", abre: agora + 9000, fecha: agora + 12000), Evento(nome: "Chefe do Mundo", abre: agora + 90000, fecha: agora + 93000)]
+                       Evento(nome: "Guerra dos Clãs", abre: agora + 9000, fecha: agora + 12000), Evento(nome: "Chefe do Mundo", abre: agora + 90000, fecha: agora + 93000),
+                       Evento(nome: "Roleta da Sorte", abre: agora - 90000, fecha: agora + 600_000)]
         UserDefaults.standard.set(try? JSONEncoder().encode(eventos), forKey: "agenda-0")
         let troca = UIViewController()
         troca.view.frame = CGRect(x: 0, y: 0, width: 852, height: 393)
@@ -2437,11 +2366,7 @@ final class CompViewController: UIViewController {
             .init(nome: "Equipamentos", como: "confira", texto: ""), .init(nome: "Assist Links", como: "faltou", texto: ""),
             .init(nome: "Tesouros", como: "faltou", texto: ""),
         ]))
-        let rotina = UIViewController()
-        rotina.view.frame = troca.view.frame
-        _ = QuadroDaRotina(em: rotina.view) { _ in }
         let telas: [(String, UIViewController)] = [
-            ("rotina.png", rotina),
             ("troca.png", troca),
             ("painel.png", PainelViewController(memoria: memoria, extras: []) { _ in }),
             ("comp-escolha.png", CompViewController(.pvp, memoria: memoria) {}),

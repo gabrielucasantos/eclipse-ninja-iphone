@@ -90,18 +90,28 @@ package com.tencent.morefun.naruto.plugin.battle.view {
     }
 }
 
+package com.tencent.morefun.naruto.plugin.motion.manager {
+    import com.tencent.morefun.naruto.plugin.motion.manager.ninja.NinjaManager;
+
+    public class FightManagerCenter {
+        private static var _ninjaMgr:NinjaManager;
+        public static function get ninjaMgr():NinjaManager { return _ninjaMgr ||= new NinjaManager(); }
+    }
+}
+
 package com.tencent.morefun.naruto.plugin.motion.manager.ninja {
+    import com.tencent.morefun.naruto.plugin.motion.manager.FightManagerCenter;
+
     public class Ninja {
         private var pos:int;
         public function Ninja(pos:int) { this.pos = pos; }
-        public function get isSelected():Boolean { return NinjaManager.singleton.escolhido(pos); }
-        public function setMouseSelected(sim:Boolean):void { NinjaManager.singleton.escolher(pos); }
+        public function get isSelected():Boolean { return FightManagerCenter.ninjaMgr.escolhido(pos); }
+        public function setMouseSelected(sim:Boolean):void { FightManagerCenter.ninjaMgr.escolher(pos); }
     }
 }
 
 package com.tencent.morefun.naruto.plugin.motion.manager.ninja {
     public class NinjaManager {
-        public static var singleton:NinjaManager = new NinjaManager();
         public var escolhas:Array = [];
         private var atual:int;
         private var ninjas:Object = {};
@@ -149,10 +159,10 @@ package {
     import com.tencent.morefun.naruto.plugin.battle.notice.RequestSpeedUpNotice;
     import com.tencent.morefun.naruto.plugin.battle.notice.Servidor;
     import com.tencent.morefun.naruto.plugin.battle.view.BattleView;
-    import com.tencent.morefun.naruto.plugin.motion.manager.ninja.NinjaManager;
+    import com.tencent.morefun.naruto.plugin.motion.manager.FightManagerCenter;
 
     public class Principal extends MovieClip {
-        private static var classes:Array = [NinjaManager, RequestAutoFightNotice, RequestSpeedUpNotice];
+        private static var classes:Array = [FightManagerCenter, RequestAutoFightNotice, RequestSpeedUpNotice];
         private static var eu:Principal;
         private static var tela:BattleView;
         private static var lutas:int;
@@ -181,7 +191,7 @@ package {
             ApplicationData.luta.isFighting = true;
             ApplicationData.luta.startTime = ++lutas;
             tela = new BattleView();
-            NinjaManager.singleton.limpar();
+            FightManagerCenter.ninjaMgr.limpar();
             if (BattleTypeGroup.automatico[tipo]) tela.marcar(true);
             eu.addChild(tela);
             return "";
@@ -204,8 +214,8 @@ package {
 
         public static function usadas(_:int):String { return BattleView.usadas.join(" "); }
         public static function rodada(_:int):String { tela.rodada(); return ""; }
-        public static function marcados(_:int):String { return NinjaManager.singleton.escolhas.join(" "); }
-        public static function marcar(pos:int):String { NinjaManager.singleton.escolher(pos); return ""; }
+        public static function marcados(_:int):String { return FightManagerCenter.ninjaMgr.escolhas.join(" "); }
+        public static function marcar(pos:int):String { FightManagerCenter.ninjaMgr.escolher(pos); return ""; }
         public static function calar(_:int):String { BattleView.mudo = true; return ""; }
 
         public static function assistir(_:int):String { ApplicationData.luta.isWatch = true; return ""; }

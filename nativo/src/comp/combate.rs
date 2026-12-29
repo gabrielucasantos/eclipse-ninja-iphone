@@ -12,7 +12,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const LUTA: &str = "com.tencent.morefun.naruto.plugin.battle.view::BattleView";
-const NINJAS_NA_LUTA: &str = "com.tencent.morefun.naruto.plugin.motion.manager.ninja::NinjaManager";
+/// Cada luta cria o seu gerente de ninjas e o deixa aqui, em `ninjaMgr`; o `NinjaManager.singleton` está sempre vazio.
+const NINJAS_NA_LUTA: &str = "com.tencent.morefun.naruto.plugin.motion.manager::FightManagerCenter";
 const TECLAS: [(PhysicalKey, char); 4] =
     [(PhysicalKey::KeyQ, 'q'), (PhysicalKey::KeyW, 'w'), (PhysicalKey::KeyE, 'e'), (PhysicalKey::KeyR, 'r')];
 /// Entre uma tecla e outra: mais rápido que uma pessoa o servidor poderia estranhar.
@@ -23,6 +24,8 @@ const RESPOSTA: Duration = Duration::from_secs(3);
 const TENTATIVAS: u32 = 3;
 /// Leituras seguidas sem resposta antes de desistir.
 const FALHAS: u32 = 5;
+/// Quanto esperar a iniciativa de todos antes de dizer que não dá para saber quem começa.
+const ESPERA_DA_INICIATIVA: Duration = Duration::from_secs(5);
 /// O chakra que volta a cada rodada.
 const CHAKRA_POR_RODADA: i32 = 20;
 
@@ -230,6 +233,8 @@ impl Cena {
 /// A luta que está na tela.
 #[derive(Debug, Default)]
 struct Andamento {
+    /// Quando os dois times apareceram.
+    desde: Option<Instant>,
     /// Já disse quem começa.
     avisou: bool,
     /// O alvo que o app marcou.
@@ -287,7 +292,9 @@ impl Combate {
         if cena.meus.is_empty() || cena.deles.is_empty() {
             return;
         }
-        if !std::mem::replace(&mut andamento.avisou, true) {
+        let desde = *andamento.desde.get_or_insert(agora);
+        let sabe = cena.meus.iter().chain(&cena.deles).all(|corpo| corpo.iniciativa.is_some());
+        if (sabe || agora - desde >= ESPERA_DA_INICIATIVA) && !std::mem::replace(&mut andamento.avisou, true) {
             let comeco = match cena.comeco() {
                 Some(true) => "seu time bate primeiro.",
                 Some(false) => "o inimigo bate primeiro: controle e escudo valem mais.",
@@ -301,8 +308,11 @@ impl Combate {
         let na_mao = marcado.filter(|_| marcado != andamento.alvo);
         let alvo = na_mao.or_else(|| cena.alvo(golpes, andamento.alvo));
         if let Some(pos) = alvo.filter(|_| alvo != marcado) {
-            tracing::warn!("Autocombate: alvo {:?}", cena.deles.iter().find(|corpo| corpo.pos == pos));
-            player.read_list(NINJAS_NA_LUTA, &format!("singleton.getNinjaByPos({pos}).setMouseSelected(true)"), &[]);
+            // Se o jogo não marcar, tenta de novo a cada passo, mas só anota a primeira.
+            if alvo != andamento.alvo {
+                tracing::warn!("Autocombate: alvo {:?}", cena.deles.iter().find(|corpo| corpo.pos == pos));
+            }
+            player.read_list(NINJAS_NA_LUTA, &format!("ninjaMgr.getNinjaByPos({pos}).setMouseSelected(true)"), &[]);
             andamento.alvo = Some(pos);
         }
         if let Some((habilidade, quando)) = andamento.ultima {
@@ -352,9 +362,9 @@ fn ler_cena(player: &mut Player) -> Option<Cena> {
         let lidos = player.read_list_on_stage(LUTA, &format!("#uiData.{qual}.ninjas"), &["pos", "hp", "hpMax", "id", "isPetNinja"])?;
         let de_pe = lidos.iter().filter(|ninja| campo(ninja, 1) > 0.0).map(|ninja| {
             let pos = campo(ninja, 0) as i32;
-            let lida = player.read_list(NINJAS_NA_LUTA, &format!("singleton.getNinjaInfoByPos({pos})"), &["speed"]);
+            let lida = player.read_list(NINJAS_NA_LUTA, &format!("ninjaMgr.getNinjaInfoByPos({pos})"), &["speed"]);
             let iniciativa = lida.and_then(|lida| Some(campo(lida.first()?, 0))).filter(|iniciativa| *iniciativa > 0.0);
-            let marcado = player.read_list(NINJAS_NA_LUTA, &format!("singleton.getNinjaByPos({pos})"), &["isSelected"]);
+            let marcado = player.read_list(NINJAS_NA_LUTA, &format!("ninjaMgr.getNinjaByPos({pos})"), &["isSelected"]);
             Corpo {
                 pos,
                 id: campo(ninja, 3) as u32,

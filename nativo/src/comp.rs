@@ -162,6 +162,8 @@ const FINALISTAS: usize = 40;
 const AJUSTADOS: usize = 8;
 /// O mesmo para a força dos ninjas no PvP de todos os servidores.
 const MUNDO_NA_FINAL: f64 = 0.2;
+/// Quanto soma à força média ser um dos times mais usados com o principal dele: só desempata.
+const DA_CLASSE: f64 = 0.25;
 /// A busca divide o trabalho; o jogo continua aberto atrás.
 const LINHAS_DE_EXECUCAO: usize = 4;
 /// A ordem em que as casas agem: elas vão de 0 a 8, por linhas, e a coluna da direita é a da frente.
@@ -1806,14 +1808,28 @@ impl<'a> Busca<'a> {
             return forca * (1.0 + self.aprendido(time)).max(1e-6);
         };
         self.aprendido(time) + PESO_DO_RANKING * uso.acordo(&time.ordem) + (1.0 - PESO_DO_RANKING) * forca / uso.maior_forca
-            + PESO_DO_MUNDO * self.no_mundo(&time.ordem)
+            + PESO_DO_MUNDO * self.no_mundo(time)
             + PESO_DA_CASA * acordo
             + PESO_DOS_TALENTOS * uso.talentos_pesados.acordo(self.escolhidos(time), self.talentos.linhas.len())
     }
 
-    /// A força média dos três no PvP de todos os servidores.
-    fn no_mundo(&self, ordem: &[usize]) -> f64 {
-        ordem.iter().filter_map(|&quem| self.mundo.get(quem)).sum::<f64>() / (TAMANHO_DO_TIME - 1) as f64
+    /// A força média dos três no PvP de todos os servidores, e se eles combinam com o principal.
+    fn no_mundo(&self, time: &Time) -> f64 {
+        if self.mundo.is_empty() {
+            return 0.0;
+        }
+        let media = time.ordem.iter().filter_map(|&quem| self.mundo.get(quem)).sum::<f64>() / (TAMANHO_DO_TIME - 1) as f64;
+        media + if self.da_classe(time) { DA_CLASSE } else { 0.0 }
+    }
+
+    /// Os times mais usados com o principal dele.
+    fn times_da_classe(&self) -> impl Iterator<Item = &'static Tres> {
+        meta::META.da_classe(principal(self.unidades[self.principal].id).unwrap_or(0))
+    }
+
+    fn da_classe(&self, time: &Time) -> bool {
+        let tres = self.tres(time);
+        self.times_da_classe().any(|time| *time == tres)
     }
 
     fn aprender(&mut self, registro: &Registro, campo: usize) {
@@ -1996,7 +2012,7 @@ impl<'a> Busca<'a> {
         let acordo = self.uso.as_ref().map_or(0.0, |uso| {
             PESO_DO_RANKING * uso.acordo(&time.ordem) + PESO_DOS_TALENTOS * uso.talentos_pesados.acordo(self.escolhidos(time), self.talentos.linhas.len())
         });
-        ((1.0 - PESO_DO_RANKING) * esperadas / adversarios.quantos() as f64 + acordo + MUNDO_NA_FINAL * self.no_mundo(&time.ordem) + self.aprendido(time), esperadas)
+        ((1.0 - PESO_DO_RANKING) * esperadas / adversarios.quantos() as f64 + acordo + MUNDO_NA_FINAL * self.no_mundo(time) + self.aprendido(time), esperadas)
     }
 
     /// Os que mais vencem os times do ranking, com quantas lutas cada um venceria. Metade dos finalistas joga como
@@ -2575,6 +2591,7 @@ impl Busca<'_> {
             // Só os fortes: um tier baixo lá fora não diz que o ninja é ruim neste servidor.
             let fortes = time.ordem.iter().filter_map(|&quem| Some((self.unidades[quem].nome, *self.mundo.get(quem)?)));
             texto += &meta::tiers(fortes.filter(|(_, forca)| *forca >= meta::FORTE));
+            texto += if self.da_classe(time) { meta::DA_CLASSE } else { "" };
             texto + &self.talentos_do_topo(uso, time)
         });
         let mut sobre_a_tatica = match postos.tatica {
@@ -3849,6 +3866,26 @@ mod tests {
             println!("{aba:?} em {:?}: {:#?}", inicio.elapsed(), montagem.evolucao);
             montagem.sugestoes.iter().for_each(|s| println!("{} {:?}", s.nota, s.placar.as_ref().map(|placar| placar.vitorias)));
         }
+    }
+
+    #[test]
+    fn o_time_da_classe_so_desempata() {
+        let nota = |classe: u32| {
+            let ninjas: [(u32, &str, &[u32]); 5] = [(classe, "[Eu]", &[]), (11_009_721, "A", &[2]), (11_002_281, "B", &[3]), (11_002_371, "C", &[4]), (11_003_341, "D", &[6])];
+            let fichas = com_vida(fichas(&HABILIDADES, &ninjas, &[1]));
+            let (mut busca, _) = preparar(&fichas, conta(meus(&ninjas.map(|ninja| ninja.0))), &[], Aba::Pvp, &|| false).unwrap();
+            let casa = |id: u32| busca.unidades.iter().position(|unidade| unidade.id == id).unwrap();
+            let time = |tres: Tres| Time { ordem: [casa(tres[0]), casa(tres[1]), casa(tres[2]), busca.principal], talentos: Vec::new(), ajuda: None, esotericas: [true; TAMANHO_DO_TIME], invocacao: None };
+            let (dela, outro) = (time([11_002_371, 11_009_721, 11_002_281]), time([11_003_341, 11_009_721, 11_002_281]));
+            // Sem ranking não há com o que desempatar.
+            assert_eq!(busca.no_mundo(&dela), 0.0);
+            busca.mundo = vec![0.5; busca.unidades.len()];
+            busca.mundo[busca.principal] = 0.0;
+            [busca.no_mundo(&dela), busca.no_mundo(&outro)]
+        };
+        assert_eq!(nota(10_000_101), [0.5 + DA_CLASSE, 0.5]);
+        // Com outro principal, o mesmo time não ganha nada.
+        assert_eq!(nota(10_000_501), [0.5, 0.5]);
     }
 
     #[test]
