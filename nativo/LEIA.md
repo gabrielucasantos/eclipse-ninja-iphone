@@ -13,9 +13,9 @@ O Ruffle roda dentro do app, sem navegador.
 - `nativo/src/travadas.rs`: a cada travada de mais de meio segundo, anota as partes, a função, as animações na tela e a
   memória. Aparece nos erros do relatório, em linhas que começam com "Travada".
 - `nativo/src/registro.rs`: anota sozinho cada luta do PvP e do Teste do Ápice (os dois times, a patente e o resultado) e
-  diz quanto cada ninja ajuda. Guarda 40 lutas por patente e 40 de cada modo do PvP, por 90 dias, em `lutas-<conta>.json`. A melhor comp
-  usa isso para sugerir um time só: mantém o que vence e troca o que perde. O PvP tem dois modos: na Ranked e nas arenas todos
-  têm os mesmos atributos, e na Batalha de Ranking vale a força de cada um. No relatório, as linhas começam com "Lutas:".
+  diz quanto cada ninja ajuda. Guarda 40 lutas por patente e 40 do PvP, por 90 dias, em `lutas-<conta>.json`. A melhor comp
+  usa isso para sugerir um time só: mantém o que vence e troca o que perde. No PvP a comp é sempre o trio mais
+  forte do ranking que o jogador já tem, ou o próximo se ele perder demais. No relatório, as linhas começam com "Lutas:".
 - `nativo/src/aplicar.rs`: põe a comp na formação do jogo, a normal ou a do Teste do Ápice, com o comando de quando se
   arrasta um ninja. Um de cada vez, conferindo; se o jogo recusar, devolve a formação de antes. Só o
   `RequestFormationCommand` diz como a formação está: o que traz os ninjas junto esconde os erros. No relatório, as
@@ -30,6 +30,15 @@ O Ruffle roda dentro do app, sem navegador.
   segunda senha e a carteira baixar. `mensagem.rs` envia as mensagens que não têm comando pronto: sem um ouvinte, a tela de
   espera do jogo não fecha mais. Não acrescente mensagens sem conferir no código do jogo: as vizinhas das usadas gastam itens,
   destroem tesouros ou limpam os links dos outros ninjas.
+- `nativo/src/aplicar/rotina.rs`: a rotina diária (saudar, missões da casa, árvore, fontes, baús da atividade e, só se marcado,
+  presentes por moedas), com as mensagens do modo offline do jogo. Não acrescente mensagens de compra.
+- `nativo/src/comp/combate.rs`: o autocombate. Desligado até o jogador ligar, e só age dentro de uma luta dele: aperta Q, W, E
+  ou R, uma tecla por segundo, no máximo. Escolhe pelo dano, controle, cura e escudo do texto da esotérica, por quem age
+  antes e pelo chakra desta rodada e da próxima. Marca como alvo o inimigo que mais segura a comp do
+  outro lado e fica nele até cair; o que o jogador marcar na mão vale mais. Não joga se o automático do jogo estiver ligado. No
+  relatório, as linhas começam com "Autocombate:".
+- `nativo/src/comp/evoluir.rs`: os melhores ninjas que faltam para o PvP, a Ilusão e os chefes. A comp do PvP é a régua: os
+  times do ranking são fortalecidos até ela vencer metade.
 - `AppNativo/aviso.wav`: o som dos avisos, um trecho da música de vitória do jogo (`btl_rslt.mp3`), mais baixo.
 - O modo da raposa é a aba 7 de `comp.rs`: a comp conta as barreiras do Evento Kurama.
 - `AppNativo/`: telas, toque, teclado, som e medição.

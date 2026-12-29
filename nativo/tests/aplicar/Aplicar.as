@@ -67,13 +67,23 @@ package com.tencent.morefun.framework.base {
 }
 
 package base {
+    import com.tencent.morefun.framework.base.Rotina;
     public class ApplicationData {
         public static var singleton:ApplicationData = new ApplicationData();
         public static var tema:Object = {arena_theme_info: null};
         // Da segunda classe.
-        public var selfInfo:Object = {level: 69, professions: 2, money: 1000, yuanbao: 50, dianquan: 20};
+        public var selfInfo:Object = {level: 69, professions: 2, money: 1000, yuanbao: 50, dianquan: 20, strength: 100, maxStrength: 200};
         public var openBaoju:int = 1;
-        public function getModel(nome:String):Object { return nome == "arena.IArena" ? tema : null; }
+        public function get globelInfo():Object { return Rotina.cena; }
+        public function getModel(nome:String):Object {
+            switch (nome) {
+                case "arena.IArena": return tema;
+                case "home": return Rotina.casa;
+                case "team": return Rotina.equipe;
+                case "activityHub": return Rotina.atividade;
+            }
+            return null;
+        }
     }
 }
 
@@ -318,7 +328,7 @@ package base {
 }
 
 package hud.utils {
-    public class HudUtils { public static function isHudOpened(qual:int):Boolean { return qual == 139; } }
+    public class HudUtils { public static function isHudOpened(qual:int):Boolean { return qual == 139 || qual == 26 || qual == 121; } }
 }
 
 package com.netease.protobuf {
@@ -480,7 +490,7 @@ package com.tencent.morefun.framework.base {
                         por(postos, p.cmdId == 0, p.ninjaSeq + ":" + p.index, qual);
                     });
                     break;
-                default: throw new Error("mensagem proibida " + pedido[0]);
+                default: Rotina.responder(pedido[0], p, r);
             }
         }
         // A resposta, ou nada se ela se perde.
@@ -572,6 +582,248 @@ package com.tencent.morefun.framework.base {
     }
 }
 
+// A rotina diária: a casa, as missões, a árvore, a loja de presentes, as fontes e a atividade.
+package world { public class SceneConfig { public static function isHomeScene(id:int):Boolean { return id == 9; } } }
+package task.utils { public class TaskUtils { public static var model:Object = {isEscorting: false}; } }
+package serverProto.inc { public class EmptyMessage {} }
+package serverProto.inc { public class ProtoPlayerKey { public var uin:uint, roleId:uint, svrId:uint; } }
+package serverProto.familyNinja { public class ProtoFamilyNinjaChatAllReq {} }
+package serverProto.familyNinja { public class ProtoFamilyNinjaChatAllRsp { public var retInfo:Object; } }
+package serverProto.familyNinja { public class ProtoFamilyNinjaGiftStoreQueryReq {} }
+package serverProto.familyNinja { public class ProtoFamilyNinjaGiftStoreQueryRsp { public var retInfo:Object, storeInfo:Object; } }
+package serverProto.familyNinja { public class ProtoFamilyNinjaGiftStoreBuyItemReq { public var itemId:uint, num:uint; } }
+package serverProto.familyNinja { public class ProtoFamilyNinjaGiftStoreBuyItemRsp { public var retInfo:Object, storeInfo:Object; } }
+package serverProto.family { public class ProtoDispatchNinjaQueryRsp { public var ret:Object; public var remainAwardCount:int; public var dispatchRecord:Array, tasks:Array; } }
+package serverProto.family { public class ProtoDispatchNinjaFriendAwardReq { public var type:int, idx:int; } }
+package serverProto.family { public class ProtoDispatchNinjaFriendAwardRsp { public var ret:Object; } }
+package serverProto.family { public class ProtoDispatchNinjaAwardReq { public var idx:int; } }
+package serverProto.family { public class ProtoDispatchNinjaAwardRsp { public var ret:Object; } }
+package serverProto.family { public class ProtoWishTreeQueryFriendListRsp { public var ret:Object; public var friendList:Array; } }
+package serverProto.family { public class ProtoQueryWishTreeRsp { public var ret:Object, wishTreeState:Object; public var canWish:int; public var wishAwards:Array; } }
+package serverProto.family { public class ProtoWishTreeWishReq { public var awardIdx:int; } }
+package serverProto.family { public class ProtoWishTreeWishRsp { public var ret:Object; } }
+package serverProto.family { public class ProtoWaterWishTreeRsp { public var ret:Object; } }
+package serverProto.family { public class ProtoQueryFriendHelpRecordRsp { public var ret:Object; public var canOneKeyWater:int; } }
+package serverProto.family { public class ProtoOneKeyWaterRsp { public var ret:Object; } }
+package serverProto.activityHub { public class ProtoExchangeStoreReq { public var id:int; } }
+package serverProto.activityHub { public class ProtoExchangeStoreRsp { public var retInfo:Object; } }
+
+package com.tencent.morefun.framework.base {
+    import base.ApplicationData;
+    import serverProto.inc.ProtoPlayerKey;
+    public class Rotina {
+        // O que ainda vai acontecer, uma coisa por quadro.
+        public static var depois:Array = [];
+        public static var feitos:Array = [];
+        // Por mensagem: "recusa", "cala", "senha" ou "cobra".
+        public static var estraga:Object = {};
+        public static var cena:Object = {sceneId: 1, sceneToId: 1};
+        public static var equipe:Object = {isJoined: false};
+        public static var casa:Object = {ninjaData: null, bathData: {isBathing: false, restSec: 600, restHelpBathTimes: 2}};
+        public static var atividade:Object = {activePoint: 0, dailyItemStore: null};
+        public static var aberta:Object;
+        public static var ninjas:Array = [{refreshFlag: true, chatFlag: false, level: 8}, {refreshFlag: true, chatFlag: false, level: 3}];
+        // Um dia parado não tem nada a fazer.
+        public static var parado:Boolean;
+        private static var missoes:Array = [{taskStatus: 2, friendId: {uin: 1, roleId: 1, svrId: 5}}, {taskStatus: 0, friendId: null}, {taskStatus: 1, friendId: {uin: 2, roleId: 1, svrId: 5}}];
+        private static var deAmigos:Array = [{awardStatus: 1}, {awardStatus: 0}];
+        private static var amigos:Array = [amigo(1, 50, 1), amigo(2, 100, 1), amigo(3, 10, 0), amigo(4, 80, 1)];
+        private static var arvore:Object = {madura: 1, agua: 0, ajudas: 2, devolver: 1};
+        private static var loja:Array = [item(1, 11000001, 300), item(2, 11100002, 5), item(3, 11000001, 200, 1), item(4, 11000001, 400), item(5, 10000001, 1), item(6, 11000001, 90000)];
+        private static var baus:Array = [{id: 1, needPoint: 20, exchangeCount: 1}, {id: 2, needPoint: 40, exchangeCount: 0}, {id: 3, needPoint: 60, exchangeCount: 0}, {id: 4, needPoint: 80, exchangeCount: 0}];
+
+        private static function amigo(uin:uint, rende:int, regar:int):Object {
+            return {friendKey: {uin: uin, roleId: 1, svrId: 5}, friendName: "Amigo " + uin, friendLvl: 60 + uin, canWatering: regar, friendLevelCoin: rende, roleLevelCoin: 1};
+        }
+        private static function item(id:uint, paga:uint, quanto:int, vendido:int = 0):Object {
+            return {sellFlag: vendido, itemId: id, itemNum: 1, needItemId: paga, needItemNum: quanto};
+        }
+        public static function parar():void {
+            parado = true;
+            ninjas = [];
+            missoes = [{taskStatus: 1, friendId: {uin: 1, roleId: 1, svrId: 5}}];
+            deAmigos = [];
+            arvore = {madura: 0, agua: 0, ajudas: 0, devolver: 0};
+            loja = [item(2, 11100002, 5)];
+            baus = [{id: 4, needPoint: 80, exchangeCount: 0}];
+            ApplicationData.singleton.selfInfo.strength = 200;
+        }
+        public static function atender():void { if (depois.length) depois.shift()(); }
+        // A resposta, ou nada se ela se perde. Os números vão no registro.
+        public static function mudar(qual:uint, texto:String, fazer:Function):Object {
+            if (cena.sceneId != 9 && qual != 261921) throw new Error("fora de casa " + qual);
+            feitos.push(texto);
+            var como:String = estraga[qual];
+            if (como == "recusa") return {code: 9, msg: "não pode"};
+            if (como == "senha") return {code: -15, msg: ""};
+            if (como == "cala") return null;
+            fazer();
+            if (como == "cobra") ApplicationData.singleton.selfInfo.money -= 30;
+            return {code: 0, msg: ""};
+        }
+        private static function ganhar(moedas:int):void { ApplicationData.singleton.selfInfo.money += moedas; }
+        private static function ler(qual:uint):Object {
+            var como:String = estraga[qual];
+            return como == "cala" ? null : como == "recusa" ? {code: 9, msg: "não pode"} : {code: 0, msg: ""};
+        }
+        public static function responder(qual:uint, p:Object, r:Object):void {
+            switch (qual) {
+                case 260873:
+                    r.retInfo = mudar(qual, "sauda", function():void { for each (var n:Object in ninjas) if (n.level >= 8) n.chatFlag = true; });
+                    break;
+                case 199425:
+                    r.remainAwardCount = 3;
+                    r.dispatchRecord = deAmigos;
+                    r.tasks = missoes;
+                    r.ret = ler(qual);
+                    break;
+                case 199433:
+                    if (p.type != 1 || p.idx != 0) throw new Error("pedido errado");
+                    r.ret = mudar(qual, "recebe-amigos", function():void { deAmigos = []; ganhar(70); });
+                    break;
+                case 199427:
+                    if (missoes[p.idx].taskStatus != 2) throw new Error("não acabou");
+                    r.ret = mudar(qual, "recebe:" + p.idx, function():void { missoes[p.idx] = {taskStatus: 0, friendId: null}; ganhar(100); });
+                    break;
+                case 199450: r.friendList = amigos; r.ret = ler(qual); break;
+                case 199445:
+                    r.canWish = arvore.madura;
+                    r.wishTreeState = {treeLevel: 2, canWater: arvore.agua, leftHelpNum: arvore.ajudas};
+                    r.wishAwards = [{wishItems: [{itemId: 11100002}]}, {wishItems: [{itemId: 10800057}, {itemId: 11000001}, {itemId: 11100002}]}];
+                    r.ret = ler(qual);
+                    break;
+                case 199447:
+                    if (!arvore.madura) throw new Error("verde");
+                    r.ret = mudar(qual, "colhe:" + p.awardIdx, function():void { arvore.madura = 0; arvore.agua = 1; });
+                    break;
+                case 199446:
+                    if (!arvore.agua) throw new Error("já regada");
+                    r.ret = mudar(qual, "rega", function():void { arvore.agua = 0; });
+                    break;
+                case 199443: r.canOneKeyWater = arvore.devolver; r.ret = ler(qual); break;
+                case 199441: r.ret = mudar(qual, "devolve", function():void { arvore.devolver = 0; }); break;
+                case 260870: r.storeInfo = {itemList: loja}; r.retInfo = ler(qual); break;
+                case 260871:
+                    for each (var i:Object in loja) if (i.itemId == p.itemId) var quer:Object = i;
+                    if (p.num != 1 || quer.sellFlag || quer.needItemId != 11000001) throw new Error("compra errada");
+                    r.retInfo = mudar(qual, "compra:" + p.itemId, function():void { quer.sellFlag = 1; ganhar(-quer.needItemNum); });
+                    // A do 4 vem sem a loja.
+                    if (p.itemId != 4) r.storeInfo = {itemList: loja};
+                    break;
+                case 261921:
+                    for each (var b:Object in baus) if (b.id == p.id) var bau:Object = b;
+                    if (bau.exchangeCount || bau.needPoint > atividade.activePoint) throw new Error("baú errado");
+                    r.retInfo = mudar(qual, "bau:" + p.id, function():void { bau.exchangeCount = 1; });
+                    break;
+                default: throw new Error("mensagem proibida " + qual);
+            }
+        }
+        private static function acabar(comando:Command, ret:Object):void {
+            if (ret == null) return;
+            comando.ecode = ret.code;
+            comando.finish();
+        }
+        public static function enviarAmigo(comando:Command, indice:int, nome:String, quem:ProtoPlayerKey):void {
+            for each (var outra:Object in missoes) if (outra.friendId && outra.friendId.uin == quem.uin) throw new Error("amigo ocupado");
+            if (missoes[indice].taskStatus != 0 || nome != "Amigo " + quem.uin || quem.svrId != 5) throw new Error("envio errado");
+            acabar(comando, mudar(199426, "envia:" + indice + ":" + quem.uin, function():void { missoes[indice] = {taskStatus: 1, friendId: quem}; }));
+        }
+        public static function regarAmigo(comando:Object, quem:ProtoPlayerKey):void {
+            for each (var a:Object in amigos) if (a.friendKey.uin == quem.uin) var ele:Object = a;
+            if (!ele.canWatering || arvore.ajudas <= 0) throw new Error("não pode regar");
+            var ret:Object = mudar(199440, "rega:" + quem.uin, function():void { ele.canWatering = 0; arvore.ajudas--; });
+            if (ret == null) return;
+            comando.status = ret.code;
+            comando.result = {myWishTreeState: {leftHelpNum: arvore.ajudas}};
+            comando.finish();
+        }
+        public static function verAtividade(comando:Command):void {
+            atividade = {activePoint: 60, dailyItemStore: {items: baus}};
+            acabar(comando, ler(251138));
+        }
+        public static function irParaCasa():void {
+            feitos.push("casa");
+            if (estraga[26] == "cala") return;
+            cena.sceneToId = 9;
+            depois.push(function():void {}, function():void { cena.sceneId = 9; }, function():void { casa.ninjaData = {ninjaList: ninjas}; });
+        }
+    }
+}
+
+package task.commands {
+    import com.tencent.morefun.framework.base.*;
+    public class HrefEventCommand extends Command {
+        private var para:String;
+        public function HrefEventCommand(para:String) { this.para = para; }
+        override public function call():void { if (para != "gotoHome") throw new Error("lugar errado"); Rotina.irParaCasa(); }
+    }
+}
+package hud.command {
+    import com.tencent.morefun.framework.base.*;
+    public class RequestActivityHubItemDataCommand extends Command {
+        override public function call():void { var eu:Command = this; Rotina.depois.push(function():void { Rotina.verAtividade(eu); }); }
+    }
+}
+package com.tencent.morefun.naruto.plugin.home.command {
+    import com.tencent.morefun.framework.base.*;
+    import serverProto.inc.ProtoPlayerKey;
+    public class RequestDispatchFriendCommand extends Command {
+        private var indice:int, nome:String, quem:ProtoPlayerKey;
+        public function RequestDispatchFriendCommand(indice:int, nome:String, quem:ProtoPlayerKey) { this.indice = indice; this.nome = nome; this.quem = quem; }
+        override public function call():void { var eu:Command = this; Rotina.depois.push(function():void { Rotina.enviarAmigo(eu, indice, nome, quem); }); }
+    }
+}
+package com.tencent.morefun.naruto.plugin.home.command {
+    import com.tencent.morefun.framework.base.*;
+    import serverProto.inc.ProtoPlayerKey;
+    public class HelpWaterWishTreeProtoCommand extends Command {
+        public var friend_id:ProtoPlayerKey;
+        public var status:int;
+        public var result:Object;
+        override public function call():void { var eu:Object = this; Rotina.depois.push(function():void { Rotina.regarAmigo(eu, friend_id); }); }
+    }
+}
+package com.tencent.morefun.framework.base {
+    public class AmigosNoBanho {
+        private var mPlayerList:Array;
+        public function chegaram():void { mPlayerList = [{}, {}, {}]; }
+        public function AI__helpFriendBath():Boolean {
+            var banho:Object = Rotina.casa.bathData;
+            if (!mPlayerList || banho.restHelpBathTimes <= 0) return false;
+            Rotina.depois.push(function():void {}, function():void { Rotina.mudar(1, "ensaboa", function():void { banho.restHelpBathTimes--; }); });
+            return true;
+        }
+    }
+}
+package com.tencent.morefun.framework.base {
+    public class TelaDasFontes {
+        private var mFriendPanel:AmigosNoBanho = new AmigosNoBanho();
+        private var leu:Boolean;
+        public function TelaDasFontes() { Rotina.depois.push(function():void {}, function():void { leu = true; }); }
+        public function AI__getInfoCommandIsFinish():Boolean { return leu; }
+        public function AI__clickTakeBathButton():Boolean {
+            if (Rotina.estraga[2] == "recusa") return false;
+            Rotina.depois.push(function():void { Rotina.mudar(2, "banho", function():void { Rotina.casa.bathData.isBathing = true; }); },
+                function():void {}, function():void {}, function():void { mFriendPanel.chegaram(); });
+            return true;
+        }
+        public function AI__helpFriendBath():Boolean { return mFriendPanel.AI__helpFriendBath(); }
+    }
+}
+package home.cmd {
+    import com.tencent.morefun.framework.base.*;
+    public class OpenSpringBathCommand extends Command {
+        override public function call():void { Rotina.depois.push(function():void { Rotina.aberta = new TelaDasFontes(); }); }
+    }
+}
+package com.tencent.morefun.naruto.plugin.ui.box {
+    import com.tencent.morefun.framework.base.Rotina;
+    public class BoxManager {
+        public static function getBoxByName(nome:String):Object { return nome == "SpringBathPanel" ? Rotina.aberta : null; }
+        public static function hideBoxByName(nome:String):void { if (nome == "SpringBathPanel") { Rotina.aberta = null; Rotina.feitos.push("fecha-fontes"); } }
+    }
+}
+
 package {
     import flash.display.MovieClip;
     import flash.events.Event;
@@ -579,6 +831,7 @@ package {
     import com.tencent.morefun.framework.base.Servidor;
     import com.tencent.morefun.framework.base.Talentos;
     import com.tencent.morefun.framework.base.Resto;
+    import com.tencent.morefun.framework.base.Rotina;
     import com.tencent.morefun.naruto.plugin.majorRole.commands.RequestSetTalentCommand;
     import base.ProtocalUtil;
     import majorRole.datas.TalentData;
@@ -590,7 +843,7 @@ package {
 
     public class Principal extends MovieClip {
         private static var usadas:Array = [OperateFormationCommand, RequestFormationCommand, RequestFormationTroopCommand, RequestNinjaDetailCommand, RequestSetTalentCommand, ProtocalUtil, TalentData, TalentSkillManager];
-        public function Principal() { addEventListener(Event.ENTER_FRAME, function(_:Event):void { Servidor.atender(); Talentos.atender(); Resto.atender(); }); }
+        public function Principal() { addEventListener(Event.ENTER_FRAME, function(_:Event):void { Servidor.atender(); Talentos.atender(); Resto.atender(); Rotina.atender(); }); }
         public static function registro(_:int):String { return Servidor.registro(); }
         public static function recusar(vez:int):String { Servidor.recusa = vez; return ""; }
         public static function travar(vez:int):String { Servidor.trava = vez; return ""; }
@@ -605,6 +858,12 @@ package {
         // A etapa vezes dez mais o que dá errado nela: veja `Resto.falha`.
         public static function falhar(qual:int):String { Resto.falha[int(qual / 10)] = qual % 10; return ""; }
         public static function ouvintes(_:int):String { return "" + ProtocalUtil.instance.ouvintes(); }
+        public static function rotina(_:int):String { return Rotina.feitos.join(" "); }
+        // O que dá errado na mensagem: veja `Rotina.estraga`.
+        public static function estragar(como:String, qual:int):String { Rotina.estraga[qual] = como; return ""; }
+        public static function parado(_:int):String { Rotina.parar(); return ""; }
+        public static function naEquipe(_:int):String { Rotina.equipe.isJoined = true; return ""; }
+        public static function moedas(_:int):String { return "" + ApplicationData.singleton.selfInfo.money; }
         public static function esvaziar(_:int):String { Servidor.casas = {}; return ""; }
         public static function inverter(_:int):String { Servidor.sinal = -1; return ""; }
     }

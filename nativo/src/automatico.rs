@@ -25,29 +25,29 @@ const CHEFE_MUNDIAL: i32 = 14;
 const FALHAS: u32 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Botao {
+pub struct Botao {
     /// O jogador conseguiria tocar nele agora.
     pode: bool,
-    ligado: bool,
+    pub ligado: bool,
     /// O jogo já pediu para ligar, e a resposta não chegou.
     vem: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Luta {
+pub struct Luta {
     /// Muda a cada luta, quase sempre.
     numero: f64,
-    tipo: i32,
+    pub tipo: i32,
     /// Já está na tela do resultado.
-    terminou: bool,
-    automatico: Botao,
+    pub terminou: bool,
+    pub automatico: Botao,
     veloz: Botao,
 }
 
 /// O que se vê do jogo.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Visao {
-    luta: Option<Luta>,
+pub struct Visao {
+    pub luta: Option<Luta>,
     /// O jogo ainda se considera lutando, mesmo sem a tela da luta.
     lutando: bool,
 }
@@ -218,7 +218,7 @@ impl Automatico {
 }
 
 /// Nada se o jogo mudou e a luta não pode mais ser lida.
-fn ver(player: &mut Player) -> Option<Visao> {
+pub fn ver(player: &mut Player) -> Option<Visao> {
     let numero = |lido: &[Vec<Vec<f64>>], i: usize| lido.first().and_then(|dados| dados[i].first()).copied();
     let sim = |lido: &[Vec<Vec<f64>>], i: usize| numero(lido, i).is_some_and(|valor| valor > 0.0);
     let situacao = player.read_list(SITUACAO.0, SITUACAO.1, &["isFighting", "startTime", "isWatch"]).unwrap_or_default();

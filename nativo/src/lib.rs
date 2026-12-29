@@ -308,10 +308,38 @@ pub extern "C" fn en_automatico(ligar: bool) {
     com_jogo(|jogo| jogo.automatico.ligar(ligar));
 }
 
-/// O que o modo automático tem a dizer, uma vez só, ou nulo.
+/// Liga ou desliga o autocombate, que só age dentro de uma luta do jogador.
+#[unsafe(no_mangle)]
+pub extern "C" fn en_combate(ligar: bool) {
+    let Some((publicacao, golpes)) = com_jogo(|jogo| {
+        jogo.combate.ligar(ligar);
+        (jogo.publicacao.clone(), jogo.combate.golpes.clone())
+    }) else {
+        return;
+    };
+    if !ligar || golpes.get().is_some() {
+        return;
+    }
+    app().rede.spawn(async move {
+        let lidas: Result<_, String> = async {
+            let falta = "o jogo não publica mais as fichas";
+            let habilidades = publicacao.atender(comp::HABILIDADES, 0).await?.ok_or(falta)?;
+            let dos_ninjas = publicacao.atender(comp::DOS_NINJAS, 0).await?.ok_or(falta)?;
+            let lidas = tokio::task::spawn_blocking(move || comp::combate::Golpes::ler(&habilidades, &dos_ninjas)).await;
+            lidas.map_err(|e| e.to_string())?
+        }
+        .await;
+        match lidas {
+            Ok(lidas) => _ = golpes.set(lidas),
+            Err(e) => tracing::warn!("Autocombate: sem as fichas: {e}"),
+        }
+    });
+}
+
+/// O que o modo automático ou o autocombate tem a dizer, uma vez só, ou nulo.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_aviso() -> *mut c_char {
-    com_jogo(|jogo| jogo.automatico.aviso()).flatten().map_or(std::ptr::null_mut(), devolver)
+    com_jogo(|jogo| jogo.automatico.aviso().or_else(|| jogo.combate.aviso())).flatten().map_or(std::ptr::null_mut(), devolver)
 }
 
 /// Fecha o jogo e solta a memória dele; as conexões se encerram junto.
@@ -501,8 +529,8 @@ pub extern "C" fn en_envios() -> u64 {
 }
 
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
-/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking e 7 a raposa; a patente vai de 0 Genin a 5 Sábio no
-/// Ápice e, no PvP, é o modo: 0 força real e 1 Ranked. Pedir outra
+/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking e 7 a raposa; a patente, de 0 Genin a 5 Sábio, só
+/// conta no Ápice. Pedir outra
 /// abandona a conta da anterior.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_montar_comp(aba: i32, patente: i32) {
@@ -613,11 +641,10 @@ pub extern "C" fn en_comp() -> *mut c_char {
     }
 }
 
-/// Quantas das últimas lutas o jogador venceu no modo do PvP, 0 força real e 1 Ranked, vezes 100, mais quantas foram.
+/// Quantas das últimas lutas de PvP o jogador venceu, vezes 100, mais quantas foram.
 #[unsafe(no_mangle)]
-pub extern "C" fn en_placar(modo: i32) -> i32 {
-    let campo = if modo == 1 { registro::RANKED } else { registro::FORCA_REAL };
-    let [venceu, lutas] = com_jogo(|jogo| jogo.anotador.registro.recentes(campo)).unwrap_or_default();
+pub extern "C" fn en_placar() -> i32 {
+    let [venceu, lutas] = com_jogo(|jogo| jogo.anotador.registro.recentes(registro::PVP)).unwrap_or_default();
     (venceu * 100 + lutas) as i32
 }
 
@@ -637,6 +664,20 @@ pub unsafe extern "C" fn en_aplicar(patente: i32, time: *const c_char, resto: *c
         // Uma troca no meio não pode ser abandonada.
         if jogo.aplicar.as_ref().is_none_or(aplicar::Aplicar::acabou) {
             jogo.aplicar = Some(aplicar::Aplicar::novo(onde, time, aplicar::etapas(onde, &resto)));
+        }
+    });
+}
+
+/// Faz a rotina diária: `itens` são os marcados, separados por vírgula, dos que `aplicar/rotina.rs` conhece. Também anda com
+/// os quadros e sai em `en_aplicacao`.
+/// # Safety
+/// `itens` deve ser um texto C válido.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn en_rotina(itens: *const c_char) {
+    let itens = unsafe { ler(itens) };
+    com_jogo(|jogo| {
+        if jogo.aplicar.as_ref().is_none_or(aplicar::Aplicar::acabou) {
+            jogo.aplicar = Some(aplicar::Aplicar::rotina(&itens));
         }
     });
 }

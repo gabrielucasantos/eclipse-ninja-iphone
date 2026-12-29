@@ -13,7 +13,7 @@ pub const SEGUNDA_SENHA: f64 = -15.0;
 pub const PEDIU_SENHA: &str = "o jogo pediu a segunda senha";
 
 pub fn pediu_senha(para: &str) -> Option<Result<String, String>> {
-    Some(Err(format!("{PEDIU_SENHA} para {para}: digite no jogo e aplique de novo")))
+    Some(Err(format!("{PEDIU_SENHA} para {para}: digite no jogo e tente de novo")))
 }
 
 /// Quem ouve as respostas das mensagens de números `quais`.

@@ -290,7 +290,7 @@ impl Tesouros {
                 Resposta::Esperando => self.fase = Fase::Postos(Some(carta), motivo),
                 // Quem nunca abriu a tela dos tesouros ainda tem a apresentação deles, que dá um presente.
                 Resposta::Certo if player.read_held(&carta.resposta, "", &["isNeedNewGuild"]).is_some_and(|lido| lido[0][0] == [1.0]) => {
-                    return Some(Err("não mexi nos tesouros: abra os Treasured Tools uma vez no jogo e aplique de novo".into()));
+                    return Some(Err("não mexi nos tesouros: abra os Treasured Tools uma vez no jogo e tente de novo".into()));
                 }
                 Resposta::Certo if self.ler_postos(player, &carta).is_some() => return self.leu_postos(motivo, ordem),
                 // O do menu não faz falta.

@@ -107,6 +107,17 @@ fn trio(time: &TimeDoRanking) -> Vec<u32> {
     ids
 }
 
+/// Os trios do ranking, do que mais conta ao que menos conta.
+fn trios_do(ranking: &[TimeDoRanking]) -> Contagem<Vec<u32>> {
+    Contagem::nova(ranking.iter().filter(|time| time.ninjas.len() == TAMANHO_DO_TIME - 1).map(|time| (trio(time), time.peso())))
+}
+
+/// Os que o jogador já pode montar, na mesma ordem: a aba PvP parte deles.
+pub(super) fn trios_dele(ranking: &[TimeDoRanking], ninjas: &[Ninja]) -> Vec<Tres> {
+    let tem = |id: &u32| ninjas.iter().any(|ninja| ninja.id == *id);
+    trios_do(ranking).0.into_iter().filter_map(|(ids, _)| Tres::try_from(ids).ok()).filter(|ids| ids.iter().all(tem)).collect()
+}
+
 pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Result<Montagem, String> {
     let tente = if conta.em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
     let ranking = conta.ranking.as_deref().filter(|times| !times.is_empty());
@@ -147,7 +158,7 @@ pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Result<Montagem, String>
         Vez { quem: quem.collect::<Vec<_>>().join(", "), onde: format!("Fica {}.", colunas.collect::<Vec<_>>().join(", ")) }
     });
 
-    let trios = Contagem::nova(ranking.iter().filter(|time| time.ninjas.len() == TAMANHO_DO_TIME - 1).map(|time| (trio(time), time.peso())));
+    let trios = trios_do(ranking);
     let com_o_trio = |ids: &Vec<u32>| ranking.iter().filter(|time| trio(time) == *ids).collect::<Vec<_>>();
     let linhas = trios.0.iter().take(TRIOS).map(|(ids, _)| Trio {
         ninjas: ids.iter().map(|id| nome(*id)).collect(),

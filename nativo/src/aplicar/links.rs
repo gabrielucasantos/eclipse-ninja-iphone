@@ -319,7 +319,7 @@ impl Links {
                     return Some(Err(self.sem_leitura()));
                 }
                 if tela_aberta(player, QUAIS) {
-                    return Some(Err("não mexi nos Assist Links porque a janela deles está aberta: feche e aplique de novo".into()));
+                    return Some(Err("não mexi nos Assist Links porque a janela deles está aberta: feche e tente de novo".into()));
                 }
                 self.ouvinte = Ouvinte::novo(player, QUAIS);
                 if self.ouvinte.is_none() {

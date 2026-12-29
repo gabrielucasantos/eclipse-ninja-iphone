@@ -69,6 +69,14 @@ package {
         public static function assistir(_:int):String { ApplicationData.luta.isWatch = true; return ""; }
         public static function acabar(venceu:Boolean):String { ApplicationData.luta.isWin = venceu; tela.acabar(); return ""; }
 
+        // O fim sem a tela do resultado.
+        public static function encerrar(venceu:Boolean):String {
+            ApplicationData.luta.isWin = venceu;
+            ApplicationData.luta.isWatch = false;
+            ApplicationData.luta.startTime = -1;
+            return "";
+        }
+
         public static function fechar(_:int):String {
             if (tela) eu.removeChild(tela);
             tela = null;

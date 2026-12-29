@@ -317,8 +317,8 @@ pub(super) struct Adversarios<'a> {
     times: Vec<Adversario<'a>>,
     /// Quanto da vida vale um ponto de dano das fichas.
     dano: f64,
-    /// Decide pelos atributos de verdade dos dois lados; só se o servidor mandou os de todos.
-    pub reais: bool,
+    /// Quanto o meu lado bate a menos e apanha a mais, para medir comps quando as lutas em força igual são fáceis demais.
+    pub vantagem: f64,
 }
 
 /// Como uma comp se sai contra todos.
@@ -346,16 +346,6 @@ impl<'a> Adversarios<'a> {
         Self::dos_times(times)
     }
 
-    /// Os mesmos times na Ranked Battle, que põe todos no mesmo nível e com a mesma vida.
-    pub fn na_ranked(fichas: &'a Fichas, ranking: &[TimeDoRanking], escala: Escala) -> Option<Self> {
-        let igual = |time: &TimeDoRanking| {
-            let mut time = Adversario::novo(fichas, time, NIVEL_NA_RANKED, escala)?;
-            time.unidades.iter_mut().for_each(|unidade| unidade.vida = VIDA_NA_RANKED);
-            Some(Adversario { reais: None, ..time })
-        };
-        Self::dos_times(ranking.iter().filter_map(igual).collect())
-    }
-
     pub fn dos_times(times: Vec<Adversario<'a>>) -> Option<Self> {
         if times.len() < ADVERSARIOS_NO_MINIMO {
             return None;
@@ -374,7 +364,7 @@ impl<'a> Adversarios<'a> {
             (soma.0 + u.ataque * passa(u.ataque, defesa) + u.ninjutsu * passa(u.ninjutsu, resistencia), soma.1 + u.ataque + u.ninjutsu)
         });
         let dano = vida / (RODADAS_ATE_CAIR * por_rodada * (passou / poder));
-        dano.is_finite().then_some(Self { times, dano, reais: false })
+        dano.is_finite().then_some(Self { times, dano, vantagem: 1.0 })
     }
 
     pub fn quantos(&self) -> usize {
@@ -382,22 +372,38 @@ impl<'a> Adversarios<'a> {
     }
 
     pub fn enfrentar(&self, meu: &Lado) -> Placar {
-        Placar { margens: self.times.iter().map(|time| duelar(meu, &time.lado(&time.unidades), self.dano)).collect() }
+        self.com_vantagem(meu, 1.0)
+    }
+
+    fn com_vantagem(&self, meu: &Lado, vantagem: f64) -> Placar {
+        let dano = [self.dano / vantagem, self.dano * vantagem];
+        Placar { margens: self.times.iter().map(|time| duelar(meu, &time.lado(&time.unidades), dano)).collect() }
     }
 
     /// O mesmo, com os atributos de verdade dos dois lados: nada se o servidor não mandou os de todos.
     pub fn enfrentar_os_reais(&self, meu: &Lado) -> Option<Placar> {
-        let margens = self.times.iter().map(|time| Some(duelar(meu, &time.lado(time.reais.as_ref()?), self.dano)));
+        let margens = self.times.iter().map(|time| Some(duelar(meu, &time.lado(time.reais.as_ref()?), [self.dano; 2])));
         Some(Placar { margens: margens.collect::<Option<_>>()? })
     }
 
-    /// O que decide neste modo.
-    pub fn disputar(&self, meu: &Lado) -> Placar {
-        self.reais.then(|| self.enfrentar_os_reais(meu)).flatten().unwrap_or_else(|| self.enfrentar(meu))
+    /// Acha a vantagem dos outros que deixa este time com metade das lutas: aí qualquer melhora aparece.
+    pub fn equilibrar(&mut self, meu: &Lado) {
+        const LIMITE: f64 = 16.0;
+        const PASSOS: usize = 14;
+        let (mut facil, mut dificil) = (1.0 / LIMITE, LIMITE);
+        for _ in 0..PASSOS {
+            self.vantagem = f64::sqrt(facil * dificil);
+            if self.vence(meu) > 50.0 { facil = self.vantagem } else { dificil = self.vantagem }
+        }
     }
 
-    pub fn tem_os_reais(&self) -> bool {
-        self.times.iter().all(|time| time.reais.is_some())
+    /// De cada 100 lutas em força igual, com a vantagem, quantas venceria.
+    ///
+    /// Perto do empate uma luta vira de uma vez: a média em volta mostra também as melhoras pequenas.
+    pub fn vence(&self, meu: &Lado) -> f64 {
+        const EM_VOLTA: [f64; 3] = [0.75, 1.0, 1.0 / 0.75];
+        let esperadas = EM_VOLTA.map(|vezes| self.com_vantagem(meu, self.vantagem * vezes).esperadas());
+        100.0 * esperadas.iter().sum::<f64>() / (EM_VOLTA.len() * self.quantos()) as f64
     }
 
     /// Os nomes de um time, para mostrar sem dizer de quem é.
@@ -417,7 +423,7 @@ fn vezes(a: &Lado, b: &Lado) -> [Option<usize>; TAMANHO_DO_TIME] {
 }
 
 /// Quanto sobra a mais para `a`, de -1 a 1. Onde não se sabe quem age antes, vale a média.
-fn duelar(a: &Lado, b: &Lado, dano: f64) -> f64 {
+fn duelar(a: &Lado, b: &Lado, dano: [f64; 2]) -> f64 {
     let vezes = vezes(a, b);
     let com = |na_duvida: usize| lutar([a, b], vezes.map(|quem| quem.unwrap_or(na_duvida)), dano);
     if vezes.iter().all(Option::is_some) { com(0) } else { (com(0) + com(1)) / 2.0 }
@@ -452,7 +458,7 @@ fn passivo(lado: &Lado, corpos: &[Corpo; TAMANHO_DO_TIME], efeito: fn(&Apoio) ->
     passivas.map(|h| efeito(&h.apoio)).fold(0.0, f64::max)
 }
 
-fn lutar(lados: [&Lado; 2], primeiro: [usize; TAMANHO_DO_TIME], dano: f64) -> f64 {
+fn lutar(lados: [&Lado; 2], primeiro: [usize; TAMANHO_DO_TIME], dano: [f64; 2]) -> f64 {
     let mut lutas = lados.map(Lado::luta);
     let mut corpos = lados.map(|lado| {
         std::array::from_fn::<_, TAMANHO_DO_TIME, _>(|i| {
@@ -537,7 +543,7 @@ fn lutar(lados: [&Lado; 2], primeiro: [usize; TAMANHO_DO_TIME], dano: f64) -> f6
                     }
                     ajudar(&mut corpos[lado], &golpe, lados[lado].unidades[golpe.quem], cura);
                     let reduz = passivo(lados[1 - lado], &corpos[1 - lado], |apoio| apoio.reduz_no_time);
-                    sofrer(&mut corpos[1 - lado], &golpe, dano * (1.0 - reduz));
+                    sofrer(&mut corpos[1 - lado], &golpe, dano[lado] * (1.0 - reduz));
                 }
                 if corpos[1 - lado].iter().all(|corpo| corpo.vida <= 0.0) {
                     return sobra(&corpos);

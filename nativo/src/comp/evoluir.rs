@@ -1,19 +1,23 @@
-//! A aba Evoluir: que ninjas do topo do ranking buscar, e se outro personagem principal aproveitaria melhor os
-//! ninjas do jogador. Todos são comparados com o mesmo cuidado (mesmo nível, sem runas nem equipamentos), para um
-//! ninja novo não perder só por ainda não ter sido evoluído. Só aconselha: não troca nem compra nada.
+//! A aba Evoluir: que ninjas buscar para o PvP, para a Ilusão e para os chefes, e se outro personagem principal
+//! aproveitaria melhor os ninjas do jogador. Parte da comp que a aba PvP mostra. Todos são comparados com o mesmo cuidado
+//! (mesmo nível, sem runas nem equipamentos), para um ninja novo não perder só por ainda não ter sido evoluído. Só
+//! aconselha: não troca nem compra nada.
 
 use super::pacotes::{Escolha, Guardados};
 use super::*;
 
-/// Quantos ninjas mostrar.
-const ALVOS: usize = 6;
-/// Quantas lutas a mais um ninja ou um principal precisa render para valer a pena.
-const VALE_BUSCAR: f64 = 0.3;
-const VALE_TROCAR: f64 = 1.0;
+/// Quantos ninjas mostrar em cada lista.
+const ALVOS: usize = 5;
+/// Quantos pontos a mais, de 100 lutas, um ninja ou um principal precisa render para valer a pena.
+const VALE_BUSCAR: f64 = 1.0;
+const VALE_TROCAR: f64 = 4.0;
+/// Quanto dano a mais, em %, um ninja precisa render na Ilusão ou nos chefes.
+const VALE_NO_DANO: f64 = 3.0;
+/// Quantos ninjas testar nas lutas, e quantos dos que mais prometem ajustar em cada modo de dano.
+const NAS_LUTAS: usize = 60;
+const NO_DANO: usize = 16;
 /// Em quantos times um ninja que falta aparece para valer o aviso, mesmo sem ganho na conta.
 const MUITO_USADO: usize = 3;
-/// Daqui para cima quase não sobra luta para um ninja novo ganhar.
-const QUASE_TODAS: f64 = 0.9;
 /// Quantos ninjas dos pacotes testar, dos mais fortes no PvP, e quantas linhas mostrar.
 const DOS_PACOTES: usize = 24;
 const LINHAS_DE_PACOTES: usize = 8;
@@ -24,17 +28,17 @@ const PRINCIPAIS: [u32; 5] = [10_000_101, 10_000_201, 10_000_301, 10_000_401, 10
 pub const ALBUM: &str = "config/ninja/ninjacollectninjacfg.xml";
 pub const LOJA: &str = "config/ninjastore/ninjahirestorecfg.xml";
 
+/// Os números são vitórias a cada 100 lutas em força igual, com os times do ranking reforçados até a comp do PvP
+/// ganhar metade: ela é a régua, e o que passa de 50 é melhor.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Evolucao {
-    /// Quantas lutas o melhor time com os ninjas de hoje venceria, e de quantas.
-    pub hoje: f64,
-    pub lutas: usize,
+    /// A comp da aba PvP e contra quantos times do ranking lutou.
     pub time_de_hoje: Vec<String>,
-    /// Os ninjas que o jogador tem montados no jogo. Nada se o jogo não disse quais são os três.
+    pub times: usize,
+    /// Os ninjas que o jogador tem montados no jogo, se são outros.
     pub formacao: Option<Formacao>,
-    /// Do que mais ajuda ao que menos ajuda.
-    pub alvos: Vec<Alvo>,
-    pub sobre_os_alvos: String,
+    /// PvP, Ilusão e chefes.
+    pub listas: Vec<Lista>,
     /// O que pegar nos pacotes de escolha da bolsa, na ordem.
     pub resgates: Vec<Resgate>,
     pub sobre_os_resgates: String,
@@ -47,6 +51,14 @@ pub struct Evolucao {
 pub struct Formacao {
     pub time: Vec<String>,
     pub vence: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Lista {
+    pub titulo: &'static str,
+    pub sobre: String,
+    /// Do que mais ajuda ao que menos ajuda.
+    pub alvos: Vec<Alvo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -65,10 +77,10 @@ pub struct Resgate {
 pub struct Alvo {
     pub nome: String,
     pub retrato: String,
-    /// Em quantos times do ranking está.
-    pub usam: usize,
-    /// Quantas lutas o time com ele venceria a mais.
-    pub ganho: f64,
+    /// Já escrito como a folha mostra: "+4,2%" ou "+12%".
+    pub ganho: String,
+    /// Por que este.
+    pub motivo: String,
     pub time: Vec<String>,
     pub origem: String,
 }
@@ -79,19 +91,14 @@ pub struct Principal {
     pub retrato: String,
     pub atual: bool,
     pub usam: usize,
-    /// Com os ninjas da formação de hoje, trocando só o personagem.
-    pub na_formacao: Option<f64>,
-    /// Se o melhor time dele tem os mesmos ninjas da formação de hoje.
-    pub mesma_formacao: bool,
-    /// Com o melhor time que os ninjas do jogador montam para ele.
+    /// Com os ninjas da comp do PvP, trocando só o personagem.
     pub vence: f64,
-    pub time: Vec<String>,
 }
 
 impl Evolucao {
     pub fn imagens(&self) -> impl Iterator<Item = &str> {
         let resgates = self.resgates.iter().map(|resgate| &*resgate.retrato);
-        resgates.chain(self.alvos.iter().map(|alvo| &*alvo.retrato)).chain(self.principais.iter().map(|principal| &*principal.retrato))
+        resgates.chain(self.listas.iter().flat_map(|lista| &lista.alvos).map(|alvo| &*alvo.retrato)).chain(self.principais.iter().map(|principal| &*principal.retrato))
     }
 }
 
@@ -168,9 +175,9 @@ impl Busca<'_> {
         };
         let mut nota = self.nota(&time);
         loop {
-            let esperadas = adversarios.enfrentar(&self.lado(&time)).esperadas();
-            if melhor.as_ref().is_none_or(|(_, maior)| esperadas > *maior) {
-                *melhor = Some((time.clone(), esperadas));
+            let vence = adversarios.vence(&self.lado(&time));
+            if melhor.as_ref().is_none_or(|(_, maior)| vence > *maior) {
+                *melhor = Some((time.clone(), vence));
             }
             let vizinhos = self.vizinhos(&time).into_iter().filter(&serve).map(|novo| (self.nota(&novo), novo));
             match vizinhos.max_by(|a, b| a.0.total_cmp(&b.0)) {
@@ -180,8 +187,8 @@ impl Busca<'_> {
         }
     }
 
-    /// Os três ninjas da formação com este principal, na melhor ordem e com os melhores talentos para ele.
-    fn na_formacao(&self, ninjas: &[u32], desistiu: &(dyn Fn() -> bool + Sync)) -> Option<(Time, f64)> {
+    /// Estes três ninjas com este principal, na melhor ordem e com os melhores talentos para ele.
+    fn com_estes(&self, ninjas: &[u32], desistiu: &(dyn Fn() -> bool + Sync)) -> Option<(Time, f64)> {
         let achar = |id: &u32| self.unidades[..self.disponiveis].iter().position(|unidade| unidade.id == *id);
         let tres: [usize; TAMANHO_DO_TIME - 1] = ninjas.iter().map(achar).collect::<Option<Vec<_>>>()?.try_into().ok()?;
         let mut melhor = None;
@@ -202,33 +209,51 @@ impl Busca<'_> {
         melhor
     }
 
-    /// O melhor time com os ninjas do jogador e quanto a formação de hoje venceria, que também concorre.
-    fn com_a_formacao(&self, formacao: &[u32], desistiu: &(dyn Fn() -> bool + Sync)) -> Option<((Time, f64), Option<(Time, f64)>)> {
-        let dele = self.na_formacao(formacao, desistiu);
-        let achados = self.vencedores(1, desistiu).into_iter().next().into_iter().chain(dele.clone());
-        let melhor = achados.max_by(|a, b| a.1.total_cmp(&b.1))?;
-        // Com os mesmos ninjas é a mesma formação: a folha não pode dar dois números a ela.
-        let mesma = |dele: &(Time, f64)| dele.0.ordem.iter().all(|quem| melhor.0.ordem.contains(quem));
-        let dele = dele.map(|dele| if mesma(&dele) { melhor.clone() } else { dele });
-        Some((melhor, dele))
+    /// Os times que trocam um do `base` por `quem`, um ninja emprestado.
+    fn trocas(&self, quem: usize, base: &Time) -> Vec<Time> {
+        let trocar = |posicao: usize| {
+            let mut time = base.clone();
+            time.ordem[posicao] = quem;
+            (base.ordem[posicao] != self.principal && self.permitido(&time)).then_some(time)
+        };
+        (0..TAMANHO_DO_TIME).filter_map(trocar).collect()
     }
 
-    /// O melhor time que tem `quem`, um ninja emprestado, partindo de um time bom sem ele.
+    /// O melhor time com `quem` no lugar de um da comp. Só ele entra: assim o ganho é dele, e não de outra troca.
     fn com_ele(&self, quem: usize, base: &Time, desistiu: &(dyn Fn() -> bool + Sync)) -> Option<(Time, f64)> {
         let mut melhor = None;
-        for posicao in 0..TAMANHO_DO_TIME {
-            let mut time = base.clone();
-            if desistiu() || time.ordem[posicao] == self.principal {
-                continue;
-            }
-            time.ordem[posicao] = quem;
-            if !self.permitido(&time) {
-                continue;
-            }
-            // Os outros se ajeitam em volta dele.
-            self.subir(time, |novo| novo.ordem.contains(&quem), &mut melhor);
+        for time in self.trocas(quem, base).into_iter().take_while(|_| !desistiu()) {
+            let mesmos = time.ordem;
+            self.subir(time, |novo| novo.ordem.iter().all(|um| mesmos.contains(um)), &mut melhor);
         }
         melhor
+    }
+
+    /// Quanto dano a mais, em %, o melhor time ganha com cada ninja emprestado. Só os que mais prometem são ajustados.
+    fn mais_dano(&self, desistiu: &(dyn Fn() -> bool + Sync)) -> Vec<(u32, f64, Vec<String>)> {
+        let Some((base, de_hoje)) = self.melhores(desistiu).into_iter().next() else {
+            return Vec::new();
+        };
+        let quais: Vec<usize> = (self.disponiveis..self.unidades.len()).collect();
+        let promessas = em_partes(&quais, |&quem| {
+            let melhor = self.trocas(quem, &base).into_iter().map(|time| (self.nota(&time), time)).max_by(|a, b| a.0.total_cmp(&b.0));
+            melhor.map(|(nota, time)| (nota, quem, time))
+        });
+        let mut promessas: Vec<_> = promessas.into_iter().flatten().collect();
+        promessas.sort_by(|a, b| b.0.total_cmp(&a.0));
+        promessas.truncate(NO_DANO);
+        em_partes(&promessas, |(nota, quem, time)| {
+            let (mut nota, mut time) = (*nota, time.clone());
+            // Os outros se ajeitam em volta dele: o time de hoje já é o melhor que se faz sem ele.
+            while !desistiu() {
+                let vizinhos = self.vizinhos(&time).into_iter().filter(|novo| novo.ordem.contains(quem)).map(|novo| (self.nota(&novo), novo));
+                match vizinhos.max_by(|a, b| a.0.total_cmp(&b.0)) {
+                    Some((maior, novo)) if maior > nota => (nota, time) = (maior, novo),
+                    _ => break,
+                }
+            }
+            (self.unidades[*quem].id, 100.0 * (nota / de_hoje - 1.0), self.nomes(&time))
+        })
     }
 }
 
@@ -239,29 +264,13 @@ fn conselho(principais: &[Principal], times: usize) -> String {
         return String::new();
     };
     let ganho = melhor.vence - atual.vence;
-    // O que se ganha sem trocar de personagem, só com outros ninjas dos que ele já tem.
-    let remontando = atual.na_formacao.map(|hoje| atual.vence - hoje).filter(|ganho| *ganho >= VALE_TROCAR);
-    let remontando = remontando.map(|ganho| format!(" Com o seu mesmo, trocar os ninjas da formação já renderia {} lutas a mais.", decimal(ganho)));
     let mut texto = if ganho < VALE_TROCAR {
-        "Fique com o seu: nenhum outro venceria ao menos uma luta a mais com os ninjas que você tem.".to_owned()
+        "Fique com o seu: com a comp do PvP, nenhum outro venceria bem mais.".to_owned()
     } else if melhor.usam >= atual.usam {
-        let quanto = match (atual.na_formacao, melhor.na_formacao) {
-            (Some(hoje), Some(trocando)) => {
-                let trocando = trocando - hoje;
-                let so_ele = if melhor.mesma_formacao {
-                    "só trocando o personagem".into()
-                } else if trocando >= VALE_TROCAR {
-                    format!("só de trocar o personagem, {} a mais", decimal(trocando))
-                } else {
-                    "mas trocando também os ninjas: na sua formação de hoje não compensa".into()
-                };
-                format!("venceria {} lutas a mais que a sua formação de hoje ({so_ele})", decimal(melhor.vence - hoje))
-            }
-            _ => format!("venceria {} lutas a mais com os ninjas que você já tem", decimal(ganho)),
-        };
         format!(
-            "Vale testar {}: {quanto}. O jogo deixa trocar de graça quando acaba o tempo de espera, em Transfer Role. É uma estimativa: o jogo não publica como a defesa corta o dano, e isso muda a ordem entre os principais.",
-            melhor.nome
+            "Vale testar {}: com os mesmos ninjas, venceria {} lutas a mais em cada 100. A troca é em Transfer Role, de graça quando acaba a espera.",
+            melhor.nome,
+            decimal(ganho)
         )
     } else {
         format!(
@@ -269,13 +278,9 @@ fn conselho(principais: &[Principal], times: usize) -> String {
             melhor.nome, atual.usam, melhor.usam
         )
     };
-    texto += &remontando.unwrap_or_default();
     let mais_usado = principais.iter().max_by_key(|principal| principal.usam);
     if let Some(outro) = mais_usado.filter(|outro| outro.usam > atual.usam && outro.nome != melhor.nome) {
-        texto += &format!(
-            " O mais usado é {} ({} de {times}), que a conta pode subestimar: o jogo não publica como a defesa corta o dano.",
-            outro.nome, outro.usam
-        );
+        texto += &format!(" O mais usado é {} ({} de {times}), que a conta pode subestimar.", outro.nome, outro.usam);
     }
     texto
 }
@@ -331,18 +336,37 @@ fn resgatar(fichas: &Fichas, guardados: &Guardados, ganhos: &HashMap<u32, f64>) 
     let resgates: Vec<Resgate> = linhas.take(LINHAS_DE_PACOTES).collect();
 
     let mut sobre = if resgates.is_empty() {
-        format!("Pacotes de escolher ninja na bolsa: {}. Você já tem ou já pode recrutar os ninjas deles que testei: use nos fragmentos de quem joga na sua formação.", guardados.pacotes())
+        "Você já tem os ninjas dos seus pacotes: use nos fragmentos de quem joga na sua comp.".to_owned()
     } else if plano.is_empty() {
-        "Nenhum ninja novo dos seus pacotes melhoraria o seu time: vale mais usar nos fragmentos de quem já joga nele. Estas são as opções, da melhor para a pior.".to_owned()
+        "Nenhum ninja novo dos seus pacotes melhora a sua comp do PvP: use nos fragmentos de quem já joga nela.".to_owned()
     } else if resgates.iter().any(|resgate| resgate.recruta) {
-        "Comece pelo primeiro: com os pacotes da sua bolsa já dá para recrutar.".to_owned()
+        "Abra o primeiro: já dá para recrutar.".to_owned()
     } else {
-        "Nenhum pacote fecha um ninja novo ainda: guarde os que não vencem. Se for abrir, comece pelo primeiro.".to_owned()
+        "Nenhum pacote fecha um ninja novo ainda. Se for abrir, comece pelo primeiro.".to_owned()
     };
     if sobram > 0 && !plano.is_empty() {
-        sobre += &format!(" Outros pacotes ({sobram}) não têm ninja novo que ajude: use nos fragmentos de quem já joga na sua formação.");
+        sobre += &format!(" Outros pacotes ({sobram}): use nos fragmentos de quem já joga.");
     }
-    (resgates, sobre + " Pacotes de sorteio ficam de fora.")
+    (resgates, sobre)
+}
+
+/// A Ilusão e os chefes: os ninjas que mais aumentam o dano. `modos` tem cada aba e o que dizer dela.
+fn lista_de_dano(titulo: &'static str, modos: &[(&str, Vec<(u32, f64, Vec<String>)>)], alvo: impl Fn(u32, String, String, Vec<String>) -> Alvo) -> Lista {
+    // Cada ninja aparece uma vez, onde ajuda mais.
+    let mut todos: Vec<(u32, f64, &str, &Vec<String>)> = Vec::new();
+    for (modo, achados) in modos {
+        for (id, ganho, time) in achados.iter().filter(|(_, ganho, _)| *ganho >= VALE_NO_DANO) {
+            match todos.iter_mut().find(|(outro, ..)| outro == id) {
+                Some(dele) if dele.1 >= *ganho => {}
+                Some(dele) => *dele = (*id, *ganho, *modo, time),
+                None => todos.push((*id, *ganho, *modo, time)),
+            }
+        }
+    }
+    todos.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let alvos: Vec<Alvo> = todos.into_iter().take(ALVOS).map(|(id, ganho, modo, time)| alvo(id, format!("+{ganho:.0}%"), modo.to_owned(), time.clone())).collect();
+    let sobre = if alvos.is_empty() { "Nenhum ninja que falta a você aumentaria o dano. Evolua os que já tem." } else { "O número é o dano a mais do seu melhor time." };
+    Lista { titulo, sobre: sobre.into(), alvos }
 }
 
 pub(super) fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool + Sync)) -> Result<Montagem, String> {
@@ -354,83 +378,99 @@ pub(super) fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool
     let (nivel, minha_classe) = (meu.nivel, principal(meu.id));
     let ninjas: Vec<Ninja> = conta.ninjas.iter().map(|ninja| sem_cuidados(ninja, nivel)).collect();
 
-    // Os do topo que o jogador não tem, dos mais usados aos menos.
-    let mut faltam: Vec<(u32, usize)> = Vec::new();
-    for id in ranking.iter().flat_map(|time| time.ninjas.iter().map(|(id, _)| *id)) {
-        if ninjas.iter().all(|ninja| ninja.id != id) && faltam.iter().all(|(outro, _)| *outro != id) {
-            faltam.push((id, ranking.iter().filter(|time| time.tem(id)).count()));
-        }
-    }
-    faltam.sort_by_key(|(_, usam)| std::cmp::Reverse(*usam));
+    // A mesma comp da aba PvP: duas telas não podem dizer duas coisas.
+    let (mut pvp, _) = preparar(fichas, conta.clone(), &[], Aba::Pvp, desistiu)?;
+    let comp = pvp.a_do_pvp(&conta.registro, &padrao::trios_dele(&ranking, &conta.ninjas), desistiu).ok_or(NENHUM_TIME)?;
+    let tres = pvp.tres(&comp);
+
+    let tem = |id: u32| ninjas.iter().any(|ninja| ninja.id == id);
+    let usam = |id: u32| ranking.iter().filter(|time| time.tem(id)).count();
+    let forca = |id: u32| meta::META.forca_de(id);
+    // Os que faltam: do ranking, dos mais usados aos menos, e depois todos os que se sabe onde conseguir ou são fortes.
+    let mut do_topo: Vec<u32> = ranking.iter().flat_map(|time| time.ninjas.iter().map(|(id, _)| *id)).filter(|id| !tem(*id)).collect();
+    do_topo.sort_unstable();
+    do_topo.dedup();
+    do_topo.sort_by_key(|id| std::cmp::Reverse(usam(*id)));
     let guardados = fichas.pacotes.as_ref().zip(conta.bolsa.as_ref()).map(|(catalogo, bolsa)| Guardados::novos(catalogo, bolsa));
-    // Os dos pacotes que o ranking não usa também são testados.
     let mut dos_pacotes = guardados.as_ref().map_or_else(Vec::new, Guardados::ninjas);
-    dos_pacotes.retain(|id| ninjas.iter().all(|ninja| ninja.id != *id) && faltam.iter().all(|(outro, _)| outro != id));
-    let forca = |id: &u32| meta::META.forca_de(*id);
-    dos_pacotes.sort_by(|a, b| forca(b).total_cmp(&forca(a)));
-    let testados = faltam.iter().map(|(id, _)| *id).chain(dos_pacotes.into_iter().take(DOS_PACOTES));
-    let emprestados: Vec<Ninja> = testados.map(|id| Ninja { id, nivel, ..Ninja::default() }).collect();
+    dos_pacotes.retain(|id| !tem(*id) && !do_topo.contains(id));
+    dos_pacotes.sort_by(|a, b| forca(*b).total_cmp(&forca(*a)));
+    let mut outros: Vec<u32> = fichas.ninjas.keys().copied().filter(|id| fichas.origens.contains_key(id) || forca(*id) >= meta::FORTE).collect();
+    outros.retain(|id| !tem(*id) && !do_topo.contains(id) && !dos_pacotes.contains(id) && principal(*id).is_none());
+    outros.sort_by(|a, b| forca(*b).total_cmp(&forca(*a)).then(a.cmp(b)));
+    let emprestar = |ids: &mut dyn Iterator<Item = u32>| -> Vec<Ninja> { ids.map(|id| Ninja { id, nivel, ..Ninja::default() }).collect() };
+    let todos = || do_topo.iter().chain(&dos_pacotes).chain(&outros).copied();
+    // Nas lutas, que demoram, só os do topo, os melhores dos pacotes e os mais fortes de todos os servidores.
+    let nas_lutas = do_topo.iter().chain(dos_pacotes.iter().take(DOS_PACOTES)).chain(outros.iter().filter(|id| forca(**id) >= meta::FORTE));
+    let emprestados = emprestar(&mut nas_lutas.copied().take(NAS_LUTAS));
 
     // As táticas e a ajuda ninja somam pontos na escala de um ninja evoluído: aqui pesariam demais.
     let igual = |ninjas: Vec<Ninja>| Conta { ninjas, ranking: Some(ranking.clone()), ..Conta::default() };
-    let (busca, _) = preparar(fichas, igual(ninjas.clone()), &emprestados, Aba::Evoluir, desistiu)?;
-    let lutas = busca.adversarios.as_ref().map(duelo::Adversarios::quantos).ok_or_else(|| format!("{SEM_RANKING} {tente}"))?;
-    let ((base, vence_hoje), na_formacao) = busca.com_a_formacao(&conta.formacao, desistiu).ok_or(NENHUM_TIME)?;
+    let (mut busca, _) = preparar(fichas, igual(ninjas.clone()), &emprestados, Aba::Evoluir, desistiu)?;
+    // A ordem e os talentos dependem da vantagem, e ela deles: duas voltas bastam.
+    let mut base = busca.com_estes(&tres, desistiu).ok_or(NENHUM_TIME)?;
+    let mut adversarios = busca.adversarios.take().ok_or_else(|| format!("{SEM_RANKING} {tente}"))?;
+    for _ in 0..2 {
+        adversarios.equilibrar(&busca.lado(&base.0));
+        busca.adversarios = Some(adversarios);
+        base = busca.com_estes(&tres, desistiu).ok_or(NENHUM_TIME)?;
+        adversarios = busca.adversarios.take().expect("acabou de entrar");
+    }
+    adversarios.equilibrar(&busca.lado(&base.0));
+    base.1 = adversarios.vence(&busca.lado(&base.0));
+    let (vantagem, times) = (adversarios.vantagem, adversarios.quantos());
+    busca.adversarios = Some(adversarios);
+    let (base, vence_hoje) = base;
 
-    let quantos = busca.unidades.len();
-    let testes: Vec<usize> = (busca.disponiveis..quantos).collect();
-    let parte = testes.len().div_ceil(LINHAS_DE_EXECUCAO).max(1);
-    let com_eles: Vec<(usize, Time, f64)> = std::thread::scope(|escopo| {
-        let (busca, base) = (&busca, &base);
-        let testar = move |quais: &[usize]| {
-            let achados = quais.iter().filter_map(|&quem| busca.com_ele(quem, base, desistiu).map(|(time, vence)| (quem, time, vence)));
-            achados.collect::<Vec<_>>()
-        };
-        let partes: Vec<_> = testes.chunks(parte).map(|quais| escopo.spawn(move || testar(quais))).collect();
-        partes.into_iter().flat_map(|parte| parte.join().unwrap()).collect()
-    });
-    let ganhos: HashMap<u32, f64> = com_eles.iter().map(|(quem, _, vence)| (busca.unidades[*quem].id, vence - vence_hoje)).collect();
+    let testes: Vec<usize> = (busca.disponiveis..busca.unidades.len()).collect();
+    let com_eles = em_partes(&testes, |&quem| busca.com_ele(quem, &base, desistiu).map(|(time, vence)| (busca.unidades[quem].id, vence - vence_hoje, time)));
+    let mut com_eles: Vec<(u32, f64, Time)> = com_eles.into_iter().flatten().collect();
+    let ganhos: HashMap<u32, f64> = com_eles.iter().map(|(id, ganho, _)| (*id, *ganho)).collect();
     let (resgates, sobre_os_resgates) = match &guardados {
         Some(guardados) => resgatar(fichas, guardados, &ganhos),
         None => (Vec::new(), format!("O jogo não mandou a sua bolsa. {tente}")),
     };
-    let do_topo = |quem: usize| faltam.iter().any(|(id, _)| *id == busca.unidades[quem].id);
-    let mut alvos: Vec<Alvo> = com_eles
-        .into_iter()
-        .filter(|(quem, _, vence)| do_topo(*quem) && vence - vence_hoje >= VALE_BUSCAR)
-        .map(|(quem, time, vence)| {
-            let id = busca.unidades[quem].id;
-            Alvo {
-                nome: busca.unidades[quem].nome.to_owned(),
-                retrato: retrato(id),
-                usam: faltam.iter().find(|(outro, _)| *outro == id).map_or(0, |(_, usam)| *usam),
-                ganho: vence - vence_hoje,
-                time: busca.nomes(&time),
-                origem: {
-                    let origem = fichas.origens.get(&id).copied().unwrap_or_default().texto();
-                    let tem = guardados.as_ref().and_then(|guardados| guardados.alcance(id)).filter(|(tem, ..)| *tem > 0);
-                    origem + &tem.map_or_else(String::new, |(tem, _, precisa)| format!(" Você tem {tem} de {precisa} fragmentos."))
-                },
+    let nome = |id: u32| fichas.ninjas.get(&id).map_or_else(String::new, |ficha| ficha.nome.clone());
+    let alvo = |id: u32, ganho: String, motivo: String, time: Vec<String>| {
+        let mut origem = fichas.origens.get(&id).copied().unwrap_or_default().texto();
+        if let Some((tem, com_todos, precisa)) = guardados.as_ref().and_then(|guardados| guardados.alcance(id)) {
+            if com_todos >= precisa {
+                origem = "Já dá para recrutar com o que está na sua bolsa.".into();
+            } else if tem > 0 {
+                origem += &format!(" Você tem {tem} de {precisa} fragmentos.");
             }
-        })
-        .collect();
-    alvos.sort_by(|a, b| b.ganho.total_cmp(&a.ganho).then(b.usam.cmp(&a.usam)));
-    alvos.truncate(ALVOS);
-    let mut sobre_os_alvos = match (faltam.len(), alvos.len()) {
-        (0, _) => "Você já tem todos os ninjas que os times do ranking usam.".into(),
-        (_, 0) if vence_hoje >= QUASE_TODAS * lutas as f64 => {
-            "O seu melhor time já venceria quase todos os do ranking em força igual: falta força, não ninja. Evolua os que já tem.".into()
         }
-        (quantos, 0) => format!("Nenhum dos {quantos} ninjas do topo que faltam a você melhoraria o seu time. Evolua os que já tem."),
-        (quantos, _) => format!("Testei no seu time os {quantos} ninjas do topo que você não tem. Comece pelo primeiro."),
+        Alvo { nome: nome(id), retrato: retrato(id), ganho, motivo, time, origem }
+    };
+
+    com_eles.retain(|(_, ganho, _)| *ganho >= VALE_BUSCAR);
+    com_eles.sort_by(|a, b| b.1.total_cmp(&a.1).then(usam(b.0).cmp(&usam(a.0))).then(a.0.cmp(&b.0)));
+    let alvos: Vec<Alvo> = com_eles.iter().take(ALVOS).map(|(id, ganho, time)| {
+        let motivo = match usam(*id) {
+            0 => "Forte em outros servidores, sem uso no seu ranking.".to_owned(),
+            1 => "Em 1 time do ranking.".to_owned(),
+            quantos => format!("Em {quantos} times do ranking."),
+        };
+        alvo(*id, format!("+{}%", decimal(*ganho)), motivo, busca.nomes(time))
+    }).collect();
+    let mut sobre = if alvos.is_empty() {
+        "Nenhum ninja que falta a você melhoraria a sua comp. Evolua os que já tem.".to_owned()
+    } else {
+        "O número é quantas lutas a mais venceria em cada 100, no lugar de um da sua comp.".to_owned()
     };
     // Quem o topo mais usa e a conta não escolheu: o jogador decide sabendo dos dois.
-    if let Some((id, usam)) = faltam.first().filter(|(_, usam)| *usam >= MUITO_USADO)
-        && let Some(nome) = fichas.ninjas.get(id).map(|ficha| ficha.nome.clone())
-        && alvos.iter().all(|alvo| alvo.nome != nome)
-    {
-        sobre_os_alvos += &format!(" O mais usado que falta a você é {nome} ({usam} de {} times), mas a conta não viu ganho nele no seu time.", ranking.len());
+    if let Some(id) = do_topo.first().filter(|id| usam(**id) >= MUITO_USADO && com_eles.iter().take(ALVOS).all(|(outro, ..)| outro != *id)) {
+        sobre += &format!(" O mais usado que falta a você é {} ({} de {} times), mas a conta não o pôs entre os primeiros.", nome(*id), usam(*id), ranking.len());
     }
+    let mut listas = vec![Lista { titulo: "Para o PvP", sobre, alvos }];
+    let emprestados = emprestar(&mut todos());
+    let no_dano = |aba: Aba| {
+        let pronta = preparar(fichas, igual(ninjas.clone()), &emprestados, aba, desistiu);
+        pronta.map_or_else(|_| Vec::new(), |(busca, _)| busca.mais_dano(desistiu))
+    };
+    let ilusoes = [("Na de Perseguição.", Aba::Forca), ("Na de Esotérica.", Aba::Coracao), ("Na de Ataque Básico.", Aba::Vontade)];
+    listas.push(lista_de_dano("Para a Ilusão", &ilusoes.map(|(modo, aba)| (modo, no_dano(aba))), &alvo));
+    listas.push(lista_de_dano("Para o PvE (chefes)", &[("Contra um chefe só, como a Raposa.", no_dano(Aba::Raposa))], &alvo));
 
     let mut principais = Vec::new();
     for classe in PRINCIPAIS {
@@ -438,32 +478,31 @@ pub(super) fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool
             break;
         }
         let atual = Some(classe) == minha_classe;
-        let mut ninjas = ninjas.clone();
-        // O visual do jogador não muda a classe.
-        ninjas.iter_mut().filter(|ninja| principal(ninja.id).is_some()).for_each(|ninja| ninja.id = classe);
-        let achado = if atual {
-            Some((busca.nomes(&base), (base.clone(), vence_hoje), na_formacao.clone()))
+        let vence = if atual {
+            Some(vence_hoje)
         } else {
-            let outra = preparar(fichas, igual(ninjas), &[], Aba::Evoluir, desistiu);
-            outra.ok().and_then(|(busca, _)| {
-                let (melhor, na_formacao) = busca.com_a_formacao(&conta.formacao, desistiu)?;
-                Some((busca.nomes(&melhor.0), melhor, na_formacao))
+            let mut ninjas = ninjas.clone();
+            // O visual do jogador não muda a classe.
+            ninjas.iter_mut().filter(|ninja| principal(ninja.id).is_some()).for_each(|ninja| ninja.id = classe);
+            preparar(fichas, igual(ninjas), &[], Aba::Evoluir, desistiu).ok().and_then(|(mut busca, _)| {
+                busca.adversarios.as_mut()?.vantagem = vantagem;
+                Some(busca.com_estes(&tres, desistiu)?.1)
             })
         };
-        let Some((time, melhor, na_formacao)) = achado else {
+        let Some(vence) = vence else {
             continue;
         };
-        let mesma_formacao = na_formacao.as_ref() == Some(&melhor);
-        let (vence, na_formacao) = (melhor.1, na_formacao.map(|(_, vence)| vence));
-        let nome = fichas.ninjas.get(&classe).map_or_else(String::new, |ficha| nome_limpo(&ficha.nome));
+        let nome = nome_limpo(&nome(classe));
         let usam = ranking.iter().filter(|time| time.principal.is_some_and(|(outra, _)| outra == classe)).count();
-        principais.push(Principal { nome, retrato: retrato(classe), atual, usam, na_formacao, mesma_formacao, vence, time });
+        principais.push(Principal { nome, retrato: retrato(classe), atual, usam, vence });
     }
     principais.sort_by(|a, b| b.vence.total_cmp(&a.vence));
     let sobre_o_principal = conselho(&principais, ranking.len());
-    let formacao = na_formacao.map(|(time, vence)| Formacao { time: busca.nomes(&time), vence });
-    let evolucao = Evolucao { hoje: vence_hoje, lutas, time_de_hoje: busca.nomes(&base), formacao, alvos, sobre_os_alvos, resgates, sobre_os_resgates, principais, sobre_o_principal };
-    let aviso = "Compara todos no mesmo nível e sem equipamentos, em lutas simuladas contra os times do ranking. É uma estimativa: a fórmula de dano fica no servidor.";
+    let outra = !conta.formacao.is_empty() && !conta.formacao.iter().all(|id| tres.contains(id));
+    let formacao = outra.then(|| busca.com_estes(&conta.formacao, desistiu)).flatten();
+    let formacao = formacao.map(|(time, vence)| Formacao { time: busca.nomes(&time), vence });
+    let evolucao = Evolucao { time_de_hoje: busca.nomes(&base), times, formacao, listas, resgates, sobre_os_resgates, principais, sobre_o_principal };
+    let aviso = "Compara todos no mesmo nível e sem equipamentos, em lutas simuladas. É uma estimativa: a fórmula de dano fica no servidor.";
     Ok(Montagem { titulo: "Evoluir (que ninjas buscar e qual personagem usar)", aviso: Some(aviso.into()), sugestoes: Vec::new(), evolucao: Some(evolucao), padrao: None })
 }
 
@@ -472,33 +511,27 @@ mod testes {
     use super::*;
 
     fn principal(nome: &str, atual: bool, usam: usize, vence: f64) -> Principal {
-        Principal { nome: nome.into(), retrato: String::new(), atual, usam, na_formacao: None, mesma_formacao: false, vence, time: Vec::new() }
+        Principal { nome: nome.into(), retrato: String::new(), atual, usam, vence }
     }
 
     #[test]
     fn so_manda_trocar_quando_o_ranking_concorda() {
-        let [rubro, azul, terra] = [("Rubro", 6, 22.7), ("Azul", 7, 16.3), ("Terra", 12, 5.2)];
         let montar = |usam_o_rubro| {
-            conselho(&[principal(rubro.0, false, usam_o_rubro, rubro.2), principal(azul.0, true, azul.1, azul.2), principal(terra.0, false, terra.1, terra.2)], 25)
+            conselho(&[principal("Rubro", false, usam_o_rubro, 63.4), principal("Azul", true, 7, 50.0), principal("Terra", false, 12, 20.0)], 50)
         };
-        let discorda = montar(rubro.1);
+        let discorda = montar(6);
         assert!(discorda.starts_with("Fique com o seu por enquanto: a conta prefere Rubro"), "{discorda}");
-        assert!(discorda.contains("O mais usado é Terra (12 de 25)"), "{discorda}");
-        assert!(montar(9).starts_with("Vale testar Rubro: venceria 6,4"));
-        let igual = conselho(&[principal("Rubro", false, 9, 16.5), principal("Azul", true, 7, 16.3)], 25);
-        assert!(igual.starts_with("Fique com o seu: nenhum outro"), "{igual}");
+        assert!(discorda.contains("O mais usado é Terra (12 de 50)"), "{discorda}");
+        assert!(montar(9).starts_with("Vale testar Rubro: com os mesmos ninjas, venceria 13,4"));
+        let igual = conselho(&[principal("Rubro", false, 9, 52.0), principal("Azul", true, 7, 50.0)], 50);
+        assert!(igual.starts_with("Fique com o seu: com a comp"), "{igual}");
     }
 
     #[test]
-    fn compara_com_a_formacao_de_hoje() {
-        let com = |principal: Principal, na_formacao| Principal { na_formacao: Some(na_formacao), ..principal };
-        let rubro = |na_formacao| com(principal("Rubro", false, 9, 18.0), na_formacao);
-        let azul = com(principal("Azul", true, 7, 15.0), 11.0);
-        let trocar = conselho(&[rubro(14.0), azul.clone()], 25);
-        assert!(trocar.starts_with("Vale testar Rubro: venceria 7,0 lutas a mais que a sua formação de hoje (só de trocar o personagem, 3,0 a mais)"), "{trocar}");
-        assert!(trocar.contains("trocar os ninjas da formação já renderia 4,0 lutas a mais"), "{trocar}");
-        let so_ele = Principal { mesma_formacao: true, ..rubro(18.0) };
-        assert!(conselho(&[so_ele, azul.clone()], 25).contains("que a sua formação de hoje (só trocando o personagem)."));
-        assert!(conselho(&[rubro(11.2), azul], 25).contains("na sua formação de hoje não compensa"));
+    fn na_ilusao_cada_ninja_aparece_onde_ajuda_mais() {
+        let alvo = |id: u32, ganho: String, motivo: String, time: Vec<String>| Alvo { nome: id.to_string(), retrato: String::new(), ganho, motivo, time, origem: String::new() };
+        let modos = [("a", vec![(1, 10.0, vec![]), (2, 1.0, vec![])]), ("b", vec![(1, 25.4, vec![]), (3, 12.0, vec![])])];
+        let achados: Vec<_> = lista_de_dano("", &modos, alvo).alvos.into_iter().map(|alvo| (alvo.nome, alvo.ganho, alvo.motivo)).collect();
+        assert_eq!(achados, [("1", "+25%", "b"), ("3", "+12%", "b")].map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.to_owned())));
     }
 }
