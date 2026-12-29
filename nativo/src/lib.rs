@@ -4,7 +4,6 @@
 
 pub mod aplicar;
 pub mod arquivos;
-pub mod automatico;
 pub mod carregadores;
 pub mod comp;
 pub mod conta;
@@ -302,12 +301,6 @@ pub extern "C" fn en_quadro() -> *mut c_char {
     motivo.flatten().map_or(std::ptr::null_mut(), devolver)
 }
 
-/// Liga ou desliga o modo automático, que só mexe nos botões de luta do próprio jogo.
-#[unsafe(no_mangle)]
-pub extern "C" fn en_automatico(ligar: bool) {
-    com_jogo(|jogo| jogo.automatico.ligar(ligar));
-}
-
 /// Liga ou desliga o autocombate, que só age dentro de uma luta do jogador.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_combate(ligar: bool) {
@@ -336,10 +329,10 @@ pub extern "C" fn en_combate(ligar: bool) {
     });
 }
 
-/// O que o modo automático ou o autocombate tem a dizer, uma vez só, ou nulo.
+/// O que o autocombate tem a dizer, uma vez só, ou nulo.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_aviso() -> *mut c_char {
-    com_jogo(|jogo| jogo.automatico.aviso().or_else(|| jogo.combate.aviso())).flatten().map_or(std::ptr::null_mut(), devolver)
+    com_jogo(|jogo| jogo.combate.aviso()).flatten().map_or(std::ptr::null_mut(), devolver)
 }
 
 /// Fecha o jogo e solta a memória dele; as conexões se encerram junto.

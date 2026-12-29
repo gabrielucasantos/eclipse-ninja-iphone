@@ -20,7 +20,6 @@ char *en_estado(void);
 void en_liberar(char *texto);
 char *en_abrir(void *camada, uint32_t largura, uint32_t altura, uint32_t pontos);
 char *en_quadro(void);
-void en_automatico(bool ligar);
 // O autocombate: usa as esotéricas pelo jogador, só dentro das lutas dele.
 void en_combate(bool ligar);
 char *en_aviso(void);

@@ -2,7 +2,6 @@
 
 use crate::aplicar::{Aplicar, PAGINA_DO_APICE};
 use crate::arquivos::{ORIGEM, Publicacao};
-use crate::automatico::Automatico;
 use crate::registro::Anotador;
 use crate::comp::combate::Combate;
 use crate::comp::pacotes::Bolsa;
@@ -374,7 +373,6 @@ pub struct Jogo {
     voltas: u32,
     volta: Instant,
     travadas: Travadas,
-    pub automatico: Automatico,
     pub combate: Combate,
 }
 
@@ -696,7 +694,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), automatico: Automatico::default(), combate: Combate::default() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate: Combate::default() }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador, para esta aba. Vazio antes de entrar no mundo.
@@ -832,7 +830,6 @@ impl Jogo {
         }
         // Em segundo plano há só um quadro por segundo.
         if ver_janelas || self.de_fundo {
-            self.automatico.andar(&mut self.player.lock().unwrap(), agora);
             self.combate.andar(&mut self.player.lock().unwrap(), agora);
             // Neste ritmo de propósito: mais rápido o servidor poderia estranhar.
             if let Some(aplicar) = &mut self.aplicar {

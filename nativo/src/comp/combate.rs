@@ -5,7 +5,6 @@
 //! esotérica; o ataque padrão não o recebe, e continua com o jogo.
 
 use super::*;
-use crate::automatico::ver;
 use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, PhysicalKey};
 use ruffle_core::{Player, PlayerEvent};
 use std::sync::{Arc, OnceLock};
@@ -14,6 +13,7 @@ use std::time::{Duration, Instant};
 const LUTA: &str = "com.tencent.morefun.naruto.plugin.battle.view::BattleView";
 /// Cada luta cria o seu gerente de ninjas e o deixa aqui, em `ninjaMgr`; o `NinjaManager.singleton` está sempre vazio.
 const NINJAS_NA_LUTA: &str = "com.tencent.morefun.naruto.plugin.motion.manager::FightManagerCenter";
+const DADOS: &str = "com.tencent.morefun.naruto.plugin.battle.data::BattleData";
 const TECLAS: [(PhysicalKey, char); 4] =
     [(PhysicalKey::KeyQ, 'q'), (PhysicalKey::KeyW, 'w'), (PhysicalKey::KeyE, 'e'), (PhysicalKey::KeyR, 'r')];
 /// Entre uma tecla e outra: mais rápido que uma pessoa o servidor poderia estranhar.
@@ -230,6 +230,32 @@ impl Cena {
     }
 }
 
+/// O que o jogo diz da luta que está na tela.
+struct Luta {
+    tipo: i32,
+    /// Já está na tela do resultado.
+    terminou: bool,
+    /// O automático do jogo está ligado.
+    automatico: bool,
+}
+
+/// A luta do jogador, se há uma: assistir não é lutar. Nada se o jogo mudou e ela não pode mais ser lida.
+fn ver_a_luta(player: &mut Player) -> Option<Option<Luta>> {
+    let numero = |lido: &[Vec<Vec<f64>>], i: usize| lido.first().and_then(|dados| dados[i].first()).copied();
+    let sim = |lido: &[Vec<Vec<f64>>], i: usize| numero(lido, i).is_some_and(|valor| valor > 0.0);
+    if !player.is_on_stage(LUTA) {
+        return Some(None);
+    }
+    let dados = player.read_list(DADOS, "singleton", &["fightType", "isReplay", "isSharedReplaying"])?;
+    let assiste = player.read_list("base::ApplicationData", "singleton.getModel('battleStart')", &["isWatch"]).unwrap_or_default();
+    if sim(&dados, 1) || sim(&dados, 2) || sim(&assiste, 0) {
+        return Some(None);
+    }
+    let tela = player.read_list_on_stage(LUTA, "", &["#autoFightBtn.selected"])?;
+    let resultado = player.read_list_on_stage(LUTA, "#fightOverView", &[])?;
+    Some(Some(Luta { tipo: numero(&dados, 0)? as i32, terminou: !resultado.is_empty(), automatico: sim(&tela, 0) }))
+}
+
 /// A luta que está na tela.
 #[derive(Debug, Default)]
 struct Andamento {
@@ -269,8 +295,8 @@ impl Combate {
         if !self.ligado || self.falhas >= FALHAS {
             return;
         }
-        let Some(visao) = ver(player) else { return self.falhou() };
-        let Some(luta) = visao.luta.filter(|luta| !luta.terminou) else {
+        let Some(visao) = ver_a_luta(player) else { return self.falhou() };
+        let Some(luta) = visao.filter(|luta| !luta.terminou) else {
             self.luta = None;
             return;
         };
@@ -279,7 +305,7 @@ impl Combate {
         }
         let andamento = self.luta.get_or_insert_default();
         // Com o automático do jogo ligado, quem escolhe é o servidor.
-        if luta.automatico.ligado {
+        if luta.automatico {
             if !std::mem::replace(&mut andamento.avisou, true) {
                 self.aviso = Some("O automático do jogo está ligado nesta luta. Desligue para o autocombate jogar.".into());
             }
@@ -492,7 +518,7 @@ mod tests {
     /// Com as classes imitadas: só joga na luta dele, uma tecla por vez, e respeita o automático do jogo.
     #[test]
     fn joga_so_dentro_da_luta() {
-        let player = crate::pedidos::tests::jogo_com(include_bytes!("../../tests/automatico/automatico.abc"));
+        let player = crate::pedidos::tests::jogo_com(include_bytes!("../../tests/combate/combate.abc"));
         let mut player = player.lock().unwrap();
         let mut modo = Combate::default();
         assert!(modo.golpes.set(golpes()).is_ok());
@@ -531,6 +557,15 @@ mod tests {
         passar(&mut modo, &mut player, 60);
         assert_eq!(chamar(&mut player, "usadas(0)"), "2 1 2 1 2 2 2 1 1 1");
         assert_eq!(modo.falhas, 0);
+        // Com o automático do jogo ligado, avisa e não joga.
+        chamar(&mut player, "fechar(0)");
+        passar(&mut modo, &mut player, 1);
+        chamar(&mut player, "lutar(5)");
+        chamar(&mut player, "automatico(0)");
+        modo.aviso();
+        passar(&mut modo, &mut player, 5);
+        assert!(modo.aviso().unwrap().starts_with("O automático do jogo está ligado"));
+        assert_eq!(chamar(&mut player, "usadas(0)"), "2 1 2 1 2 2 2 1 1 1");
         // Assistir não é lutar.
         chamar(&mut player, "lutar(5)");
         chamar(&mut player, "assistir(0)");
