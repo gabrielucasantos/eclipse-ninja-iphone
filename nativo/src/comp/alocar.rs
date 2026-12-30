@@ -189,8 +189,8 @@ struct Nivel {
 pub struct Tabelas {
     /// O ninja e os nós dele, na ordem de abrir, pelo número que o servidor usa.
     ajuda: HashMap<u32, (u32, Vec<No>)>,
-    /// O nome no arquivo e os níveis: páginas e elixires.
-    pergaminhos: HashMap<u32, (String, BTreeMap<u32, Nivel>)>,
+    /// O nome no arquivo, o desenho, que não segue o número dele, e os níveis: páginas e elixires.
+    pergaminhos: HashMap<u32, (String, u32, BTreeMap<u32, Nivel>)>,
     /// Páginas e moedas.
     folhas: HashMap<u32, BTreeMap<u32, Nivel>>,
     /// Sem elas o resto ainda vale.
@@ -211,8 +211,8 @@ impl Tabelas {
         novas.ajuda.values_mut().for_each(|(_, nos)| nos.sort_by_key(|no| (no.nivel, no.no)));
         let nivel = |linha: &Linha| Nivel { custos: numeros(linha, "needCosts"), iniciativa: numero(linha, "attrValue6") };
         linhas(pergaminhos, |linha| {
-            let nome = || (um(linha, "itemName").replace('\u{a0}', " "), BTreeMap::new());
-            novas.pergaminhos.entry(numero(linha, "itemId")).or_insert_with(nome).1.insert(numero(linha, "lvl"), nivel(linha));
+            let nome = || (um(linha, "itemName").replace('\u{a0}', " "), numero(linha, "icon"), BTreeMap::new());
+            novas.pergaminhos.entry(numero(linha, "itemId")).or_insert_with(nome).2.insert(numero(linha, "lvl"), nivel(linha));
         })?;
         linhas(folhas, |linha| {
             novas.folhas.entry(numero(linha, "itemId")).or_default().insert(numero(linha, "lvl"), nivel(linha));
@@ -240,7 +240,7 @@ impl Tabelas {
 
     /// Para o pergaminho subir, todas as folhas dele precisam estar no nível seguinte.
     fn do_pergaminho(&self, dele: &Pergaminho) -> Option<Caminho> {
-        let (nome, niveis) = self.pergaminhos.get(&dele.id)?;
+        let (nome, icone, niveis) = self.pergaminhos.get(&dele.id)?;
         let mut antes = niveis.get(&dele.nivel)?.iniciativa;
         let mut passos = Vec::new();
         for (nivel, tabela) in niveis.range(dele.nivel + 1..) {
@@ -260,13 +260,13 @@ impl Tabelas {
             passos.push(passo);
         }
         let nome = ESTUDO.iter().find(|(ingles, _)| ingles == nome).map_or(&**nome, |(_, nosso)| nosso);
-        Some(Caminho { imagem: format!("assets/secretroll/{}.png", dele.id), nome: nome.to_owned(), de: format!("nível {}", dele.nivel), passos })
+        Some(Caminho { imagem: format!("assets/secretroll/{icone}.png"), nome: nome.to_owned(), de: format!("nível {}", dele.nivel), passos })
     }
 
     /// Os pergaminhos do jogador, na ordem do estudo.
     fn dos_pergaminhos(&self, recursos: &Recursos) -> Vec<Caminho> {
         let prioridade = |dele: &&Pergaminho| {
-            let nome = self.pergaminhos.get(&dele.id).map_or("", |(nome, _)| nome);
+            let nome = self.pergaminhos.get(&dele.id).map_or("", |(nome, ..)| nome);
             ESTUDO.iter().position(|(ingles, _)| *ingles == nome).unwrap_or(ESTUDO.len())
         };
         let mut pergaminhos: Vec<_> = recursos.pergaminhos.iter().collect();
@@ -482,9 +482,9 @@ pub(super) mod tests {
             }
         }
         let mut pergaminhos = String::new();
-        for (id, nome) in [("1000001", "Shadow Barrage"), ("1000002", "Arcane\u{a0}Mastery")] {
-            pergaminhos += &linha(&[("itemId", id), ("itemName", nome), ("lvl", "1"), ("attrValue6", "0")]);
-            pergaminhos += &linha(&[("itemId", id), ("itemName", nome), ("lvl", "2"), ("needCosts", "2"), ("needCosts", "4"), ("attrValue6", "18")]);
+        for (id, nome, icone) in [("1000001", "Shadow Barrage", "1000001"), ("1000002", "Arcane\u{a0}Mastery", "1000003")] {
+            pergaminhos += &linha(&[("itemId", id), ("itemName", nome), ("icon", icone), ("lvl", "1"), ("attrValue6", "0")]);
+            pergaminhos += &linha(&[("itemId", id), ("itemName", nome), ("icon", icone), ("lvl", "2"), ("needCosts", "2"), ("needCosts", "4"), ("attrValue6", "18")]);
         }
         let folhas = linha(&[("itemId", "7"), ("lvl", "1")]) + &linha(&[("itemId", "7"), ("lvl", "2"), ("needCosts", "2"), ("needCosts", "50000")]);
         Tabelas::ler([&fechar(&ajuda), &fechar(&pergaminhos), &fechar(&folhas)]).unwrap()
@@ -552,7 +552,7 @@ pub(super) mod tests {
         let agora = foco(&plano, Quando::Agora, PERGAMINHOS);
         assert_eq!(passos(agora), ["Arcane Mastery: nível 1 → nível 2 +18"]);
         assert_eq!(agora.sobre, "Gasta 4 de 4 Páginas do Pergaminho, 4 de 4 Elixires de Mantra e 50000 moedas.");
-        assert_eq!(agora.passos[0].imagem, "assets/secretroll/1000002.png");
+        assert_eq!(agora.passos[0].imagem, "assets/secretroll/1000003.png");
         assert_eq!(foco(&plano, Quando::Juntar, PERGAMINHOS).passos[0].nome, "Golpes Consecutivos");
         // O que já tem a folha pronta custa menos e passa na frente.
         let plano = montar(&fichas, &de(vec![pergaminho(1_000_001, 2), pergaminho(1_000_002, 1)]));
@@ -585,7 +585,7 @@ pub(super) mod tests {
         let ler = |nome: &str| std::fs::read(pasta.join(nome)).unwrap();
         let tabelas = Tabelas::ler([&ler("ajuda"), &ler("pergaminhos"), &ler("folhas")]).unwrap();
         assert_eq!((tabelas.ajuda.len(), tabelas.pergaminhos.len(), tabelas.folhas.len()), (54, 40, 18));
-        assert!(tabelas.pergaminhos.values().all(|(nome, _)| ESTUDO.iter().any(|(ingles, _)| ingles == nome)));
+        assert!(tabelas.pergaminhos.values().all(|(nome, ..)| ESTUDO.iter().any(|(ingles, _)| ingles == nome)));
         let ajuda = (1..=54).map(|numero| assistente(numero, 1, 0, 3)).collect();
         let pergaminhos = tabelas.pergaminhos.keys().map(|id| Pergaminho { id: *id, nivel: 1, folhas: vec![(1_000_001, 1), (1_000_002, 1)] }).collect();
         let fichas = Fichas { custos: Some(tabelas), ..Fichas::default() };

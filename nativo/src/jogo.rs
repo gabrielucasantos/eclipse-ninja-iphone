@@ -4,6 +4,7 @@ use crate::aplicar::{Aplicar, PAGINA_DO_APICE};
 use crate::arquivos::{ORIGEM, Publicacao};
 use crate::registro::Anotador;
 use crate::comp::alocar::Recursos;
+use crate::comp::aprendizado::Aprendizado;
 use crate::comp::combate::Combate;
 use crate::comp::pacotes::Bolsa;
 use crate::comp::{Aba, Conta, Ninja, Talentos, Tatica, TimeDoRanking, principal};
@@ -49,7 +50,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use url::{ParseError, Url};
 
@@ -341,17 +342,14 @@ pub struct Jogo {
     /// Os níveis da ajuda ninja e dos pergaminhos, para a aba Stack; vão para o arquivo quando mudam.
     recursos: Recursos,
     arquivo_dos_recursos: PathBuf,
-    /// Quando os equipamentos e as invocações responderam.
-    recursos_em: Option<Instant>,
     /// O que a melhor comp está pedindo ao servidor.
     pedidos: Option<Pedidos>,
-    /// Os ninjas que vieram sem atributos na lista do jogo, pelo número de cada um na conta, e quando vieram.
+    /// Os ninjas que vieram sem atributos na lista do jogo, pelo número de cada um na conta.
     detalhes: HashMap<u32, Dados>,
     /// Os ninjas do Teste do Ápice e o preço de cada um em fichas.
     apice: Option<Vec<(Ninja, u32)>>,
-    pedidos_em: Option<Instant>,
-    /// Os times do ranking, com a data do arquivo.
-    arquivo_do_ranking: PathBuf,
+    /// Os times do ranking, da última vez que o app pediu.
+    ranking: Option<Vec<TimeDoRanking>>,
     pub em_luta: bool,
     /// Quando a tela de luta apareceu pela última vez, e se ela está lá agora.
     ultima_luta: Instant,
@@ -591,9 +589,6 @@ pub const DADOS_DOS_NOS: [&str; 5] = ["ninjaId", "unlockFlag", "propInfo.lvl", "
 const TELA_DOS_PERGAMINHOS: &str = "com.tencent.morefun.naruto.plugin.secretRoll.views::SecretRollMainView";
 const DADOS_DOS_PERGAMINHOS: [&str; 5] = ["id", "lvl", "unlock", "fragmentList.id", "fragmentList.lvl"];
 const INTERVALO_DA_AJUDA: Duration = Duration::from_secs(2);
-/// Por quanto tempo vale o que o app pediu ao servidor sobre o jogador, e sobre o ranking.
-const VALIDADE_DOS_PEDIDOS: Duration = Duration::from_secs(5 * 60);
-const VALIDADE_DO_RANKING: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Os ninjas da formação normal, sem o principal.
 pub fn formacao_normal(player: &mut Player) -> Vec<u32> {
@@ -656,8 +651,9 @@ impl Jogo {
         let arquivo_das_ajudas = publicacao.armazem.ao_lado(&format!("ajuda-ninja-{}.json", sessao.apelido()));
         let arquivo_dos_recursos = publicacao.armazem.ao_lado(&format!("recursos-{}.json", sessao.apelido()));
         let recursos = std::fs::read(&arquivo_dos_recursos).ok().and_then(|lido| serde_json::from_slice(&lido).ok()).unwrap_or_default();
-        let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("times-do-ranking-4-{}.json", sessao.apelido()));
         let anotador = Anotador::novo(publicacao.armazem.ao_lado(&format!("lutas-{}.json", sessao.apelido())));
+        let mut combate = Combate::default();
+        combate.aprendizado = Aprendizado::novo(publicacao.armazem.ao_lado(&format!("autocombate-{}.json", sessao.apelido())));
         let mixer = AudioMixer::new(2, crate::AMOSTRAS_POR_SEGUNDO);
         let som = mixer.proxy();
         let base = Url::parse(&format!("{}/", publicacao.base(sessao.uin))).map_err(|e| e.to_string())?;
@@ -707,7 +703,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, recursos, arquivo_dos_recursos, recursos_em: None, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate: Combate::default() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, recursos, arquivo_dos_recursos, pedidos: None, detalhes: HashMap::new(), apice: None, ranking: None, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador, para esta aba. Vazio antes de entrar no mundo.
@@ -742,15 +738,17 @@ impl Jogo {
         self.anotador.esquecer_as_passadas(&mut player);
         drop(player);
         let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
-        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), bolsa, recursos: self.recursos.clone(), apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }
+        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking.clone(), bolsa, recursos: self.recursos.clone(), apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }
     }
 
-    /// Começa a pedir ao servidor o que falta para a melhor comp. Continua em `andar_pedidos`.
+    /// Começa a pedir ao servidor o que a melhor comp usa, sempre de novo. Continua em `andar_pedidos`.
     pub fn pedir(&mut self, aba: Aba) {
-        let vale = self.pedidos_em.is_some_and(|quando| quando.elapsed() < VALIDADE_DOS_PEDIDOS);
-        let pedidos = Pedidos::novo(!vale, matches!(aba, Aba::Evoluir | Aba::Stack), aba.com_ranking() && self.ranking_guardado().is_none(), aba == Aba::Apice);
-        let em_dia = self.recursos_em.is_some_and(|quando| quando.elapsed() < VALIDADE_DOS_PEDIDOS);
-        self.pedidos = Some(if aba == Aba::Stack && !em_dia { pedidos.com_stack() } else { pedidos });
+        // No meio de uma luta não dá para pedir, e vale o último visto.
+        if !self.em_luta {
+            self.ranking = None;
+        }
+        let pedidos = Pedidos::novo(true, matches!(aba, Aba::Evoluir | Aba::Stack), aba.com_ranking(), aba == Aba::Apice);
+        self.pedidos = Some(if aba == Aba::Stack { pedidos.com_stack() } else { pedidos });
     }
 
     /// Nada quando os pedidos acabaram; antes, o que está fazendo. No meio de uma luta não pede nada.
@@ -770,9 +768,6 @@ impl Jogo {
             self.trocar_recursos(Recursos { ajuda, ..self.recursos.clone() });
         }
         let invocacoes = std::mem::take(&mut pedidos.invocacoes);
-        if pedidos.pecas.is_some() && pedidos.joias.is_some() && pedidos.casas.is_some() && !invocacoes.is_empty() {
-            self.recursos_em = Some(Instant::now());
-        }
         let antes = self.recursos.clone();
         self.trocar_recursos(Recursos {
             pecas: pedidos.pecas.take().unwrap_or(antes.pecas),
@@ -782,21 +777,8 @@ impl Jogo {
             ..antes
         });
         self.apice = pedidos.apice.take().or(self.apice.take());
-        if pedidos.completo {
-            self.pedidos_em = Some(Instant::now());
-        }
-        if let Some(times) = pedidos.times()
-            && let Err(e) = std::fs::write(&self.arquivo_do_ranking, serde_json::json!(times).to_string())
-        {
-            tracing::error!("Não guardou o ranking: {e}");
-        }
+        self.ranking = pedidos.times().or(self.ranking.take());
         None
-    }
-
-    fn ranking_guardado(&self) -> Option<Vec<TimeDoRanking>> {
-        let data = std::fs::metadata(&self.arquivo_do_ranking).ok()?.modified().ok()?;
-        let vale = SystemTime::now().duration_since(data).is_ok_and(|idade| idade < VALIDADE_DO_RANKING);
-        serde_json::from_slice(&std::fs::read(&self.arquivo_do_ranking).ok().filter(|_| vale)?).ok()
     }
 
     /// Se uma tela mostra a ajuda ninja agora, guarda a lista: vale até nas próximas vezes que o app abrir.

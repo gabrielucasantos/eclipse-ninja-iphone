@@ -31,6 +31,7 @@ const AGUA: u32 = 6;
 
 pub mod alocar;
 mod apice;
+pub mod aprendizado;
 pub mod combate;
 mod duelo;
 pub mod evoluir;
@@ -902,9 +903,9 @@ pub struct TimeDoRanking {
     /// O que o servidor mandou de cada ninja do jogador, até dos que estão fora do time.
     #[serde(default)]
     pub fichas: Vec<Ninja>,
-    /// Se é um dos que estão logo acima do jogador, e o que o time dele usa. Só estes trazem as peças.
+    /// A posição no geral, por poder, se é um dos que estão logo acima do jogador; 0 se não é. Só estes trazem as peças.
     #[serde(default)]
-    pub perto: bool,
+    pub no_geral: u32,
     #[serde(default)]
     pub pecas: Vec<alocar::extras::Peca>,
 }
@@ -1938,15 +1939,21 @@ impl<'a> Busca<'a> {
         achados.into_iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, time)| time)
     }
 
-    /// A comp que a aba PvP mostra, e de onde a aba Evoluir parte. É sempre um dos `trios` do ranking, se ele tem algum:
-    /// o que já vence com ele, ou o mais forte que ainda não perdeu demais. A simulação só escolhe os ninjas quando
-    /// falta alguém em todos.
-    fn a_do_pvp(&mut self, registro: &Registro, trios: &[Tres], desistiu: &(dyn Fn() -> bool + Sync)) -> Option<Time> {
+    /// A comp que a aba PvP mostra, e de onde a aba Evoluir parte. É sempre um dos `trios` do ranking, se ele tem algum,
+    /// e os do principal dele vêm antes: em cada grupo, o que já vence com ele, ou o primeiro que ainda não perdeu
+    /// demais. A simulação só escolhe os ninjas quando falta alguém em todos.
+    fn a_do_pvp(&mut self, registro: &Registro, trios: &[Vec<Tres>; 2], desistiu: &(dyn Fn() -> bool + Sync)) -> Option<Time> {
         self.aprender(registro, PVP);
         let (aprovados, reprovados) = (registro.aprovados(PVP), registro.reprovados(PVP));
-        let aprovados = aprovados.iter().filter(|time| trios.is_empty() || trios.contains(time));
-        let do_ranking = aprovados.chain(trios.iter().filter(|time| !reprovados.contains(time)));
-        let mantido = do_ranking.copied().find_map(|time| self.manter(time, desistiu));
+        let mut ordem: Vec<Tres> = Vec::new();
+        for grupo in trios {
+            ordem.extend(aprovados.iter().filter(|time| grupo.contains(time)));
+            ordem.extend(grupo.iter().filter(|time| !reprovados.contains(time)));
+        }
+        if trios[1].is_empty() {
+            ordem = aprovados;
+        }
+        let mantido = ordem.into_iter().find_map(|time| self.manter(time, desistiu));
         mantido.or_else(|| self.vencedores(desistiu).into_iter().next().map(|(time, _)| time))
     }
 
@@ -2249,7 +2256,7 @@ pub struct Montagem {
     pub sugestoes: Vec<Sugestao>,
     /// Só na aba Evoluir, que não sugere times.
     pub evolucao: Option<evoluir::Evolucao>,
-    /// Só na aba do padrão do ranking.
+    /// Nas abas do padrão do ranking, Stack e PvP.
     pub padrao: Option<padrao::Padrao>,
 }
 
@@ -2311,10 +2318,18 @@ pub fn montar(
         return Ok(montagem);
     }
     let registro = conta.registro.clone();
-    let trios = padrao::trios_dele(conta.ranking.as_deref().unwrap_or_default(), &conta.ninjas);
-    let (mut busca, aviso) = preparar(fichas, conta, &[], aba, desistiu)?;
+    let ranking = conta.ranking.clone().unwrap_or_default();
+    let trios = padrao::trios_dele(&ranking, &conta.ninjas);
+    // Os ninjas mais usados aparecem embaixo da comp.
+    let padrao = if aba == Aba::Pvp { padrao::montar(fichas, &conta).ok().and_then(|montagem| montagem.padrao) } else { None };
+    let (mut busca, mut aviso) = preparar(fichas, conta, &[], aba, desistiu)?;
     let sugestao = if aba == Aba::Pvp {
         let time = busca.a_do_pvp(&registro, &trios, desistiu).ok_or(NENHUM_TIME)?;
+        let classe = principal(busca.unidades[busca.principal].id);
+        let origem = padrao::de_quem(&ranking, &trios, busca.tres(&time), classe);
+        if !origem.is_empty() {
+            aviso = Some(aviso.map_or_else(|| origem.clone(), |aviso| format!("{origem} {aviso}")));
+        }
         let mut sugestao = busca.descrever(&time, 1.0);
         sugestao.observacao = format!("{} {}", busca.contar_as_lutas(&time, &registro, PVP).trim(), sugestao.observacao);
         sugestao.minhas_lutas = busca.minhas_lutas(&time, &registro, PVP);
@@ -2325,10 +2340,10 @@ pub fn montar(
     };
     let sugestoes = vec![sugestao];
     let titulo = match aba {
-        Aba::Pvp => "PvP · Padrão do ranking",
+        Aba::Pvp => "PvP",
         _ => aba.regra().titulo,
     };
-    Ok(Montagem { titulo, aviso, sugestoes, evolucao: None, padrao: None })
+    Ok(Montagem { titulo, aviso, sugestoes, evolucao: None, padrao })
 }
 
 /// A busca com tudo o que o jogador tem, e o que avisar. `emprestados` são ninjas que ele não tem: ficam de fora
@@ -2914,6 +2929,38 @@ mod tests {
         // Perder demais com o primeiro passa para o próximo do ranking, e o que já vence fica.
         assert_eq!(com(&[(PVP, [50, 60, 70], &[], false), (PVP, [50, 60, 70], &[], false)]).0, "ADE");
         assert_eq!(com(&[(PVP, [20, 50, 60], &[], true)]).0, "ADE");
+    }
+
+    /// Vale a comp do mais bem colocado com o principal do jogador, mesmo que outra seja mais usada ou já tenha vencido.
+    #[test]
+    fn no_pvp_a_comp_e_a_de_quem_usa_o_mesmo_principal() {
+        let ninjas: [(u32, &str, &[u32]); 9] = [
+            (10_000_101, "", &[]), (10_000_201, "", &[]), (20, "A", &[2]), (30, "B", &[3]), (40, "C", &[4]), (50, "D", &[6]), (60, "E", &[6]), (70, "F", &[6]), (80, "G", &[6]),
+        ];
+        let fichas = com_vida(fichas(&HABILIDADES, &ninjas, &[6, 1, 6, 6]));
+        let time = |posicao: u32, classe: u32, ninjas: [u32; 3]| TimeDoRanking { posicao, principal: Some((classe, Some(2))), ..topo_com(ninjas, &[]).remove(0) };
+        let (azul, rubro) = (10_000_101, 10_000_201);
+        // O 1º usa o G, que ele não tem.
+        let ranking = vec![time(1, rubro, [80, 50, 60]), time(2, azul, [50, 60, 70]), time(3, azul, [50, 60, 70]), time(12, rubro, [20, 50, 60]), time(9, rubro, [20, 30, 40])];
+        let com = |meu: u32, lutas: &[(usize, [u32; 3], &[u32], bool)]| {
+            // O visual do principal não muda a classe.
+            let conta = Conta { registro: Registro::de_teste(lutas), ranking: Some(ranking.clone()), ..conta(fortes(&[meu, 20, 30, 40, 50, 60, 70])) };
+            let montagem = montar(&fichas, conta, Aba::Pvp, &|| false).unwrap();
+            assert_eq!(montagem.padrao.unwrap().times, 5);
+            let mut nomes: Vec<String> = montagem.sugestoes[0].ninjas.iter().map(|ninja| ninja.nome.clone()).filter(|nome| nome.len() == 1).collect();
+            nomes.sort_unstable();
+            (nomes.concat(), montagem.aviso.unwrap())
+        };
+        assert_eq!(com(azul, &[]).0, "DEF");
+        let (nomes, aviso) = com(rubro, &[(PVP, [50, 60, 70], &[], true), (PVP, [50, 60, 70], &[], true)]);
+        assert_eq!(nomes, "ABC");
+        assert!(aviso.starts_with("Mesmos ninjas que o 9º do ranking, que usa o seu principal."), "{aviso}");
+        // Perdendo demais, passa para o próximo do mesmo principal.
+        assert_eq!(com(rubro, &[(PVP, [20, 30, 40], &[], false), (PVP, [20, 30, 40], &[], false)]).0, "ADE");
+        // Sem nenhuma do principal dele, serve a de outro, e a tela diz.
+        let (nomes, aviso) = com(10_000_101, &[(PVP, [50, 60, 70], &[], false), (PVP, [50, 60, 70], &[], false)]);
+        assert_ne!(nomes, "DEF");
+        assert!(aviso.starts_with("Os times com o seu principal perderam demais"), "{aviso}");
     }
 
     #[test]

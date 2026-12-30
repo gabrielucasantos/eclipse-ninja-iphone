@@ -588,7 +588,9 @@ final class JogoViewController: UIViewController {
     /// O motivo, se o jogo caiu, e se é para entrar de novo.
     private let aoSair: (String?, Bool) -> Void
     private let botaoDoMenu = UIButton(type: .system)
-    private let memoria = Memoria()
+    private let memoria = Memoria(conta: UserDefaults.standard.string(forKey: "usuario").map {
+        "\(UserDefaults.standard.integer(forKey: "servidor"))-\($0)"
+    })
     private var recado: UILabel?
 
     init(medicao: URL, aoSair: @escaping (String?, Bool) -> Void) {
@@ -795,7 +797,7 @@ final class JogoViewController: UIViewController {
 
 // MARK: - Painel
 
-/// As comps montadas nesta partida, para o painel mostrar na hora. Some com o jogo: outra conta tem outros ninjas.
+/// As últimas comps montadas nesta conta, para mostrar na hora, até depois de fechar o jogo.
 private final class Memoria {
     /// Vale até fechar o jogo: automação esquecida ligada de um dia para o outro seria um risco à toa.
     var autocombate = false {
@@ -805,14 +807,51 @@ private final class Memoria {
         }
     }
     var aoMudarOAutocombate: (Bool) -> Void = { _ in }
-    private var prontas: [String: (resposta: CompViewController.Resposta, quando: Date)] = [:]
-    /// Depois disso as lutas novas e os ninjas novos podem mudar o time.
-    private static let validade: TimeInterval = 5 * 60
+    private var prontas: [String: CompViewController.Resposta] = [:]
+    /// As que abrem sem pedir nada ao jogo: todas, até o jogador recarregar uma.
+    private var emDia: Set<String> = []
+    /// Onde ficam para a próxima partida; nada nos exemplos da prova.
+    private let pasta: URL?
 
-    func guardar(_ resposta: CompViewController.Resposta, em arquivo: String) { prontas[arquivo] = (resposta, Date()) }
-    func ultima(_ arquivo: String) -> CompViewController.Resposta? { prontas[arquivo]?.resposta }
-    func recente(_ arquivo: String) -> CompViewController.Resposta? {
-        prontas[arquivo].flatMap { Date().timeIntervalSince($0.quando) < Self.validade ? $0.resposta : nil }
+    /// Cada conta tem a sua pasta: outra tem outros ninjas. Uma build nova monta de outro jeito, e não usa as da anterior.
+    init(conta: String? = nil) {
+        let todas = pastaDoJogo.deletingLastPathComponent().appendingPathComponent("comps", isDirectory: true)
+        let desta = todas.appendingPathComponent(numeroDaBuild, isDirectory: true)
+        pasta = conta?.addingPercentEncoding(withAllowedCharacters: .alphanumerics).map { desta.appendingPathComponent($0, isDirectory: true) }
+        guard pasta != nil else { return }
+        for outra in (try? FileManager.default.contentsOfDirectory(at: todas, includingPropertiesForKeys: nil)) ?? []
+        where outra.lastPathComponent != numeroDaBuild {
+            try? FileManager.default.removeItem(at: outra)
+        }
+    }
+
+    /// `json` é a resposta como veio do motor, para o arquivo.
+    func guardar(_ resposta: CompViewController.Resposta, em arquivo: String, json: String? = nil) {
+        prontas[arquivo] = resposta
+        emDia.insert(arquivo)
+        guard let pasta, let json else { return }
+        try? FileManager.default.createDirectory(at: pasta, withIntermediateDirectories: true)
+        try? Data(json.utf8).write(to: pasta.appendingPathComponent(arquivo), options: .atomic)
+    }
+
+    func ultima(_ arquivo: String) -> CompViewController.Resposta? {
+        if prontas[arquivo] == nil, let pasta, let dados = try? Data(contentsOf: pasta.appendingPathComponent(arquivo)),
+           let resposta = try? JSONDecoder().decode(CompViewController.Resposta.self, from: dados) {
+            prontas[arquivo] = resposta
+            emDia.insert(arquivo)
+        }
+        return prontas[arquivo]
+    }
+
+    func pronta(_ arquivo: String) -> CompViewController.Resposta? {
+        let resposta = ultima(arquivo)
+        return emDia.contains(arquivo) ? resposta : nil
+    }
+
+    /// Recarregar uma tela deixa as outras velhas também: cada uma pede tudo de novo quando abrir.
+    func vencer() {
+        emDia = []
+        if let pasta { try? FileManager.default.removeItem(at: pasta) }
     }
 }
 
@@ -1216,7 +1255,7 @@ final class PainelViewController: UIViewController {
         guard let sugestao = time(CompViewController.arquivoDoPvP) else {
             let montar = Self.botaoCheio("Montar meu time")
             montar.addAction(UIAction { [weak self] _ in self?.abrir(.pvp) }, for: .touchUpInside)
-            pvp.mostrar([Self.apagada("O trio mais forte do ranking que você já tem. Troca se perder demais."), Self.apagada(recente), Self.folga(), montar])
+            pvp.mostrar([Self.apagada("A comp do melhor do ranking com o seu personagem, se você tem os ninjas. Troca se perder demais."), Self.apagada(recente), Self.folga(), montar])
             return
         }
         var frase = "Com os seus ninjas"
@@ -1811,7 +1850,7 @@ final class CompViewController: UIViewController {
             case sobreOPrincipal = "sobre_o_principal"
         }
     }
-    /// O que os times do ranking têm em comum.
+    /// Os ninjas mais usados no ranking, para o PvP, e o que focar, para a Stack.
     fileprivate struct Padrao: Decodable {
         struct Usado: Decodable {
             let nome, retrato, onde: String
@@ -1851,32 +1890,12 @@ final class CompViewController: UIViewController {
             let focos: [Foco]
             let avisos: [String]
         }
-        struct Trio: Decodable {
-            let ninjas, faltam: [String]
-            let times, noTopo: Int
-
-            enum CodingKeys: String, CodingKey {
-                case ninjas, faltam, times
-                case noTopo = "no_topo"
-            }
-        }
         let times: Int
         let ninjas: [Usado]
-        let vezes: [Vez]
-        let trios: [Trio]
-        let principais: String
-        /// O time a copiar, na ordem de ação; vazio se o jogador não tem nenhum dos trios.
-        let modelo: [Sugestao.Membro]
-        let sobreOModelo, sobre: String
         /// As metas de atributos do ranking; vazio com poucos times.
         let stack: [Vez]
         /// O objetivo e onde gastar os materiais; só vem na aba Stack.
         let alocar: Plano?
-
-        enum CodingKeys: String, CodingKey {
-            case times, ninjas, vezes, trios, principais, modelo, sobre, stack, alocar
-            case sobreOModelo = "sobre_o_modelo"
-        }
     }
     fileprivate struct Resposta: Decodable {
         struct Montagem: Decodable {
@@ -1901,14 +1920,13 @@ final class CompViewController: UIViewController {
     }
 
     /// O que a tela monta, na ordem de `opcoes`.
-    fileprivate enum Destino: Int { case forca, mente, vontade, pvp, padrao, evoluir, apice, raposa, stack }
+    fileprivate enum Destino: Int { case forca, mente, vontade, pvp, evoluir, apice, raposa, stack }
 
     private static let opcoes = [
         Opcao(nome: "Ilusão de Perseguição", arquivo: "forca", simbolo: "link", sobre: "Ilusão Infinita"),
         Opcao(nome: "Ilusão de Esotérica", arquivo: "mente", simbolo: "sparkles", sobre: "Ilusão Infinita", aba: 1),
         Opcao(nome: "Ilusão de Ataque Básico", arquivo: "vontade", simbolo: "flame.fill", sobre: "Ilusão Infinita", aba: 2),
         Opcao(nome: "PvP", arquivo: "pvp", simbolo: "person.2.fill", sobre: "Contra jogadores", aba: 3),
-        Opcao(nome: "Padrão do ranking", arquivo: "padrao", simbolo: "chart.bar.fill", sobre: "O que o topo usa", aba: 6),
         Opcao(nome: "Evoluir", arquivo: "evoluir", simbolo: "arrow.up.circle.fill", sobre: "O que buscar", aba: 4),
         Opcao(nome: "Teste do Ápice", arquivo: "apice", simbolo: "crown.fill", sobre: "Um time por patente", aba: 5),
         Opcao(nome: "Evento Kurama", arquivo: "raposa", simbolo: "pawprint.fill", sobre: "Raposa de Nove Caudas", aba: 7),
@@ -1931,10 +1949,12 @@ final class CompViewController: UIViewController {
         self?.montar(.apice, patente: qual)
     }
     private lazy var outraPatente = botao("Outra patente", nil) { $0.perguntarAPatente() }
-    /// Vai e volta entre o time do jogador e o que o topo usa.
-    private lazy var ranking = botao("Padrão do ranking", nil) { $0.montar($0.destino == .pvp ? .padrao : .pvp) }
-    private lazy var stack = botao("Stack", nil) { $0.montar(.stack) }
-    private lazy var refazer = icone("Montar de novo", "arrow.clockwise") { $0.montar($0.destino, patente: $0.qualPatente, deNovo: true) }
+    /// Vai e volta entre a comp do PvP e o que focar.
+    private lazy var stack = botao("Stack", nil) { $0.montar($0.destino == .pvp ? .stack : .pvp) }
+    private lazy var refazer = icone("Montar de novo", "arrow.clockwise") {
+        $0.memoria.vencer()
+        $0.montar($0.destino, patente: $0.qualPatente)
+    }
     private let aplicar = PainelViewController.botaoCheio("Aplicar no jogo")
     private lazy var aplicador = Aplicador(self)
     private var destino: Destino
@@ -1956,7 +1976,7 @@ final class CompViewController: UIViewController {
     private var demora: String {
         escolhida.arquivo.hasPrefix("apice")
             ? "Testando times de \(escolhida.nome), \(escolhida.sobre.lowercased())…"
-            : escolhida.arquivo == "padrao" || escolhida.arquivo == "stack" ? "Contando os times do ranking…" : "Montando os times com seus ninjas…"
+            : escolhida.arquivo == "stack" ? "Contando os times do ranking…" : "Montando os times com seus ninjas…"
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
@@ -1998,16 +2018,22 @@ final class CompViewController: UIViewController {
         PainelViewController.porFundo(em: view)
         let voltar = botao("Voltar", "chevron.left") { $0.dismiss(animated: true) }
         escolha.addAction(UIAction { [weak self] _ in self?.mostrar() }, for: .valueChanged)
-        nome.setContentHuggingPriority(.init(1), for: .horizontal)
+        nome.textAlignment = .center
+        nome.adjustsFontSizeToFitWidth = true
+        nome.minimumScaleFactor = 0.7
+        nome.translatesAutoresizingMaskIntoConstraints = false
         nome.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        let vao = UIView()
+        vao.setContentHuggingPriority(.init(1), for: .horizontal)
         recado.isUserInteractionEnabled = true
         recado.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(abrirRecado)))
         aplicar.addAction(UIAction { [weak self] _ in
             guard let self, let sugestao = self.sugestaoAberta else { return }
             aplicador.perguntar(sugestao, patente: destino == .apice ? qualPatente : nil)
         }, for: .touchUpInside)
-        let topo = UIStackView(arrangedSubviews: [voltar, outraPatente, ranking, stack, escolha, nome, refazer, salvar, aplicar])
+        let topo = UIStackView(arrangedSubviews: [voltar, outraPatente, stack, escolha, vao, refazer, salvar, aplicar])
         topo.spacing = 8
+        topo.addSubview(nome)
         topo.alignment = .center
         topo.heightAnchor.constraint(equalToConstant: 42).isActive = true
         recado.numberOfLines = 0
@@ -2020,7 +2046,15 @@ final class CompViewController: UIViewController {
         tudo.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(tudo)
         let area = view.safeAreaLayoutGuide
+        // No meio da tela, mas nunca por cima dos botões.
+        let noMeio = nome.centerXAnchor.constraint(equalTo: view.centerXAnchor)
+        noMeio.priority = .defaultHigh
         NSLayoutConstraint.activate([
+            noMeio,
+            nome.centerYAnchor.constraint(equalTo: topo.centerYAnchor),
+            nome.leadingAnchor.constraint(greaterThanOrEqualTo: vao.leadingAnchor),
+            nome.trailingAnchor.constraint(lessThanOrEqualTo: vao.trailingAnchor),
+            vao.heightAnchor.constraint(equalToConstant: 1),
             tudo.topAnchor.constraint(equalTo: area.topAnchor, constant: 6),
             tudo.leadingAnchor.constraint(equalTo: area.leadingAnchor, constant: 8),
             tudo.trailingAnchor.constraint(equalTo: area.trailingAnchor, constant: -8),
@@ -2074,14 +2108,14 @@ final class CompViewController: UIViewController {
         folha?.removeFromSuperview()
         folha = nil
         sugestoes = []
-        [patentes, rolagem, outraPatente, ranking, stack, refazer, salvar, aplicar, escolha].forEach { $0.isHidden = true }
+        [patentes, rolagem, outraPatente, stack, refazer, salvar, aplicar, escolha].forEach { $0.isHidden = true }
         escolha.removeAllSegments()
         nome.text = nil
         recado.isHidden = false
         recado.numberOfLines = 0
     }
 
-    private func montar(_ destino: Destino, patente: Int = 0, deNovo: Bool = false) {
+    private func montar(_ destino: Destino, patente: Int = 0) {
         limpar()
         self.destino = destino
         qualPatente = patente
@@ -2089,12 +2123,11 @@ final class CompViewController: UIViewController {
         nome.text = escolhida.nome
         rolagem.isHidden = false
         outraPatente.isHidden = destino != .apice
-        ranking.isHidden = destino != .pvp && destino != .padrao && destino != .stack
-        stack.isHidden = destino != .pvp && destino != .padrao
-        ranking.configuration?.attributedTitle = PainelViewController.negrito(destino != .pvp ? "Meu time" : "Padrão do ranking", 13)
+        stack.isHidden = destino != .pvp && destino != .stack
+        stack.configuration?.attributedTitle = PainelViewController.negrito(destino == .pvp ? "Stack" : "PvP", 13)
         if destino == .apice { UserDefaults.standard.set(escolhida.nome, forKey: "patente") }
         // O do Ápice muda a cada luta: é sempre montado de novo.
-        if destino != .apice, !deNovo, let pronta = memoria.recente(escolhida.arquivo) { return abrir(pronta) }
+        if destino != .apice, let pronta = memoria.pronta(escolhida.arquivo) { return abrir(pronta) }
         recado.text = demora
         en_montar_comp(Int32(Self.opcoes[destino.rawValue].aba), Int32(patente))
         espera = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] relogio in
@@ -2127,15 +2160,17 @@ final class CompViewController: UIViewController {
             recado.text = "Não deu para ler a resposta do motor."
             return
         }
-        abrir(resposta, nova: true)
+        abrir(resposta, nova: json)
     }
 
-    private func abrir(_ resposta: Resposta, nova: Bool = false) {
+    /// `nova` é o JSON da que acabou de chegar do motor.
+    private func abrir(_ resposta: Resposta, nova: String? = nil) {
         guard let montagem = resposta.montagem, !montagem.sugestoes.isEmpty || montagem.evolucao != nil || montagem.padrao != nil else {
             recado.text = resposta.erro ?? "Não deu para montar os times."
             return
         }
-        if nova { memoria.guardar(resposta, em: escolhida.arquivo) }
+        // No meio de uma luta o jogo não responde, e a comp sai de dados velhos: a próxima abertura tenta de novo.
+        if let nova, !en_numeros().em_luta { memoria.guardar(resposta, em: escolhida.arquivo, json: nova) }
         titulo = montagem.titulo
         imagens = (resposta.imagens ?? [:]).compactMapValues { UIImage(data: Data($0)) }
         sugestoes = montagem.sugestoes
@@ -2180,8 +2215,8 @@ final class CompViewController: UIViewController {
 
     private func novaFolha(naTela: Bool = false) -> FolhaDaComp? {
         if let evolucao { return FolhaDaComp(titulo, evolucao, imagens: imagens, naTela: naTela) }
-        if let padrao { return FolhaDaComp(titulo, padrao, imagens: imagens, naTela: naTela) }
-        return sugestaoAberta.map { FolhaDaComp(titulo, $0, imagens: imagens, naTela: naTela) }
+        if let sugestaoAberta { return FolhaDaComp(titulo, sugestaoAberta, padrao, imagens: imagens, naTela: naTela) }
+        return padrao.map { FolhaDaComp(titulo, $0, imagens: imagens, naTela: naTela) }
     }
 
     /// O PNG sai inteiro, com o mesmo tamanho em qualquer aparelho, mesmo que na tela precise rolar.
@@ -2248,12 +2283,11 @@ final class CompViewController: UIViewController {
         }
         let usado = #"{"nome": "Kakuzu [Earth Grudge Fear]", "retrato": "", "onde": "Age em 1º (16), 2º (8). Casa mais usada: na frente em cima (7).", "tem": true, "times": 24, "no_topo": 10}"#
         let falta = #"{"nome": "Sasuke [Susano'o]", "retrato": "", "onde": "Age em 1º (4), 2º (3), 3º (1). Casa mais usada: na frente embaixo (2).", "tem": false, "times": 8, "no_topo": 6}"#
-        let trio = #"{"ninjas": ["Kakuzu [Earth Grudge Fear]", "Itachi Uchiha [Susano'o]", "Sasuke [Susano'o]"], "times": 5, "no_topo": 3, "faltam": ["Sasuke [Susano'o]"]}"#
         let ordem = #"{"quem": "Kakuzu 16, Sasuke 4, Pain - Tendo 3", "onde": "Fica na frente 22, no meio 3."}"#
-        let plano = #"{"resumo": "Comece pelo 1: é o que mais dá 1º ataque (+212) com o que já está na sua bolsa.", "objetivo": {"resumo": "Para brigar com os 10 times logo acima de você: deixe Gaara, 1º do seu time a atacar, com runas de Iniciativa nível 6, magatamas nível 7 e encantamento da cabeça nível 12.", "sobre": "Hoje → o nível que metade dos 10 times logo acima de você já tem em cada vez de atacar. É a média das 5 peças; peça vazia conta como 0.", "alvos": [{"nome": "Gaara", "imagem": "", "texto": "Foque aqui primeiro. Faltam 3 metas", "foco": true, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 3, "meta": 6}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 7}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 8, "meta": 12}, {"nome": "Refino", "imagem": "", "hoje": 9, "meta": 9}]}, {"nome": "Mei Terumi", "imagem": "", "texto": "Faltam 2 metas", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 0, "meta": 5}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 6}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 10, "meta": 10}, {"nome": "Refino", "imagem": "", "hoje": 8, "meta": 8}]}, {"nome": "Seu personagem", "imagem": "", "texto": "Falta 1 meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 5, "meta": 5}, {"nome": "Magatamas", "imagem": "", "hoje": 6, "meta": 6}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 9, "meta": 9}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 8}]}, {"nome": "Danzo Shimura", "imagem": "", "texto": "Tudo na meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 4, "meta": 4}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 5}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 7, "meta": 6}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 7}]}]}, "focos": [{"quando": "agora", "titulo": "Evolua a Ajuda Ninja", "imagem": "", "ganho": "+212", "sobre": "Gasta 146 de 150 Poções de Treino.", "passos": [{"imagem": "", "nome": "Mei Terumi", "texto": "nível 3 nó 2 → nível 4 nó 6", "ganho": "+94"}]}, {"quando": "agora", "titulo": "Suba as Runas de Iniciativa", "imagem": "", "ganho": "+75", "sobre": "Use as runas de Iniciativa que estão na bolsa.", "passos": [{"imagem": "", "nome": "Troque: cabeça de seu personagem", "texto": "nível 2 → a de nível 5 da bolsa", "ganho": "+65"}]}, {"quando": "juntar", "titulo": "Suba os Pergaminhos Secretos", "imagem": "", "ganho": "+18", "sobre": "Falta juntar 3 Elixires de Mantra.", "passos": [{"imagem": "", "nome": "Detonação", "texto": "nível 2 → nível 3", "ganho": "+18"}]}, {"quando": "outros", "titulo": "Refine os equipamentos", "imagem": "", "ganho": "", "sobre": "A peça mais fraca que cada runa sua refina.", "passos": [{"imagem": "", "nome": "armadura de Kakuzu", "texto": "nível 5 → nível 6", "ganho": ""}]}], "avisos": ["Abra a tela do Pergaminho Secreto no jogo e monte de novo."]}"#
-        let padrao = #"{"times": 50, "ninjas": [\#(usado), \#(falta), \#(usado)], "vezes": [\#(ordem), \#(ordem), \#(ordem), \#(ordem)], "trios": [\#(trio)], "principais": "Crimson Fist 13, Scarlet Blaze 6", "modelo": [\#(ninjas.joined(separator: ","))], "sobre_o_modelo": "As casas são cópia do 9º do ranking, que usa a sua classe.", "sobre": "A coluna da frente age primeiro.", "stack": [\#(ordem)], "alocar": \#(plano)}"#
-        if let padrao = try? JSONDecoder().decode(Padrao.self, from: Data(padrao.utf8)) {
-            try? png(FolhaDaComp("Padrão do ranking", padrao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-padrao.png"))
+        let plano = #"{"resumo": "Comece pelo 1: é o que mais dá 1º ataque (+212) com o que já está na sua bolsa.", "objetivo": {"resumo": "Para brigar com os 10 times logo acima de você no ranking geral: suba em Gaara, 1º do seu time a atacar, 3 níveis de runas de Iniciativa, 12 níveis de magatamas e 4 níveis de encantamento da cabeça.", "sobre": "Hoje → o nível que metade dos 10 times logo acima de você no ranking geral já tem em cada vez de atacar. São os níveis somados das 5 peças; o encantamento é só o da cabeça.", "alvos": [{"nome": "Gaara", "imagem": "", "texto": "Foque aqui primeiro. Faltam 3 metas", "foco": true, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 3, "meta": 6}, {"nome": "Magatamas", "imagem": "", "hoje": 98, "meta": 110}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 8, "meta": 12}, {"nome": "Refino", "imagem": "", "hoje": 9, "meta": 9}]}, {"nome": "Mei Terumi", "imagem": "", "texto": "Faltam 2 metas", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 0, "meta": 5}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 6}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 10, "meta": 10}, {"nome": "Refino", "imagem": "", "hoje": 8, "meta": 8}]}, {"nome": "Seu personagem", "imagem": "", "texto": "Falta 1 meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 5, "meta": 5}, {"nome": "Magatamas", "imagem": "", "hoje": 6, "meta": 6}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 9, "meta": 9}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 8}]}, {"nome": "Danzo Shimura", "imagem": "", "texto": "Tudo na meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 4, "meta": 4}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 5}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 7, "meta": 6}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 7}]}]}, "focos": [{"quando": "agora", "titulo": "Evolua a Ajuda Ninja", "imagem": "", "ganho": "+212", "sobre": "Gasta 146 de 150 Poções de Treino.", "passos": [{"imagem": "", "nome": "Mei Terumi", "texto": "nível 3 nó 2 → nível 4 nó 6", "ganho": "+94"}]}, {"quando": "agora", "titulo": "Suba as Runas de Iniciativa", "imagem": "", "ganho": "+75", "sobre": "Use as runas de Iniciativa que estão na bolsa.", "passos": [{"imagem": "", "nome": "Troque: cabeça de seu personagem", "texto": "nível 2 → a de nível 5 da bolsa", "ganho": "+65"}]}, {"quando": "juntar", "titulo": "Suba os Pergaminhos Secretos", "imagem": "", "ganho": "+18", "sobre": "Falta juntar 3 Elixires de Mantra.", "passos": [{"imagem": "", "nome": "Detonação", "texto": "nível 2 → nível 3", "ganho": "+18"}]}, {"quando": "outros", "titulo": "Refine os equipamentos", "imagem": "", "ganho": "", "sobre": "A peça mais fraca que cada runa sua refina.", "passos": [{"imagem": "", "nome": "armadura de Kakuzu", "texto": "nível 5 → nível 6", "ganho": ""}]}], "avisos": ["Abra a tela do Pergaminho Secreto no jogo e monte de novo."]}"#
+        let padrao = #"{"times": 50, "ninjas": [\#(usado), \#(falta), \#(usado)], "stack": [\#(ordem)], "alocar": \#(plano)}"#
+        let lido = try? JSONDecoder().decode(Padrao.self, from: Data(padrao.utf8))
+        if let padrao = lido {
             try? png(FolhaDaComp("Stack", padrao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-stack.png"))
         }
         let memoria = Memoria()
@@ -2263,7 +2297,7 @@ final class CompViewController: UIViewController {
             memoria.guardar(Resposta(andamento: nil, erro: nil, montagem: montagem, imagens: nil), em: "evoluir")
         }
         for arquivo in [arquivoDoPvP, "apice-chunin"] {
-            let montagem = Resposta.Montagem(titulo: "PvP", aviso: "Mais usados em 50 times do ranking: Kakuzu 24 (você tem), Sasuke 8 (falta), Pain - Tendo 7 (falta), Onoki 6 (você tem), Gaara 5 (você tem).", sugestoes: [sugestao], evolucao: nil, padrao: nil)
+            let montagem = Resposta.Montagem(titulo: "PvP", aviso: "Mesmos ninjas que o 3º do ranking, que usa o seu principal. Mais usados em 50 times do ranking: Kakuzu 24 (você tem), Sasuke 8 (falta), Pain - Tendo 7 (falta), Onoki 6 (você tem), Gaara 5 (você tem).", sugestoes: [sugestao], evolucao: nil, padrao: arquivo == arquivoDoPvP ? lido : nil)
             memoria.guardar(Resposta(andamento: nil, erro: nil, montagem: montagem, imagens: nil), em: arquivo)
         }
         let agora = Date().timeIntervalSince1970
@@ -2474,11 +2508,12 @@ private final class FolhaDaComp: UIView {
     /// Na tela a formação cabe sem rolar e os detalhes abrem com um toque; no PNG sai tudo.
     private let naTela: Bool
 
-    init(_ titulo: String, _ sugestao: CompViewController.Sugestao, imagens: [String: UIImage], naTela: Bool = false) {
+    /// No PvP, o `padrao` traz os ninjas mais usados do ranking.
+    init(_ titulo: String, _ sugestao: CompViewController.Sugestao, _ padrao: CompViewController.Padrao? = nil, imagens: [String: UIImage], naTela: Bool = false) {
         self.imagens = imagens
         self.naTela = naTela
         super.init(frame: .zero)
-        montar(titulo, ladoEsquerdo(sugestao), ladoDireito(sugestao))
+        montar(titulo, ladoEsquerdo(sugestao) + (padrao.map { [usados($0)] } ?? []), ladoDireito(sugestao))
     }
 
     init(_ titulo: String, _ evolucao: CompViewController.Evolucao, imagens: [String: UIImage], naTela: Bool = false) {
@@ -2492,15 +2527,11 @@ private final class FolhaDaComp: UIView {
         self.imagens = imagens
         self.naTela = naTela
         super.init(frame: .zero)
-        if titulo == "Stack" {
-            let plano = padrao.alocar
-            let deQuando = { (quando: CompViewController.Padrao.Plano.Foco.Quando) in plano?.focos.filter { $0.quando == quando } ?? [] }
-            montar(titulo, facaAgora(plano, deQuando(.agora)) + avisos(plano),
-                   focos("Depois, junte isto", "", deQuando(.juntar)) + focos("Também ajuda", "não dá 1º ataque", deQuando(.outros)) + [metas(padrao)],
-                   topo: plano.map(objetivo) ?? [])
-        } else {
-            montar(titulo, [modelo(padrao), ordem(padrao)], [usados(padrao), trios(padrao)])
-        }
+        let plano = padrao.alocar
+        let deQuando = { (quando: CompViewController.Padrao.Plano.Foco.Quando) in plano?.focos.filter { $0.quando == quando } ?? [] }
+        montar(titulo, facaAgora(plano, deQuando(.agora)) + avisos(plano),
+               focos("Depois, junte isto", "", deQuando(.juntar)) + focos("Também ajuda", "não dá 1º ataque", deQuando(.outros)) + [metas(padrao)],
+               topo: plano.map(objetivo) ?? [])
     }
 
     private func montar(_ titulo: String, _ aEsquerda: [UIView], _ aDireita: [UIView], topo: [UIView] = []) {
@@ -2594,24 +2625,10 @@ private final class FolhaDaComp: UIView {
         return painel("Seu personagem principal", [letra(evolucao.sobreOPrincipal, 11), legenda] + linhas)
     }
 
-    // MARK: Padrão do ranking
+    // MARK: Ninjas mais usados
 
     private func noTopo(_ quantos: Int) -> String {
         quantos == 0 ? "Nenhum entre os 10 primeiros." : quantos == 1 ? "1 entre os 10 primeiros." : "\(quantos) entre os 10 primeiros."
-    }
-
-    private func modelo(_ padrao: CompViewController.Padrao) -> UIView {
-        let sobre = letra(padrao.sobreOModelo, 11)
-        guard !padrao.modelo.isEmpty else { return painel("Formação para copiar", [sobre]) }
-        let ordem = letra("O número é a ordem de ação. A direita é a frente.", 10, cor: Cor.apagada)
-        return painel("Formação para copiar", [sobre, ordem, Tabuleiro(padrao.modelo, [], imagens)])
-    }
-
-    private func ordem(_ padrao: CompViewController.Padrao) -> UIView {
-        let linhas = padrao.vezes.enumerated().map { i, vez in
-            linha([numero(i + 1), coluna([letra(vez.quem, 11.5, peso: .bold), letra(vez.onde, 10, cor: Cor.apagada)], 1)])
-        }
-        return painel("Quem age em cada vez", [letra(padrao.sobre, 11)] + linhas)
     }
 
     // MARK: Stack
@@ -2660,7 +2677,7 @@ private final class FolhaDaComp: UIView {
         let nome = letra(nivel.nome, 11, peso: .semibold)
         nome.widthAnchor.constraint(equalToConstant: 112).isActive = true
         let valores = letra("\(nivel.hoje) → \(nivel.meta)", 12, peso: .heavy)
-        valores.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        valores.widthAnchor.constraint(equalToConstant: 72).isActive = true
         let resta = letra(falta > 0 ? (falta == 1 ? "falta 1" : "faltam \(falta)") : "✓", 11, peso: .heavy, cor: cor)
         resta.textAlignment = .right
         resta.widthAnchor.constraint(equalToConstant: 54).isActive = true
@@ -2737,21 +2754,6 @@ private final class FolhaDaComp: UIView {
             return linha([numero(i + 1), figura(ninja.retrato, 38, redonda: true), textos, times])
         }
         return painel("Ninjas mais usados", linhas)
-    }
-
-    private func trios(_ padrao: CompViewController.Padrao) -> UIView {
-        let linhas = padrao.trios.enumerated().map { i, trio -> UIView in
-            let times = letra("\(trio.times)", 14, peso: .black, cor: Cor.viva)
-            apertar(times)
-            let falta = trio.faltam.isEmpty ? "Você tem os três" : "Falta: \(resumo(trio.faltam))"
-            let textos = coluna([
-                letra(resumo(trio.ninjas), 11.5, peso: .bold),
-                letra(noTopo(trio.noTopo), 10, cor: Cor.apagada),
-                letra(falta, 10, peso: .bold, cor: trio.faltam.isEmpty ? Tinta.ciano : Cor.vermelho),
-            ], 1)
-            return linha([numero(i + 1), textos, times])
-        }
-        return painel("Trios que se repetem", linhas + [letra("Personagem principal: \(padrao.principais).", 10.5, cor: Cor.apagada)])
     }
 
     private func hoje(_ evolucao: CompViewController.Evolucao) -> UIView {

@@ -119,10 +119,40 @@ fn trios_do(ranking: &[TimeDoRanking]) -> Contagem<Vec<u32>> {
     Contagem::nova(ranking.iter().filter(|time| time.ninjas.len() == TAMANHO_DO_TIME - 1).map(|time| (trio(time), time.peso())))
 }
 
-/// Os que o jogador já pode montar, na mesma ordem: a aba PvP parte deles.
-pub(super) fn trios_dele(ranking: &[TimeDoRanking], ninjas: &[Ninja]) -> Vec<Tres> {
+/// Os que o jogador já pode montar, de onde a aba PvP parte: primeiro os dos times com o principal dele, do mais bem
+/// colocado ao último; depois os de qualquer principal, do que mais conta ao que menos conta.
+pub(super) fn trios_dele(ranking: &[TimeDoRanking], ninjas: &[Ninja]) -> [Vec<Tres>; 2] {
     let tem = |id: &u32| ninjas.iter().any(|ninja| ninja.id == *id);
-    trios_do(ranking).0.into_iter().filter_map(|(ids, _)| Tres::try_from(ids).ok()).filter(|ids| ids.iter().all(tem)).collect()
+    let pode = |ids: Vec<u32>| Tres::try_from(ids).ok().filter(|ids| ids.iter().all(tem));
+    let classe = ninjas.iter().find_map(|ninja| principal(ninja.id));
+    let mut iguais: Vec<&TimeDoRanking> = ranking.iter().filter(|time| time.principal.is_some_and(|(outra, _)| Some(outra) == classe)).collect();
+    // Quem veio só do ranking geral está sem posição, e fica por último.
+    iguais.sort_by_key(|time| (time.posicao == 0, time.posicao));
+    let mut do_principal: Vec<Tres> = Vec::new();
+    for ids in iguais.into_iter().filter_map(|time| pode(trio(time))) {
+        if !do_principal.contains(&ids) {
+            do_principal.push(ids);
+        }
+    }
+    [do_principal, trios_do(ranking).0.into_iter().filter_map(|(ids, _)| pode(ids)).collect()]
+}
+
+/// De quem a comp do PvP saiu; vazio se não é a de nenhum time do ranking.
+pub(super) fn de_quem(ranking: &[TimeDoRanking], [do_principal, todos]: &[Vec<Tres>; 2], time: Tres, classe: Option<u32>) -> String {
+    let igual = do_principal.contains(&time);
+    if !igual && !todos.contains(&time) {
+        return String::new();
+    }
+    let dele = |outro: &&TimeDoRanking| trio(outro) == time && (!igual || outro.principal.map(|(outra, _)| outra) == classe);
+    let posicao = ranking.iter().filter(dele).map(|outro| outro.posicao).filter(|posicao| *posicao > 0).min();
+    let quem = posicao.map_or_else(|| "um time do ranking".to_owned(), |posicao| format!("o {posicao}º do ranking"));
+    if igual {
+        format!("Mesmos ninjas que {quem}, que usa o seu principal.")
+    } else if do_principal.is_empty() {
+        format!("Você não tem os três ninjas de nenhum time do ranking com o seu principal. Estes são os que {quem} usa, com outro.")
+    } else {
+        format!("Os times com o seu principal perderam demais nas suas lutas. Estes são os ninjas que {quem} usa, com outro.")
+    }
 }
 
 /// Interpola entre os vizinhos; `valores` em ordem e não vazio.

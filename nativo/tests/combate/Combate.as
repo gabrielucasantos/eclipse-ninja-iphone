@@ -12,6 +12,7 @@ package com.tencent.morefun.naruto.plugin.battle.data {
     public class BattleData {
         public static var singleton:BattleData = new BattleData();
         public var fightType:int = 5;
+        public var curRound:int = 1;
         public var isReplay:Boolean;
         public var isSharedReplaying:Boolean;
     }
@@ -49,6 +50,7 @@ package com.tencent.morefun.naruto.plugin.battle.view {
             botao.gastar();
         }
         public function rodada():void { for each (var botao:SkillButtonView in skillBtns) botao.voltar(); }
+        public function ferir():void { for each (var ninja:Object in uiData.theirs[0].ninjas) ninja.hp = 25; }
         public function ligarOAutomatico():void { autoFightBtn.selected = true; }
         public function acabar():void { fightOverView = new Sprite(); }
     }
@@ -144,6 +146,8 @@ package {
 
         public static function usadas(_:int):String { return BattleView.usadas.join(" "); }
         public static function rodada(_:int):String { tela.rodada(); return ""; }
+        // A rodada seguinte, com os inimigos feridos.
+        public static function virar(_:int):String { tela.ferir(); BattleData.singleton.curRound++; return ""; }
         public static function marcados(_:int):String { return FightManagerCenter.ninjaMgr.escolhas.join(" "); }
         public static function marcar(pos:int):String { FightManagerCenter.ninjaMgr.escolher(pos); return ""; }
         public static function calar(_:int):String { BattleView.mudo = true; return ""; }

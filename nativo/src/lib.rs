@@ -523,8 +523,7 @@ pub extern "C" fn en_envios() -> u64 {
 
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
 /// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking, 7 a raposa e 8 Stack; a patente, de 0 Genin a 5 Sábio, só
-/// conta no Ápice. Pedir outra
-/// abandona a conta da anterior.
+/// conta no Ápice. Pede tudo de novo ao servidor. Pedir outra abandona a conta da anterior.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_montar_comp(aba: i32, patente: i32) {
     let aba = comp::Aba::nova(aba);
@@ -555,7 +554,7 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
         ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count(),
         ranking.as_ref().map(Vec::len),
-        ranking.iter().flatten().filter(|time| time.perto && !time.pecas.is_empty()).count(),
+        ranking.iter().flatten().filter(|time| time.no_geral > 0 && !time.pecas.is_empty()).count(),
         bolsa.as_ref().map(|bolsa| (bolsa.itens.len(), bolsa.cartas.len())),
         recursos.ajuda.len(),
         recursos.pergaminhos.len(),

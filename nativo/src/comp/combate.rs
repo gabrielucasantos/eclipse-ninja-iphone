@@ -3,7 +3,9 @@
 //! Só aperta as teclas que o jogo já oferece para isso (Q, W, E e R), uma por vez, e só quando o botão está livre.
 //! Antes marca no jogo o inimigo que mais segura a comp do outro lado, e fica nele até cair. O alvo vai junto com cada
 //! esotérica; o ataque padrão não o recebe, e continua com o jogo.
+//! O valor de cada esotérica vem das fichas, corrigido pelo que ela rendeu nas lutas dele: veja `aprendizado.rs`.
 
+use super::aprendizado::{Aprendizado, Rodada};
 use super::*;
 use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, PhysicalKey};
 use ruffle_core::{Player, PlayerEvent};
@@ -126,9 +128,17 @@ struct Cena {
     botoes: Vec<Botao>,
     meus: Vec<Corpo>,
     deles: Vec<Corpo>,
+    /// Por quanto multiplicar o valor de cada esotérica, pelo que já se aprendeu.
+    fatores: HashMap<u32, f64>,
 }
 
 impl Cena {
+    /// Quantas vidas inteiras o jogador tem a mais que o inimigo.
+    fn vantagem(&self) -> f64 {
+        let vidas = |corpos: &[Corpo]| corpos.iter().filter(|corpo| !corpo.invocado).map(|corpo| corpo.vida).sum::<f64>();
+        vidas(&self.meus) - vidas(&self.deles)
+    }
+
     /// Se o primeiro a agir é do jogador. Nada se o jogo não disse a iniciativa ou se empatou.
     fn comeco(&self) -> Option<bool> {
         let maior = |corpos: &[Corpo]| corpos.iter().map(|corpo| corpo.iniciativa).collect::<Option<Vec<_>>>()?.into_iter().reduce(f64::max);
@@ -199,7 +209,7 @@ impl Cena {
         if self.deles.is_empty() {
             return None;
         }
-        let vales: Vec<f64> = self.botoes.iter().map(|botao| self.vale(botao, golpes) - UM_CHAKRA * f64::from(botao.chakra)).collect();
+        let vales: Vec<f64> = self.botoes.iter().map(|botao| self.fatores.get(&botao.habilidade).unwrap_or(&1.0) * self.vale(botao, golpes) - UM_CHAKRA * f64::from(botao.chakra)).collect();
         let serve = |i: usize| vales[i] > 0.0 && !evitar(self.botoes[i].habilidade);
         let agora = |i: usize| serve(i) && self.botoes[i].livre;
         let depois = |i: usize| serve(i) && (self.botoes[i].livre || self.botoes[i].falta_chakra);
@@ -237,6 +247,8 @@ struct Luta {
     terminou: bool,
     /// O automático do jogo está ligado.
     automatico: bool,
+    /// O número da rodada, se o jogo diz.
+    rodada: Option<i32>,
 }
 
 /// A luta do jogador, se há uma: assistir não é lutar. Nada se o jogo mudou e ela não pode mais ser lida.
@@ -253,7 +265,9 @@ fn ver_a_luta(player: &mut Player) -> Option<Option<Luta>> {
     }
     let tela = player.read_list_on_stage(LUTA, "", &["#autoFightBtn.selected"])?;
     let resultado = player.read_list_on_stage(LUTA, "#fightOverView", &[])?;
-    Some(Some(Luta { tipo: numero(&dados, 0)? as i32, terminou: !resultado.is_empty(), automatico: sim(&tela, 0) }))
+    let rodada = player.read_list(DADOS, "singleton", &["curRound"]).and_then(|lido| numero(&lido, 0)).filter(|rodada| *rodada > 0.0);
+    let rodada = rodada.map(|rodada| rodada as i32);
+    Some(Some(Luta { rodada, tipo: numero(&dados, 0)? as i32, terminou: !resultado.is_empty(), automatico: sim(&tela, 0) }))
 }
 
 /// A luta que está na tela.
@@ -269,6 +283,23 @@ struct Andamento {
     ultima: Option<(u32, Instant)>,
     /// Quantas vezes cada uma foi apertada sem resposta.
     sem_resposta: HashMap<u32, u32>,
+    /// Quando começou, em segundos desde 1970.
+    quando: u64,
+    fatores: HashMap<u32, f64>,
+    /// A rodada de agora: o número, a vantagem no começo dela e o que foi usado, com o valor das fichas.
+    rodada: Option<(i32, f64, Vec<(u32, f64)>)>,
+}
+
+impl Andamento {
+    /// Ao mudar a rodada, o que a anterior usou e quanto a vantagem mudou nela. Nada se pulou alguma. A que acaba com
+    /// a luta fica de fora: quem cai com pouca vida esconde quanto o golpe valia.
+    fn virou(&mut self, numero: i32, vantagem: f64) -> Option<(Vec<(u32, f64)>, f64)> {
+        if self.rodada.as_ref().is_some_and(|rodada| rodada.0 == numero) {
+            return None;
+        }
+        let (anterior, antes, usadas) = self.rodada.replace((numero, vantagem, Vec::new()))?;
+        (anterior + 1 == numero).then(|| (usadas, vantagem - antes))
+    }
 }
 
 #[derive(Default)]
@@ -276,6 +307,7 @@ pub struct Combate {
     pub ligado: bool,
     /// Chegam da rede, depois de ligar.
     pub golpes: Arc<OnceLock<Golpes>>,
+    pub aprendizado: Aprendizado,
     luta: Option<Andamento>,
     falhas: u32,
     aviso: Option<String>,
@@ -300,10 +332,12 @@ impl Combate {
             self.luta = None;
             return;
         };
-        if self.luta.is_none() {
-            tracing::warn!("Autocombate: luta do tipo {}", luta.tipo);
-        }
-        let andamento = self.luta.get_or_insert_default();
+        let contra_jogador = registro::contra_jogador(luta.tipo);
+        let andamento = self.luta.get_or_insert_with(|| {
+            let fatores = self.aprendizado.fatores(contra_jogador);
+            tracing::warn!("Autocombate: luta do tipo {}, com {} rodadas aprendidas: {fatores:.2?}", luta.tipo, self.aprendizado.quantas(contra_jogador));
+            Andamento { quando: registro::agora(), fatores, ..Andamento::default() }
+        });
         // Com o automático do jogo ligado, quem escolhe é o servidor.
         if luta.automatico {
             if !std::mem::replace(&mut andamento.avisou, true) {
@@ -312,11 +346,17 @@ impl Combate {
             return;
         }
         let Some(golpes) = self.golpes.get() else { return };
-        let Some(cena) = ler_cena(player) else { return self.falhou() };
+        let Some(mut cena) = ler_cena(player) else { return self.falhou() };
         self.falhas = 0;
+        cena.fatores.clone_from(&andamento.fatores);
         // As unidades ainda não entraram.
         if cena.meus.is_empty() || cena.deles.is_empty() {
             return;
+        }
+        if let Some(numero) = luta.rodada
+            && let Some((usadas, vidas)) = andamento.virou(numero, cena.vantagem())
+        {
+            self.aprendizado.anotar(Rodada { luta: andamento.quando, contra_jogador, usadas, ganho: UMA_VIDA * vidas });
         }
         let desde = *andamento.desde.get_or_insert(agora);
         let sabe = cena.meus.iter().chain(&cena.deles).all(|corpo| corpo.iniciativa.is_some());
@@ -324,7 +364,11 @@ impl Combate {
             let comeco = cena.comeco().map(|meu| if meu { "seu time bate primeiro." } else { "o inimigo bate primeiro: controle e escudo valem mais." });
             tracing::warn!("Autocombate: {} {:?} contra {:?}", comeco.unwrap_or("não dá para saber quem bate primeiro."), cena.meus, cena.deles);
             // Sem saber, não há o que dizer ao jogador.
-            self.aviso = comeco.map(|comeco| format!("Autocombate: {comeco}"));
+            let aprendeu = match self.aprendizado.quantas(contra_jogador) {
+                0 => String::new(),
+                rodadas => format!(" Já aprendeu com {rodadas} rodadas."),
+            };
+            self.aviso = comeco.map(|comeco| format!("Autocombate: {comeco}{aprendeu}"));
         }
         // Um inimigo que o jogador marcou na mão vale mais que a conta, até cair.
         let marcado = cena.deles.iter().find(|corpo| corpo.marcado).map(|corpo| corpo.pos);
@@ -345,6 +389,9 @@ impl Combate {
             }
             if pendente {
                 *andamento.sem_resposta.entry(habilidade).or_default() += 1;
+                if let Some((.., usadas)) = &mut andamento.rodada {
+                    usadas.retain(|(outra, _)| *outra != habilidade);
+                }
             } else {
                 andamento.sem_resposta.remove(&habilidade);
             }
@@ -355,6 +402,9 @@ impl Combate {
         let nome = golpes.esotericas.get(&botao.habilidade).map_or("desconhecida", |esoterica| &esoterica.nome);
         tracing::warn!("Autocombate: {nome} ({}), {} de {} de chakra", botao.habilidade, botao.chakra, cena.chakra);
         andamento.ultima = Some((botao.habilidade, agora));
+        if let Some((.., usadas)) = &mut andamento.rodada {
+            usadas.push((botao.habilidade, cena.vale(botao, golpes)));
+        }
         apertar(player, botao.tecla);
     }
 
@@ -413,7 +463,7 @@ fn ler_cena(player: &mut Player) -> Option<Cena> {
             chakra: campo(botao, 11) as i32,
         }
     });
-    Some(Cena { chakra: campo(eu, 0) as i32, no_maximo: campo(eu, 1) as i32, botoes: botoes.collect(), meus, deles })
+    Some(Cena { chakra: campo(eu, 0) as i32, no_maximo: campo(eu, 1) as i32, botoes: botoes.collect(), meus, deles, fatores: HashMap::new() })
 }
 
 #[cfg(test)]
@@ -448,7 +498,7 @@ mod tests {
         let botoes = botoes.iter().enumerate().map(|(tecla, &(habilidade, custo))| {
             Botao { tecla, livre: custo <= chakra, falta_chakra: custo > chakra, travado: false, habilidade, dono: 1, chakra: custo }
         });
-        Cena { chakra, no_maximo: 100, botoes: botoes.collect(), meus: corpos(1, [10.0; 4]), deles: corpos(101, [5.0; 4]) }
+        Cena { chakra, no_maximo: 100, botoes: botoes.collect(), meus: corpos(1, [10.0; 4]), deles: corpos(101, [5.0; 4]), fatores: HashMap::new() }
     }
 
     fn escolhe(cena: &Cena) -> Option<u32> {
@@ -477,6 +527,11 @@ mod tests {
         let mut um = cena(40, &[(1, 20), (3, 60)]);
         um.deles.truncate(1);
         assert_eq!(escolhe(&um), Some(1));
+        // A que as lutas mostraram render bem mais passa na frente; a cura sem ninguém ferido continua sem valer.
+        let mut sabe = cena(20, &[(1, 20), (2, 20), (4, 20)]);
+        assert_eq!(escolhe(&sabe), Some(2));
+        sabe.fatores = [(1, 2.0), (2, 0.5), (4, 2.0)].into();
+        assert_eq!(escolhe(&sabe), Some(1));
     }
 
     #[test]
@@ -537,6 +592,13 @@ mod tests {
         assert_eq!(chamar(&mut player, "usadas(0)"), "2 1");
         assert_eq!(chamar(&mut player, "marcados(0)"), "102");
         assert_eq!(modo.aviso().as_deref(), Some("Autocombate: seu time bate primeiro."));
+        // Na rodada seguinte aprende com a que passou: cada um dos quatro inimigos perdeu metade da vida.
+        assert_eq!(modo.aprendizado.quantas(false), 0);
+        chamar(&mut player, "virar(0)");
+        passar(&mut modo, &mut player, 1);
+        assert_eq!(modo.aprendizado.quantas(false), 1);
+        let ultima = modo.aprendizado.ultima().unwrap();
+        assert_eq!((ultima.usadas.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ultima.ganho), (vec![2, 1], 8.0));
         chamar(&mut player, "vencer(0)");
         chamar(&mut player, "rodada(0)");
         passar(&mut modo, &mut player, 5);

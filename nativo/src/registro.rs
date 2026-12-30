@@ -38,6 +38,10 @@ const PATENTES: usize = 6;
 /// `RANK_BATTLE` e `FAIR_PK`, a Ranked Battle. O servidor também manda o Ápice com um dos tipos do PvP: `do_apice` separa.
 const DO_APICE: i32 = 67;
 const DO_PVP: [i32; 4] = [10, 11, 15, 71];
+/// Se é uma luta contra outro jogador, e não contra monstros.
+pub fn contra_jogador(tipo: i32) -> bool {
+    tipo == DO_APICE || DO_PVP.contains(&tipo)
+}
 /// O campo das lutas de PvP: os menores são as patentes do Ápice. A build 28 separava em dois modos, acima deste.
 pub const PVP: usize = PATENTES;
 /// De quantas lutas é o placar recente, e quantos times o histórico mostra.
@@ -254,7 +258,7 @@ fn ver(player: &mut Player) -> Option<Vista> {
     let [Some(tipo), repete, repete_outro] = dados[..] else { return None };
     let sim = |valor: Option<f64>| valor.is_some_and(|valor| valor > 0.0);
     let tipo = tipo as i32;
-    if !(tipo == DO_APICE || DO_PVP.contains(&tipo)) || sim(repete) || sim(repete_outro) {
+    if !contra_jogador(tipo) || sim(repete) || sim(repete_outro) {
         return None;
     }
     let situacao = numeros(player.read_list(APLICACAO, SITUACAO, &["startTime", "isWatch", "isWin"]));
@@ -373,7 +377,7 @@ impl Anotador {
     }
 }
 
-fn agora() -> u64 {
+pub fn agora() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |passou| passou.as_secs())
 }
 
