@@ -2,9 +2,10 @@
 //! abrir as telas dele. São só consultas, uma de cada vez.
 
 use crate::aplicar::PAGINA_DO_APICE;
+use crate::comp::alocar::{Assistente, Recursos};
 use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, Ninja, TimeDoRanking, principal};
 use crate::jogo::{
-    BOLSA, DADOS_DA_AJUDA, DADOS_DO_NINJA, LISTA_DAS_TATICAS, LISTA_DOS_NINJAS, MODELO_DAS_TATICAS, MODELO_DOS_NINJAS,
+    BOLSA, DADOS_DA_AJUDA, DADOS_DO_NINJA, DADOS_DOS_NOS, LISTA_DAS_TATICAS, LISTA_DOS_NINJAS, MODELO_DAS_TATICAS, MODELO_DOS_NINJAS,
     MODELO_DOS_TALENTOS, NINJAS_DO_JOGADOR, ajudas_liberadas,
 };
 use ruffle_core::{Argument, HeldObject, Player};
@@ -58,7 +59,7 @@ enum Passo {
     /// Os do Teste do Ápice, que tem uma página só dele.
     TalentosDoApice,
     Ajuda,
-    /// Os pacotes e os fragmentos, para a aba Evoluir.
+    /// Os pacotes, os fragmentos e os materiais, para as abas Evoluir e Stack.
     Bolsa,
     PluginDoRanking,
     Ranking,
@@ -92,6 +93,8 @@ pub struct Pedidos {
     nivel: Option<u32>,
     pub detalhes: HashMap<u32, Dados>,
     pub ajudas: Option<Vec<(u32, u32)>>,
+    /// Os mesmos, com os nós de atributos.
+    pub nos: Option<Vec<Assistente>>,
     times: Vec<TimeDoRanking>,
     pub apice: Option<Vec<(Ninja, u32)>>,
     /// Se tudo o que é da conta do jogador respondeu.
@@ -120,6 +123,7 @@ impl Pedidos {
             nivel: None,
             detalhes: HashMap::new(),
             ajudas: None,
+            nos: None,
             times: Vec::new(),
             apice: None,
             completo: da_conta,
@@ -134,7 +138,7 @@ impl Pedidos {
         }
         let texto = match self.atual.as_ref().map(|atual| &atual.passo).or(self.fila.front()) {
             Some(passo) if passo.do_ranking() => "Vendo os times do ranking…",
-            Some(Passo::Bolsa) => "Vendo os pacotes da sua bolsa…",
+            Some(Passo::Bolsa) => "Vendo a sua bolsa…",
             Some(Passo::Apice) => "Vendo os ninjas do Teste do Ápice…",
             Some(Passo::Taticas | Passo::Talentos | Passo::TalentosDoApice | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
             _ => "Pedindo seus ninjas ao jogo…",
@@ -291,6 +295,7 @@ impl Pedidos {
             Passo::Ajuda => {
                 let lista = ler("rsp.ninjaList", &DADOS_DA_AJUDA);
                 self.ajudas = (!lista.is_empty()).then(|| ajudas_liberadas(&lista));
+                self.nos = self.ajudas.as_ref().map(|_| Recursos::da_ajuda(&ler("rsp.ninjaList", &DADOS_DOS_NOS)));
             }
             Passo::Ranking => {
                 let lista = ler("model.list", &["order", "key.uin", "key.roleId", "key.svrId", "level"]);

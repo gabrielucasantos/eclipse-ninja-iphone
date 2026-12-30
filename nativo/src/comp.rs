@@ -29,6 +29,7 @@ const RAIO: u32 = 4;
 const TERRA: u32 = 5;
 const AGUA: u32 = 6;
 
+pub mod alocar;
 mod apice;
 pub mod combate;
 mod duelo;
@@ -428,6 +429,8 @@ pub struct Fichas {
     origens: HashMap<u32, evoluir::Origem>,
     /// Só na aba Evoluir, e só se os arquivos vieram.
     pub pacotes: Option<pacotes::Catalogo>,
+    /// Só na aba Stack, e só se os arquivos vieram.
+    pub custos: Option<alocar::Tabelas>,
 }
 
 type Linha = HashMap<String, Vec<String>>;
@@ -797,6 +800,9 @@ struct Aumento {
     ataque: (f64, f64),
     ninjutsu: (f64, f64),
     vida: (f64, f64),
+    /// Estes dois só aparecem na tela: as lutas simuladas não contam.
+    defesa: (f64, f64),
+    resistencia: (f64, f64),
 }
 
 /// O que cada casa soma do nível 1 ao 12, igual em todas as táticas: elas só mudam as casas e os atributos.
@@ -805,7 +811,7 @@ const VIDA_DA_TATICA: [f64; 12] = [80.0, 280.0, 500.0, 750.0, 1020.0, 1320.0, 18
 
 impl Aumento {
     fn texto(&self) -> String {
-        let partes = [("ataque", self.ataque), ("ninjutsu", self.ninjutsu), ("vida", self.vida)].into_iter().flat_map(|(nome, (pontos, porcentagem))| {
+        let partes = [("ataque", self.ataque), ("ninjutsu", self.ninjutsu), ("vida", self.vida), ("defesa", self.defesa), ("resistência", self.resistencia)].into_iter().flat_map(|(nome, (pontos, porcentagem))| {
             let pontos = (pontos > 0.0).then(|| format!("+{pontos} {nome}"));
             pontos.into_iter().chain((porcentagem > 0.0).then(|| format!("+{porcentagem}% {nome}")))
         });
@@ -818,7 +824,9 @@ impl Tatica {
     pub fn do_jogo(nome: String, dados: &[Vec<f64>]) -> Option<Self> {
         const VIDA: f64 = 1.0;
         const ATAQUE: f64 = 2.0;
+        const DEFESA: f64 = 3.0;
         const NINJUTSU: f64 = 4.0;
+        const RESISTENCIA: f64 = 5.0;
         let [nivel, tipos, pontos, porcentagens] = dados else {
             return None;
         };
@@ -832,6 +840,8 @@ impl Tatica {
                 VIDA => aumento.vida = (pontos[i], porcentagens[i]),
                 ATAQUE => aumento.ataque = (pontos[i], porcentagens[i]),
                 NINJUTSU => aumento.ninjutsu = (pontos[i], porcentagens[i]),
+                DEFESA => aumento.defesa = (pontos[i], porcentagens[i]),
+                RESISTENCIA => aumento.resistencia = (pontos[i], porcentagens[i]),
                 _ => {}
             }
             aumento
@@ -852,6 +862,9 @@ impl Tatica {
             ataque: trocar(casa.ataque, PONTOS_DA_TATICA[i]),
             ninjutsu: trocar(casa.ninjutsu, PONTOS_DA_TATICA[i]),
             vida: trocar(casa.vida, VIDA_DA_TATICA[i]),
+            // As lutas não contam estes, e quem mostra as casas usa a tática como ela é.
+            defesa: casa.defesa,
+            resistencia: casa.resistencia,
         });
         Self { nome: self.nome.clone(), nivel, casas }
     }
@@ -925,8 +938,10 @@ pub struct Conta {
     /// Os números da ajuda ninja liberados e o nível de cada um.
     pub ajudas: Option<Vec<(u32, u32)>>,
     pub ranking: Option<Vec<TimeDoRanking>>,
-    /// Só é pedida para a aba Evoluir.
+    /// Só é pedida para as abas Evoluir e Stack.
     pub bolsa: Option<pacotes::Bolsa>,
+    /// Só usados na aba Stack.
+    pub recursos: alocar::Recursos,
     /// Os ninjas que o Teste do Ápice empresta e o preço de cada um em fichas.
     pub apice: Option<Vec<(Ninja, u32)>>,
     /// A patente escolhida no Teste do Ápice, de 0 (Genin) a 5 (Sábio).
@@ -2281,7 +2296,14 @@ pub fn montar(
         return padrao::montar(fichas, &conta);
     }
     if aba == Aba::Stack {
-        return padrao::montar(fichas, &conta).map(|montagem| Montagem { titulo: "Stack", ..montagem });
+        // Onde gastar não depende do ranking.
+        let sem_ranking = |motivo| Montagem { titulo: "Stack", aviso: Some(motivo), sugestoes: Vec::new(), evolucao: None, padrao: Some(padrao::Padrao::default()) };
+        let mut montagem = padrao::montar(fichas, &conta).unwrap_or_else(sem_ranking);
+        montagem.titulo = "Stack";
+        if let Some(padrao) = &mut montagem.padrao {
+            padrao.alocar = alocar::montar(fichas, &conta);
+        }
+        return Ok(montagem);
     }
     let registro = conta.registro.clone();
     let trios = padrao::trios_dele(conta.ranking.as_deref().unwrap_or_default(), &conta.ninjas);
@@ -2315,7 +2337,7 @@ fn preparar<'a>(
 ) -> Result<(Busca<'a>, Option<String>), String> {
     // Na aba Evoluir são várias buscas, e bastam mais curtas.
     let (voltas, aba) = if aba == Aba::Evoluir { (1, Aba::Pvp) } else { (PARTIDAS, aba) };
-    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, apice: _, patente: _, registro: _, em_luta } = conta;
+    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, recursos: _, apice: _, patente: _, registro: _, em_luta } = conta;
     let tente = if em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
     let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
     let ninjas = &ninjas[..];
@@ -3316,13 +3338,14 @@ mod tests {
     #[test]
     fn le_so_as_taticas_aprendidas() {
         let mut tipos = vec![1.0; 9];
-        (tipos[4], tipos[8]) = (2.0, 4.0);
+        (tipos[4], tipos[6], tipos[7], tipos[8]) = (2.0, 3.0, 5.0, 4.0);
         let dados = |nivel| [vec![nivel], tipos.clone(), vec![30.0; 9], vec![5.0; 9]];
         assert_eq!(Tatica::do_jogo("A".into(), &dados(0.0)), None);
         let tatica = Tatica::do_jogo("A".into(), &dados(1.0)).unwrap();
         assert_eq!(tatica.casas[4], Aumento { ataque: (30.0, 5.0), ..Aumento::default() });
         assert_eq!(tatica.casas[8], Aumento { ninjutsu: (30.0, 5.0), ..Aumento::default() });
         assert_eq!(tatica.casas[0], Aumento { vida: (30.0, 5.0), ..Aumento::default() });
+        assert_eq!([6, 7].map(|casa: usize| tatica.casas[casa].texto()), ["+30 defesa +5% defesa", "+30 resistência +5% resistência"]);
         let no_oito = tatica.no_nivel(8);
         assert_eq!((no_oito.casas[4].ataque, no_oito.casas[0].vida, no_oito.casas[0].ataque), ((1270.0, 5.0), (2540.0, 5.0), (0.0, 0.0)));
         assert_eq!(Tatica::do_jogo("A".into(), &[vec![1.0], vec![], vec![], vec![]]), None);

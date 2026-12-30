@@ -3,6 +3,7 @@
 use crate::aplicar::{Aplicar, PAGINA_DO_APICE};
 use crate::arquivos::{ORIGEM, Publicacao};
 use crate::registro::Anotador;
+use crate::comp::alocar::Recursos;
 use crate::comp::combate::Combate;
 use crate::comp::pacotes::Bolsa;
 use crate::comp::{Aba, Conta, Ninja, Talentos, Tatica, TimeDoRanking, principal};
@@ -337,6 +338,9 @@ pub struct Jogo {
     ajudas_vistas: Instant,
     /// Um por conta, para as próximas partidas.
     arquivo_das_ajudas: PathBuf,
+    /// Os níveis da ajuda ninja e dos pergaminhos, para a aba Stack; vão para o arquivo quando mudam.
+    recursos: Recursos,
+    arquivo_dos_recursos: PathBuf,
     /// O que a melhor comp está pedindo ao servidor.
     pedidos: Option<Pedidos>,
     /// Os ninjas que vieram sem atributos na lista do jogo, pelo número de cada um na conta, e quando vieram.
@@ -579,6 +583,11 @@ const TELAS_DA_AJUDA: [(&str, &str); 2] = [
     ("com.tencent.morefun.naruto.plugin.ninjaAid.view::NinjiaAidView", "#aidContent.#_data.#ninjaList"),
 ];
 pub const DADOS_DA_AJUDA: [&str; 3] = ["ninjaId", "unlockFlag", "skillInfo.lvl"];
+/// Da mesma lista, os nós de atributos.
+pub const DADOS_DOS_NOS: [&str; 5] = ["ninjaId", "unlockFlag", "propInfo.lvl", "propInfo.lvlUpCost", "propInfo.nodeList.lightenFlag"];
+/// O jogo só guarda os pergaminhos secretos na tela deles.
+const TELA_DOS_PERGAMINHOS: &str = "com.tencent.morefun.naruto.plugin.secretRoll.views::SecretRollMainView";
+const DADOS_DOS_PERGAMINHOS: [&str; 5] = ["id", "lvl", "unlock", "fragmentList.id", "fragmentList.lvl"];
 const INTERVALO_DA_AJUDA: Duration = Duration::from_secs(2);
 /// Por quanto tempo vale o que o app pediu ao servidor sobre o jogador, e sobre o ranking.
 const VALIDADE_DOS_PEDIDOS: Duration = Duration::from_secs(5 * 60);
@@ -643,6 +652,8 @@ impl Jogo {
         let teclado = Rc::new(Teclado::default());
         let conexao = Arc::new(Conexao::default());
         let arquivo_das_ajudas = publicacao.armazem.ao_lado(&format!("ajuda-ninja-{}.json", sessao.apelido()));
+        let arquivo_dos_recursos = publicacao.armazem.ao_lado(&format!("recursos-{}.json", sessao.apelido()));
+        let recursos = std::fs::read(&arquivo_dos_recursos).ok().and_then(|lido| serde_json::from_slice(&lido).ok()).unwrap_or_default();
         let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("times-do-ranking-3-{}.json", sessao.apelido()));
         let anotador = Anotador::novo(publicacao.armazem.ao_lado(&format!("lutas-{}.json", sessao.apelido())));
         let mixer = AudioMixer::new(2, crate::AMOSTRAS_POR_SEGUNDO);
@@ -694,7 +705,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate: Combate::default() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, recursos, arquivo_dos_recursos, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate: Combate::default() }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador, para esta aba. Vazio antes de entrar no mundo.
@@ -729,13 +740,13 @@ impl Jogo {
         self.anotador.esquecer_as_passadas(&mut player);
         drop(player);
         let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
-        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), bolsa, apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }
+        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking_guardado(), bolsa, recursos: self.recursos.clone(), apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }
     }
 
     /// Começa a pedir ao servidor o que falta para a melhor comp. Continua em `andar_pedidos`.
     pub fn pedir(&mut self, aba: Aba) {
         let vale = self.pedidos_em.is_some_and(|quando| quando.elapsed() < VALIDADE_DOS_PEDIDOS);
-        self.pedidos = Some(Pedidos::novo(!vale, aba == Aba::Evoluir, aba.com_ranking() && self.ranking_guardado().is_none(), aba == Aba::Apice));
+        self.pedidos = Some(Pedidos::novo(!vale, matches!(aba, Aba::Evoluir | Aba::Stack), aba.com_ranking() && self.ranking_guardado().is_none(), aba == Aba::Apice));
     }
 
     /// Nada quando os pedidos acabaram; antes, o que está fazendo. No meio de uma luta não pede nada.
@@ -750,6 +761,9 @@ impl Jogo {
         self.detalhes.extend(std::mem::take(&mut pedidos.detalhes));
         if let Some(ajudas) = pedidos.ajudas.take() {
             self.trocar_ajudas(ajudas);
+        }
+        if let Some(ajuda) = pedidos.nos.take() {
+            self.trocar_recursos(Recursos { ajuda, ..self.recursos.clone() });
         }
         self.apice = pedidos.apice.take().or(self.apice.take());
         if pedidos.completo {
@@ -775,11 +789,28 @@ impl Jogo {
         let mut player = self.player.lock().unwrap();
         let mut telas = TELAS_DA_AJUDA.iter();
         let lista = telas.find_map(|(classe, lista)| {
-            player.read_list_on_stage(classe, lista, &DADOS_DA_AJUDA).filter(|lista| !lista.is_empty())
+            let nos = player.read_list_on_stage(classe, lista, &DADOS_DOS_NOS);
+            Some((player.read_list_on_stage(classe, lista, &DADOS_DA_AJUDA).filter(|lista| !lista.is_empty())?, nos))
         });
+        let pergaminhos = player.read_list_on_stage(TELA_DOS_PERGAMINHOS, "#reelDatas", &DADOS_DOS_PERGAMINHOS);
         drop(player);
-        if let Some(lista) = lista {
+        let pergaminhos = pergaminhos.map(|lista| Recursos::dos_pergaminhos(&lista)).filter(|lista| !lista.is_empty());
+        let nos = lista.as_ref().and_then(|(_, nos)| nos.as_ref()).map(|nos| Recursos::da_ajuda(nos));
+        self.trocar_recursos(Recursos {
+            ajuda: nos.unwrap_or_else(|| self.recursos.ajuda.clone()),
+            pergaminhos: pergaminhos.unwrap_or_else(|| self.recursos.pergaminhos.clone()),
+        });
+        if let Some((lista, _)) = lista {
             self.trocar_ajudas(ajudas_liberadas(&lista));
+        }
+    }
+
+    fn trocar_recursos(&mut self, recursos: Recursos) {
+        if self.recursos != recursos {
+            if let Err(e) = std::fs::write(&self.arquivo_dos_recursos, serde_json::json!(recursos).to_string()) {
+                tracing::error!("Não guardou os níveis da ajuda e dos pergaminhos: {e}");
+            }
+            self.recursos = recursos;
         }
     }
 

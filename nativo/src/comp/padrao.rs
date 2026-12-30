@@ -11,7 +11,7 @@ const MELHORES: u32 = 10;
 /// Com menos times que isto, não há meta.
 const AMOSTRA: usize = 10;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Padrao {
     pub times: usize,
     /// Dos que mais contam aos que menos contam; o time de cima do ranking conta mais.
@@ -27,6 +27,8 @@ pub struct Padrao {
     pub sobre: String,
     /// As metas de atributos que saem dos times do ranking, e onde o jogador está. Vazio com poucos times.
     pub stack: Vec<Vez>,
+    /// Só na aba Stack: onde gastar os materiais.
+    pub alocar: Vec<Vez>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -331,6 +333,7 @@ pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Result<Montagem, String>
         sobre_o_modelo,
         sobre,
         stack: stack(&vistos, &meu),
+        alocar: Vec::new(),
     };
     let pesos = if topo > 0 { " Os 10 primeiros contam 3 vezes, até o 25º contam 2, e o resto 1." } else { "" };
     let aviso = format!("{} times do ranking.{pesos} Ser muito usado não prova que é o melhor: também conta ser fácil de conseguir.", ranking.len());

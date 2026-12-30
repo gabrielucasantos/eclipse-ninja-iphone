@@ -522,7 +522,7 @@ pub extern "C" fn en_envios() -> u64 {
 }
 
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
-/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking e 7 a raposa; a patente, de 0 Genin a 5 Sábio, só
+/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking, 7 a raposa e 8 Stack; a patente, de 0 Genin a 5 Sábio, só
 /// conta no Ápice. Pedir outra
 /// abandona a conta da anterior.
 #[unsafe(no_mangle)]
@@ -546,16 +546,18 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
         return;
     };
     let conta = comp::Conta { patente, ..conta };
-    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, apice: _, patente: _, registro: _, em_luta } = &conta;
+    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, recursos, apice: _, patente: _, registro: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
-        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; bolsa: {:?}; em luta: {em_luta}",
+        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; em luta: {em_luta}",
         ninjas.len(),
         formacao.len(),
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
         ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count(),
         ranking.as_ref().map(Vec::len),
-        bolsa.as_ref().map(|bolsa| (bolsa.itens.len(), bolsa.cartas.len()))
+        bolsa.as_ref().map(|bolsa| (bolsa.itens.len(), bolsa.cartas.len())),
+        recursos.ajuda.len(),
+        recursos.pergaminhos.len()
     );
     app.rede.spawn(async move {
         let resultado = async {
@@ -572,6 +574,12 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
                     da_bolsa.extend(publicacao.atender(caminho, 0).await.ok().flatten());
                 }
             }
+            let mut dos_custos = Vec::new();
+            if aba == comp::Aba::Stack {
+                for caminho in comp::alocar::ARQUIVOS {
+                    dos_custos.extend(publicacao.atender(caminho, 0).await.ok().flatten());
+                }
+            }
             // A conta demora: fora das threads da rede.
             let conta = tokio::task::spawn_blocking(move || {
                 let mut fichas = comp::Fichas::ler(std::array::from_fn(|i| arquivos[i].as_slice()))?;
@@ -583,6 +591,10 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
                 if let [cartas, itens, premios, vem] = &da_bolsa[..] {
                     let catalogo = comp::pacotes::Catalogo::ler([cartas, itens, premios, vem]);
                     fichas.pacotes = catalogo.inspect_err(|e| tracing::warn!("Comp: sem os pacotes: {e}")).ok();
+                }
+                if let [ajuda, pergaminhos, folhas] = &dos_custos[..] {
+                    let custos = comp::alocar::Tabelas::ler([ajuda, pergaminhos, folhas]);
+                    fichas.custos = custos.inspect_err(|e| tracing::warn!("Comp: sem os custos: {e}")).ok();
                 }
                 let desistiu = || app.comp.lock().unwrap().0 != pedido;
                 comp::montar(&fichas, conta, aba, &desistiu)

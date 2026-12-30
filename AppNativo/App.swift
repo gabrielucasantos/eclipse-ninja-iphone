@@ -1834,9 +1834,11 @@ final class CompViewController: UIViewController {
         let sobreOModelo, sobre: String
         /// As metas de atributos do ranking; vazio com poucos times.
         let stack: [Vez]
+        /// Onde gastar os materiais; só vem na aba Stack.
+        let alocar: [Vez]
 
         enum CodingKeys: String, CodingKey {
-            case times, ninjas, vezes, trios, principais, modelo, sobre, stack
+            case times, ninjas, vezes, trios, principais, modelo, sobre, stack, alocar
             case sobreOModelo = "sobre_o_modelo"
         }
     }
@@ -2212,7 +2214,7 @@ final class CompViewController: UIViewController {
         let falta = #"{"nome": "Sasuke [Susano'o]", "retrato": "", "onde": "Age em 1º (4), 2º (3), 3º (1). Casa mais usada: na frente embaixo (2).", "tem": false, "times": 8, "no_topo": 6}"#
         let trio = #"{"ninjas": ["Kakuzu [Earth Grudge Fear]", "Itachi Uchiha [Susano'o]", "Sasuke [Susano'o]"], "times": 5, "no_topo": 3, "faltam": ["Sasuke [Susano'o]"]}"#
         let ordem = #"{"quem": "Kakuzu 16, Sasuke 4, Pain - Tendo 3", "onde": "Fica na frente 22, no meio 3."}"#
-        let padrao = #"{"times": 50, "ninjas": [\#(usado), \#(falta), \#(usado)], "vezes": [\#(ordem), \#(ordem), \#(ordem), \#(ordem)], "trios": [\#(trio)], "principais": "Crimson Fist 13, Scarlet Blaze 6", "modelo": [\#(ninjas.joined(separator: ","))], "sobre_o_modelo": "As casas são cópia do 9º do ranking, que usa a sua classe.", "sobre": "A coluna da frente age primeiro.", "stack": [\#(ordem)]}"#
+        let padrao = #"{"times": 50, "ninjas": [\#(usado), \#(falta), \#(usado)], "vezes": [\#(ordem), \#(ordem), \#(ordem), \#(ordem)], "trios": [\#(trio)], "principais": "Crimson Fist 13, Scarlet Blaze 6", "modelo": [\#(ninjas.joined(separator: ","))], "sobre_o_modelo": "As casas são cópia do 9º do ranking, que usa a sua classe.", "sobre": "A coluna da frente age primeiro.", "stack": [\#(ordem)], "alocar": []}"#
         if let padrao = try? JSONDecoder().decode(Padrao.self, from: Data(padrao.utf8)) {
             try? png(FolhaDaComp("Padrão do ranking", padrao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-padrao.png"))
         }
@@ -2453,7 +2455,7 @@ private final class FolhaDaComp: UIView {
         self.naTela = naTela
         super.init(frame: .zero)
         if titulo == "Stack" {
-            montar(titulo, [metas(padrao)], [ordem(padrao)])
+            montar(titulo, [ondeGastar(padrao)], [metas(padrao)])
         } else {
             montar(titulo, [modelo(padrao), ordem(padrao)], [usados(padrao), trios(padrao)])
         }
@@ -2568,6 +2570,11 @@ private final class FolhaDaComp: UIView {
             linha([numero(i + 1), coluna([letra(vez.quem, 11.5, peso: .bold), letra(vez.onde, 10, cor: Cor.apagada)], 1)])
         }
         return painel("Quem age em cada vez", [letra(padrao.sobre, 11)] + linhas)
+    }
+
+    private func ondeGastar(_ padrao: CompViewController.Padrao) -> UIView {
+        let linhas = padrao.alocar.map { coluna([letra($0.quem, 11.5, peso: .bold), letra($0.onde, 10, cor: Cor.apagada)], 1) }
+        return painel("Onde gastar para ter mais 1º ataque", linhas)
     }
 
     private func metas(_ padrao: CompViewController.Padrao) -> UIView {
