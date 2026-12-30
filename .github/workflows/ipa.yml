@@ -93,7 +93,8 @@ jobs:
           cargo test --locked --release --no-fail-fast --test envios --test em_voo --test temporarias --test paradas -- --nocapture 2>&1 | tee ../metal.txt
   ipa:
     needs: motor
-    runs-on: macos-latest
+    # Intel: os ARM às vezes não têm máquina livre, e o GitHub cancela depois de 15 minutos na fila.
+    runs-on: macos-26-intel
     timeout-minutes: 20
     env:
       LIGAR: >-
@@ -133,8 +134,10 @@ jobs:
           name: EclipseNinja
           path: EclipseNinja.ipa
           if-no-files-found: error
+      # O motor do simulador é ARM: em um Mac Intel ela não roda.
       - name: Prova no simulador
         id: prova
+        if: runner.arch == 'ARM64'
         continue-on-error: true
         timeout-minutes: 10
         run: |
