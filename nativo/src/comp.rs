@@ -902,6 +902,11 @@ pub struct TimeDoRanking {
     /// O que o servidor mandou de cada ninja do jogador, até dos que estão fora do time.
     #[serde(default)]
     pub fichas: Vec<Ninja>,
+    /// Se é um dos que estão logo acima do jogador, e o que o time dele usa. Só estes trazem as peças.
+    #[serde(default)]
+    pub perto: bool,
+    #[serde(default)]
+    pub pecas: Vec<alocar::extras::Peca>,
 }
 
 impl TimeDoRanking {
@@ -2301,7 +2306,7 @@ pub fn montar(
         let mut montagem = padrao::montar(fichas, &conta).unwrap_or_else(sem_ranking);
         montagem.titulo = "Stack";
         if let Some(padrao) = &mut montagem.padrao {
-            padrao.alocar = alocar::montar(fichas, &conta);
+            padrao.alocar = Some(alocar::montar(fichas, &conta));
         }
         return Ok(montagem);
     }

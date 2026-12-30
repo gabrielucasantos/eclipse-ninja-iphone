@@ -1824,6 +1824,33 @@ final class CompViewController: UIViewController {
             }
         }
         struct Vez: Decodable { let quem, onde: String }
+        struct Plano: Decodable {
+            struct Objetivo: Decodable {
+                struct Alvo: Decodable {
+                    struct Nivel: Decodable {
+                        let nome, imagem: String
+                        let hoje, meta: Int
+                    }
+                    let nome, imagem, texto: String
+                    /// Onde começar; só um.
+                    let foco: Bool
+                    let metas: [Nivel]
+                }
+                let resumo, sobre: String
+                let alvos: [Alvo]
+            }
+            struct Foco: Decodable {
+                struct Etapa: Decodable { let imagem, nome, texto, ganho: String }
+                enum Quando: String, Decodable { case agora, juntar, outros }
+                let quando: Quando
+                let titulo, imagem, ganho, sobre: String
+                let passos: [Etapa]
+            }
+            let resumo: String
+            let objetivo: Objetivo?
+            let focos: [Foco]
+            let avisos: [String]
+        }
         struct Trio: Decodable {
             let ninjas, faltam: [String]
             let times, noTopo: Int
@@ -1843,8 +1870,8 @@ final class CompViewController: UIViewController {
         let sobreOModelo, sobre: String
         /// As metas de atributos do ranking; vazio com poucos times.
         let stack: [Vez]
-        /// Onde gastar os materiais; só vem na aba Stack.
-        let alocar: [Vez]
+        /// O objetivo e onde gastar os materiais; só vem na aba Stack.
+        let alocar: Plano?
 
         enum CodingKeys: String, CodingKey {
             case times, ninjas, vezes, trios, principais, modelo, sobre, stack, alocar
@@ -1885,7 +1912,7 @@ final class CompViewController: UIViewController {
         Opcao(nome: "Evoluir", arquivo: "evoluir", simbolo: "arrow.up.circle.fill", sobre: "O que buscar", aba: 4),
         Opcao(nome: "Teste do Ápice", arquivo: "apice", simbolo: "crown.fill", sobre: "Um time por patente", aba: 5),
         Opcao(nome: "Evento Kurama", arquivo: "raposa", simbolo: "pawprint.fill", sobre: "Raposa de Nove Caudas", aba: 7),
-        Opcao(nome: "Stack", arquivo: "stack", simbolo: "square.stack.3d.up.fill", sobre: "Metas de atributos", aba: 8),
+        Opcao(nome: "Stack", arquivo: "stack", simbolo: "square.stack.3d.up.fill", sobre: "O que focar primeiro", aba: 8),
     ]
     /// As patentes do Teste do Ápice, na ordem que `en_montar_comp` espera. Só a tocada é montada.
     private static let patentes = [("Genin", 14), ("Chunin", 17), ("Jonin", 20), ("Kage", 23), ("Super Kage", 26), ("Sábio", 30)].map {
@@ -2223,9 +2250,11 @@ final class CompViewController: UIViewController {
         let falta = #"{"nome": "Sasuke [Susano'o]", "retrato": "", "onde": "Age em 1º (4), 2º (3), 3º (1). Casa mais usada: na frente embaixo (2).", "tem": false, "times": 8, "no_topo": 6}"#
         let trio = #"{"ninjas": ["Kakuzu [Earth Grudge Fear]", "Itachi Uchiha [Susano'o]", "Sasuke [Susano'o]"], "times": 5, "no_topo": 3, "faltam": ["Sasuke [Susano'o]"]}"#
         let ordem = #"{"quem": "Kakuzu 16, Sasuke 4, Pain - Tendo 3", "onde": "Fica na frente 22, no meio 3."}"#
-        let padrao = #"{"times": 50, "ninjas": [\#(usado), \#(falta), \#(usado)], "vezes": [\#(ordem), \#(ordem), \#(ordem), \#(ordem)], "trios": [\#(trio)], "principais": "Crimson Fist 13, Scarlet Blaze 6", "modelo": [\#(ninjas.joined(separator: ","))], "sobre_o_modelo": "As casas são cópia do 9º do ranking, que usa a sua classe.", "sobre": "A coluna da frente age primeiro.", "stack": [\#(ordem)], "alocar": []}"#
+        let plano = #"{"resumo": "Comece pelo 1: é o que mais dá 1º ataque (+212) com o que já está na sua bolsa.", "objetivo": {"resumo": "Para brigar com os 10 times logo acima de você: deixe Gaara, 1º do seu time a atacar, com runas de Iniciativa nível 6, magatamas nível 7 e encantamento da cabeça nível 12.", "sobre": "Hoje → o nível que metade dos 10 times logo acima de você já tem em cada vez de atacar. É a média das 5 peças; peça vazia conta como 0.", "alvos": [{"nome": "Gaara", "imagem": "", "texto": "Foque aqui primeiro. Faltam 3 metas", "foco": true, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 3, "meta": 6}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 7}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 8, "meta": 12}, {"nome": "Refino", "imagem": "", "hoje": 9, "meta": 9}]}, {"nome": "Mei Terumi", "imagem": "", "texto": "Faltam 2 metas", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 0, "meta": 5}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 6}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 10, "meta": 10}, {"nome": "Refino", "imagem": "", "hoje": 8, "meta": 8}]}, {"nome": "Seu personagem", "imagem": "", "texto": "Falta 1 meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 5, "meta": 5}, {"nome": "Magatamas", "imagem": "", "hoje": 6, "meta": 6}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 9, "meta": 9}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 8}]}, {"nome": "Danzo Shimura", "imagem": "", "texto": "Tudo na meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 4, "meta": 4}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 5}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 7, "meta": 6}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 7}]}]}, "focos": [{"quando": "agora", "titulo": "Evolua a Ajuda Ninja", "imagem": "", "ganho": "+212", "sobre": "Gasta 146 de 150 Poções de Treino.", "passos": [{"imagem": "", "nome": "Mei Terumi", "texto": "nível 3 nó 2 → nível 4 nó 6", "ganho": "+94"}]}, {"quando": "agora", "titulo": "Suba as Runas de Iniciativa", "imagem": "", "ganho": "+75", "sobre": "Use as runas de Iniciativa que estão na bolsa.", "passos": [{"imagem": "", "nome": "Troque: cabeça de seu personagem", "texto": "nível 2 → a de nível 5 da bolsa", "ganho": "+65"}]}, {"quando": "juntar", "titulo": "Suba os Pergaminhos Secretos", "imagem": "", "ganho": "+18", "sobre": "Falta juntar 3 Elixires de Mantra.", "passos": [{"imagem": "", "nome": "Detonação", "texto": "nível 2 → nível 3", "ganho": "+18"}]}, {"quando": "outros", "titulo": "Refine os equipamentos", "imagem": "", "ganho": "", "sobre": "A peça mais fraca que cada runa sua refina.", "passos": [{"imagem": "", "nome": "armadura de Kakuzu", "texto": "nível 5 → nível 6", "ganho": ""}]}], "avisos": ["Abra a tela do Pergaminho Secreto no jogo e monte de novo."]}"#
+        let padrao = #"{"times": 50, "ninjas": [\#(usado), \#(falta), \#(usado)], "vezes": [\#(ordem), \#(ordem), \#(ordem), \#(ordem)], "trios": [\#(trio)], "principais": "Crimson Fist 13, Scarlet Blaze 6", "modelo": [\#(ninjas.joined(separator: ","))], "sobre_o_modelo": "As casas são cópia do 9º do ranking, que usa a sua classe.", "sobre": "A coluna da frente age primeiro.", "stack": [\#(ordem)], "alocar": \#(plano)}"#
         if let padrao = try? JSONDecoder().decode(Padrao.self, from: Data(padrao.utf8)) {
             try? png(FolhaDaComp("Padrão do ranking", padrao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-padrao.png"))
+            try? png(FolhaDaComp("Stack", padrao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-stack.png"))
         }
         let memoria = Memoria()
         UserDefaults.standard.set("Chunin", forKey: "patente")
@@ -2464,19 +2493,23 @@ private final class FolhaDaComp: UIView {
         self.naTela = naTela
         super.init(frame: .zero)
         if titulo == "Stack" {
-            montar(titulo, [ondeGastar(padrao)], [metas(padrao)])
+            let plano = padrao.alocar
+            let deQuando = { (quando: CompViewController.Padrao.Plano.Foco.Quando) in plano?.focos.filter { $0.quando == quando } ?? [] }
+            montar(titulo, facaAgora(plano, deQuando(.agora)) + avisos(plano),
+                   focos("Depois, junte isto", "", deQuando(.juntar)) + focos("Também ajuda", "não dá 1º ataque", deQuando(.outros)) + [metas(padrao)],
+                   topo: plano.map(objetivo) ?? [])
         } else {
             montar(titulo, [modelo(padrao), ordem(padrao)], [usados(padrao), trios(padrao)])
         }
     }
 
-    private func montar(_ titulo: String, _ aEsquerda: [UIView], _ aDireita: [UIView]) {
+    private func montar(_ titulo: String, _ aEsquerda: [UIView], _ aDireita: [UIView], topo: [UIView] = []) {
         let esquerda = coluna(aEsquerda, 8)
         let direita = coluna(aDireita, 8)
         let lados = UIStackView(arrangedSubviews: [esquerda, direita])
         lados.spacing = 10
         lados.alignment = .top
-        let tudo = coluna(naTela ? [lados] : [cabecalho(titulo), lados], 10)
+        let tudo = coluna((naTela ? [] : [cabecalho(titulo)]) + topo + [lados], 10)
         tudo.translatesAutoresizingMaskIntoConstraints = false
         addSubview(tudo)
         NSLayoutConstraint.activate([
@@ -2581,9 +2614,109 @@ private final class FolhaDaComp: UIView {
         return painel("Quem age em cada vez", [letra(padrao.sobre, 11)] + linhas)
     }
 
-    private func ondeGastar(_ padrao: CompViewController.Padrao) -> UIView {
-        let linhas = padrao.alocar.map { coluna([letra($0.quem, 11.5, peso: .bold), letra($0.onde, 10, cor: Cor.apagada)], 1) }
-        return painel("Onde gastar para ter mais 1º ataque", linhas)
+    // MARK: Stack
+
+    private func secao(_ titulo: String, _ sobre: String) -> UIView {
+        let nome = letra(titulo, 15, peso: .bold)
+        apertar(nome)
+        return linha([nome, letra(sobre, 10.5, cor: Cor.apagada)])
+    }
+
+    private func destacar(_ cartao: UIView) -> UIView {
+        cartao.layer.borderWidth = 2
+        cartao.layer.borderColor = Cor.viva.cgColor
+        return cartao
+    }
+
+    /// A frase do que fazer e, dois por linha, os quatro na ordem de ataque.
+    private func objetivo(_ plano: CompViewController.Padrao.Plano) -> [UIView] {
+        let frase = coluna([letra(plano.objetivo?.resumo ?? plano.resumo, 14, peso: .semibold)], 0)
+        frase.isLayoutMarginsRelativeArrangement = true
+        frase.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14)
+        frase.backgroundColor = Cor.vinho.withAlphaComponent(0.75)
+        frase.layer.cornerRadius = 14
+        frase.layer.borderWidth = 1
+        frase.layer.borderColor = Cor.viva.withAlphaComponent(0.6).cgColor
+        guard let objetivo = plano.objetivo else { return [frase] }
+        let cartoes = objetivo.alvos.enumerated().map { i, alvo in cartao(alvo, i + 1) }
+        let pares = stride(from: 0, to: cartoes.count, by: 2).map { i -> UIView in
+            let par = UIStackView(arrangedSubviews: Array(cartoes[i..<min(i + 2, cartoes.count)]))
+            par.spacing = 10
+            par.distribution = .fillEqually
+            return par
+        }
+        return [frase, secao("Seu objetivo", objetivo.sobre)] + pares
+    }
+
+    private func cartao(_ alvo: CompViewController.Padrao.Plano.Objetivo.Alvo, _ vez: Int) -> UIView {
+        let textos = coluna([letra(alvo.nome, 13, peso: .bold), letra(alvo.texto, 10.5, cor: Cor.apagada)], 1)
+        let cartao = painel(linha([numero(vez, "º"), figura(alvo.imagem, 40, redonda: true), textos]), alvo.metas.map(nivel))
+        return alvo.foco ? destacar(cartao) : cartao
+    }
+
+    private func nivel(_ nivel: CompViewController.Padrao.Plano.Objetivo.Alvo.Nivel) -> UIView {
+        let falta = nivel.meta - nivel.hoje
+        let cor = falta > 0 ? Cor.viva : Tinta.ciano
+        let nome = letra(nivel.nome, 11, peso: .semibold)
+        nome.widthAnchor.constraint(equalToConstant: 112).isActive = true
+        let valores = letra("\(nivel.hoje) → \(nivel.meta)", 12, peso: .heavy)
+        valores.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        let resta = letra(falta > 0 ? (falta == 1 ? "falta 1" : "faltam \(falta)") : "✓", 11, peso: .heavy, cor: cor)
+        resta.textAlignment = .right
+        resta.widthAnchor.constraint(equalToConstant: 54).isActive = true
+        let trilho = UIView()
+        trilho.backgroundColor = Cor.campo
+        trilho.layer.cornerRadius = 3
+        trilho.clipsToBounds = true
+        let cheio = UIView()
+        cheio.backgroundColor = cor
+        cheio.translatesAutoresizingMaskIntoConstraints = false
+        trilho.addSubview(cheio)
+        let parte = falta > 0 ? max(0.01, CGFloat(nivel.hoje) / CGFloat(nivel.meta)) : 1
+        NSLayoutConstraint.activate([
+            trilho.heightAnchor.constraint(equalToConstant: 6),
+            cheio.topAnchor.constraint(equalTo: trilho.topAnchor),
+            cheio.bottomAnchor.constraint(equalTo: trilho.bottomAnchor),
+            cheio.leadingAnchor.constraint(equalTo: trilho.leadingAnchor),
+            cheio.widthAnchor.constraint(equalTo: trilho.widthAnchor, multiplier: parte),
+        ])
+        return linha([figura(nivel.imagem, 24, redonda: false), nome, valores, trilho, resta])
+    }
+
+    /// Numerados: o primeiro é por onde começar.
+    private func facaAgora(_ plano: CompViewController.Padrao.Plano?, _ agora: [CompViewController.Padrao.Plano.Foco]) -> [UIView] {
+        // Sem o objetivo, esta frase já está no topo.
+        var frase: [UIView] = []
+        if let plano, plano.objetivo != nil { frase.append(letra(plano.resumo, 11)) }
+        guard !agora.isEmpty else { return frase }
+        let cartoes = agora.enumerated().map { i, foco -> UIView in
+            let pronto = cartao(foco, i + 1)
+            return i == 0 ? destacar(pronto) : pronto
+        }
+        return [secao("Faça agora", "o número é o 1º ataque que ganha")] + frase + cartoes
+    }
+
+    private func focos(_ titulo: String, _ sobre: String, _ quais: [CompViewController.Padrao.Plano.Foco]) -> [UIView] {
+        quais.isEmpty ? [] : [secao(titulo, sobre)] + quais.map { cartao($0, nil) }
+    }
+
+    private func cartao(_ foco: CompViewController.Padrao.Plano.Foco, _ posicao: Int?) -> UIView {
+        let ganho = letra(foco.ganho, 19, peso: .black, cor: Cor.viva)
+        apertar(ganho)
+        let textos = coluna([letra(foco.titulo, 13, peso: .bold), letra(foco.sobre, 10.5, cor: Cor.apagada)], 1)
+        let topo = linha((posicao.map { [numero($0)] } ?? []) + [figura(foco.imagem, 42, redonda: false), textos, ganho])
+        let passos = foco.passos.map { passo -> UIView in
+            let ganho = letra(passo.ganho, 12, peso: .heavy, cor: Tinta.ciano)
+            apertar(ganho)
+            let textos = coluna([letra(passo.nome, 11.5, peso: .semibold), letra(passo.texto, 10, cor: Cor.apagada)], 1)
+            return linha([figura(passo.imagem, 30, redonda: true), textos, ganho])
+        }
+        return painel(topo, passos)
+    }
+
+    private func avisos(_ plano: CompViewController.Padrao.Plano?) -> [UIView] {
+        guard let avisos = plano?.avisos, !avisos.isEmpty else { return [] }
+        return [painel("O que faltou ver", avisos.map { letra("• " + $0, 10.5, cor: Cor.apagada) })]
     }
 
     private func metas(_ padrao: CompViewController.Padrao) -> UIView {
@@ -2935,8 +3068,8 @@ private final class FolhaDaComp: UIView {
         return imagem
     }
 
-    private func numero(_ valor: Int) -> UIView {
-        let bola = letra("\(valor)", 10.5, peso: .heavy)
+    private func numero(_ valor: Int, _ depois: String = "") -> UIView {
+        let bola = letra("\(valor)\(depois)", 10.5, peso: .heavy)
         bola.textAlignment = .center
         bola.backgroundColor = Cor.vinho
         bola.layer.cornerRadius = 9.5

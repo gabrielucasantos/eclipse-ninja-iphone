@@ -1,10 +1,10 @@
 //! Onde gastar os materiais para ganhar 1º ataque: a Ajuda Ninja, o Pergaminho Secreto e os `extras`. Os custos e os ganhos vêm das
 //! tabelas do jogo; o que o jogador já tem, do que o jogo mostrou. Só aconselha: não gasta nada.
 
-use super::padrao::Vez;
 use super::*;
 
 pub mod extras;
+mod objetivo;
 
 /// Os nós da Ajuda Ninja, os pergaminhos e as folhas deles, na ordem que `Tabelas::ler` espera.
 pub const ARQUIVOS: [&str; 3] =
@@ -13,9 +13,8 @@ pub const ARQUIVOS: [&str; 3] =
 /// O número na bolsa e o nome de cada material, na ordem de `Passo::custo`.
 const MATERIAIS: [(u32, &str); 3] =
     [(10_190_675, "Poções de Treino"), (10_190_903, "Páginas do Pergaminho"), (10_190_904, "Elixires de Mantra")];
-/// Quantas linhas mostrar de cada sistema do que já dá para fazer, e do que falta juntar.
-const LINHAS: usize = 6;
-const PROXIMOS: usize = 2;
+/// Quantos passos mostrar em cada cartão.
+const PASSOS: usize = 3;
 
 /// Os pergaminhos na ordem de prioridade do jogador, que desempata os que rendem igual: o nome no arquivo do jogo e em
 /// português.
@@ -62,6 +61,59 @@ const ESTUDO: [(&str, &str); 40] = [
     ("Shadow Barrage", "Golpes Consecutivos"),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quando {
+    Agora,
+    Juntar,
+    /// Não dá 1º ataque.
+    Outros,
+}
+
+/// Um cartão da tela: o que fazer com um sistema.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Foco {
+    pub quando: Quando,
+    pub titulo: String,
+    pub imagem: String,
+    pub ganho: String,
+    pub sobre: String,
+    pub passos: Vec<Etapa>,
+    /// O maior vem primeiro.
+    #[serde(skip)]
+    peso: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Etapa {
+    pub imagem: String,
+    pub nome: String,
+    pub texto: String,
+    pub ganho: String,
+}
+
+/// O que focar, do mais importante ao menos, e o que o app não conseguiu ver.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Plano {
+    pub resumo: String,
+    /// Nada se o ranking ou o time do jogador não vieram com as peças.
+    pub objetivo: Option<objetivo::Objetivo>,
+    pub focos: Vec<Foco>,
+    pub avisos: Vec<String>,
+}
+
+impl Plano {
+    pub fn imagens(&self) -> impl Iterator<Item = &str> {
+        let dos_focos = self.focos.iter().flat_map(|foco| std::iter::once(&*foco.imagem).chain(foco.passos.iter().map(|passo| &*passo.imagem)));
+        self.objetivo.iter().flat_map(objetivo::Objetivo::imagens).chain(dos_focos)
+    }
+}
+
+/// O desenho de um item da bolsa. A poção usa o de outro número.
+fn desenho(item: u32) -> String {
+    format!("assets/bag/item/{}.png", if item == 10_190_675 { 10_840_089 } else { item })
+}
+
 /// Até onde o jogador já foi em cada sistema.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,6 +124,8 @@ pub struct Recursos {
     pub pecas: Vec<extras::Peca>,
     /// As joias e runas da bolsa: o número, a exp e quantas.
     pub joias: Vec<(u32, u32, u32)>,
+    /// Quem está na formação normal e em que casa.
+    pub casas: Vec<(u32, usize)>,
 }
 
 /// Um ninja liberado da Ajuda Ninja.
@@ -181,7 +235,7 @@ impl Tabelas {
             Passo { custo: [no.custo, 0, 0], moedas: 0, ganho, ate: format!("nível {} nó {}", no.nivel, no.no) }
         });
         let nome = fichas.ninjas.get(ninja).map_or("Ninja sem nome", |ficha| ficha.nome.trim());
-        Some(Caminho { sistema: "Ajuda Ninja", nome: nome.to_owned(), de: format!("nível {} nó {}", dele.nivel, dele.abertos), passos: passos.collect() })
+        Some(Caminho { imagem: retrato(*ninja), nome: nome.to_owned(), de: format!("nível {} nó {}", dele.nivel, dele.abertos), passos: passos.collect() })
     }
 
     /// Para o pergaminho subir, todas as folhas dele precisam estar no nível seguinte.
@@ -206,18 +260,18 @@ impl Tabelas {
             passos.push(passo);
         }
         let nome = ESTUDO.iter().find(|(ingles, _)| ingles == nome).map_or(&**nome, |(_, nosso)| nosso);
-        Some(Caminho { sistema: "Pergaminho", nome: nome.to_owned(), de: format!("nível {}", dele.nivel), passos })
+        Some(Caminho { imagem: format!("assets/secretroll/{}.png", dele.id), nome: nome.to_owned(), de: format!("nível {}", dele.nivel), passos })
     }
 
-    fn caminhos(&self, recursos: &Recursos, fichas: &Fichas) -> Vec<Caminho> {
+    /// Os pergaminhos do jogador, na ordem do estudo.
+    fn dos_pergaminhos(&self, recursos: &Recursos) -> Vec<Caminho> {
         let prioridade = |dele: &&Pergaminho| {
             let nome = self.pergaminhos.get(&dele.id).map_or("", |(nome, _)| nome);
             ESTUDO.iter().position(|(ingles, _)| *ingles == nome).unwrap_or(ESTUDO.len())
         };
         let mut pergaminhos: Vec<_> = recursos.pergaminhos.iter().collect();
         pergaminhos.sort_by_key(prioridade);
-        let da_ajuda = recursos.ajuda.iter().filter_map(|dele| self.da_ajuda(dele, fichas));
-        da_ajuda.chain(pergaminhos.into_iter().filter_map(|dele| self.do_pergaminho(dele))).collect()
+        pergaminhos.into_iter().filter_map(|dele| self.do_pergaminho(dele)).collect()
     }
 }
 
@@ -244,7 +298,7 @@ impl Passo {
 }
 
 struct Caminho {
-    sistema: &'static str,
+    imagem: String,
     nome: String,
     de: String,
     passos: Vec<Passo>,
@@ -300,26 +354,58 @@ fn alocar(caminhos: &[Caminho], tem: [u32; 3]) -> Alocado {
     (agora, depois.into_iter().map(|(_, i, _, passo)| (i, passo)).collect(), resta)
 }
 
-fn quantos(custo: [u32; 3], nomes: &[&str; 3]) -> String {
-    let partes = nomes.iter().zip(custo).filter(|(_, quantos)| *quantos > 0).map(|(nome, quantos)| format!("{quantos} {nome}"));
-    partes.collect::<Vec<_>>().join(", ")
+/// Os `quantos` passos que mais rendem.
+fn etapas(caminhos: &[Caminho], trechos: &[Trecho], atributo: &str, quantos: usize) -> Vec<Etapa> {
+    let etapa = |(qual, passo): &Trecho| {
+        let caminho = &caminhos[*qual];
+        Etapa { imagem: caminho.imagem.clone(), nome: caminho.nome.clone(), texto: format!("{} → {}", caminho.de, passo.ate), ganho: format!("+{}{atributo}", passo.ganho) }
+    };
+    let mut trechos: Vec<_> = trechos.iter().collect();
+    trechos.sort_by_key(|(_, passo)| std::cmp::Reverse(passo.ganho));
+    trechos.into_iter().take(quantos).map(etapa).collect()
 }
 
-/// As linhas de um sistema: no máximo `limites` do que já dá para fazer e do que falta juntar.
-fn escrever(linhas: &mut Vec<Vez>, sistema: &str, caminhos: &[Caminho], (agora, depois, sobra): &Alocado, nomes: &[&str; 3], atributo: &str, limites: (usize, usize)) {
-    for (i, (qual, passo)) in agora.iter().take(limites.0).enumerate() {
-        let moedas = if passo.moedas > 0 { format!(" e {} moedas", passo.moedas) } else { String::new() };
-        let onde = format!("Do {} ao {}: +{} de {atributo}. Gasta {}{moedas}.", caminhos[*qual].de, passo.ate, passo.ganho, quantos(passo.custo, nomes));
-        linhas.push(Vez { quem: format!("{}. {sistema}: {}", i + 1, caminhos[*qual].nome), onde });
+/// Os cartões de um sistema: o que já dá para fazer e o próximo a juntar. Cada um gasta materiais só dele.
+fn focos(plano: &mut Plano, titulo: &str, caminhos: &[Caminho], tem: [u32; 3], materiais: &[(u32, &str)]) {
+    let (agora, depois, sobra) = alocar(caminhos, tem);
+    let nomes = |valores: [u32; 3], texto: &dyn Fn(usize, u32, &str) -> String| {
+        let partes = materiais.iter().zip(valores).enumerate().filter(|(_, (_, valor))| *valor > 0);
+        partes.map(|(i, ((_, nome), valor))| texto(i, valor, nome)).collect::<Vec<_>>().join(", ")
+    };
+    // O desenho é o do material que mais pesa.
+    let imagem = |valores: [u32; 3]| desenho((0..materiais.len()).max_by_key(|i| (valores[*i], std::cmp::Reverse(*i))).map_or(0, |i| materiais[i].0));
+    if !agora.is_empty() {
+        let mut total = Passo::default();
+        agora.iter().for_each(|(_, passo)| total.somar(passo));
+        let moedas = if total.moedas > 0 { format!(" e {} moedas", total.moedas) } else { String::new() };
+        let mais = if agora.len() > PASSOS { format!(" Aqui estão os {PASSOS} melhores de {}; faça e monte de novo.", agora.len()) } else { String::new() };
+        plano.focos.push(Foco {
+            quando: Quando::Agora,
+            titulo: titulo.into(),
+            imagem: imagem(total.custo),
+            ganho: format!("+{}", total.ganho),
+            sobre: format!("Gasta {}{moedas}.{mais}", nomes(total.custo, &|i, gasta, nome| format!("{gasta} de {} {nome}", tem[i]))),
+            passos: etapas(caminhos, &agora, "", PASSOS),
+            peso: f64::from(total.ganho),
+        });
     }
-    let resto: Vec<u32> = agora.iter().skip(limites.0).map(|(_, passo)| passo.ganho).collect();
-    if !resto.is_empty() {
-        linhas.push(Vez { quem: format!("{sistema}: e mais {}", resto.len()), onde: format!("+{} de {atributo}. Gaste os de cima e monte de novo para ver.", resto.iter().sum::<u32>()) });
+    if let Some((_, passo)) = depois.first() {
+        let falta = passo.falta(sobra);
+        plano.focos.push(Foco {
+            quando: Quando::Juntar,
+            titulo: titulo.into(),
+            imagem: imagem(falta),
+            ganho: format!("+{}", passo.ganho),
+            sobre: format!("Falta juntar {}.", nomes(falta, &|_, falta, nome| format!("{falta} {nome}"))),
+            passos: etapas(caminhos, &depois[..1], "", 1),
+            peso: -quanto_falta(passo.custo, falta),
+        });
     }
-    for (qual, passo) in depois.iter().take(limites.1) {
-        let onde = format!("Até o {}: +{} de {atributo}. Falta juntar {}.", passo.ate, passo.ganho, quantos(passo.falta(*sobra), nomes));
-        linhas.push(Vez { quem: format!("Depois, {sistema}: {}", caminhos[*qual].nome), onde });
-    }
+}
+
+/// De 0, já tem tudo, a 1, não tem nada: o que está mais perto de completar vem primeiro.
+fn quanto_falta(custo: [u32; 3], falta: [u32; 3]) -> f64 {
+    (0..3).map(|i| f64::from(falta[i]) / f64::from(custo[i].max(1))).fold(0.0, f64::max)
 }
 
 fn na_bolsa(conta: &Conta, id: u32) -> u32 {
@@ -327,45 +413,47 @@ fn na_bolsa(conta: &Conta, id: u32) -> u32 {
     itens.filter(|(item, ..)| *item == id).map(|(_, quantos, _)| quantos).sum()
 }
 
-/// As linhas da aba Stack que dizem onde gastar.
-pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Vec<Vez> {
-    let aviso = |quem: &str, onde: &str| Vez { quem: quem.into(), onde: onde.into() };
+/// O que focar na aba Stack.
+pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Plano {
+    let mut plano = Plano::default();
     let Some(tabelas) = &fichas.custos else {
-        return vec![aviso("Sem as tabelas de custo", "O jogo não entregou os custos agora. Tente de novo mais tarde.")];
+        plano.resumo = "O jogo não entregou os custos agora. Tente de novo mais tarde.".into();
+        return plano;
     };
-    let mut linhas = Vec::new();
     if conta.bolsa.is_none() {
-        linhas.push(aviso("Sua bolsa não veio", "Abra a bolsa no jogo e monte de novo: por enquanto a conta é como se ela estivesse vazia."));
+        plano.avisos.push("Sua bolsa não veio: a conta é como se ela estivesse vazia. Abra a bolsa no jogo e monte de novo.".into());
     }
-    let tem = MATERIAIS.map(|(id, _)| na_bolsa(conta, id));
-    let caminhos = tabelas.caminhos(&conta.recursos, fichas);
-    let (agora, depois, sobra) = alocar(&caminhos, tem);
-    let materiais = MATERIAIS.iter().zip(tem).map(|((_, nome), quantos)| format!("{quantos} {nome}")).collect::<Vec<_>>().join(", ");
-    let total: u32 = agora.iter().map(|(_, passo)| passo.ganho).sum();
-    let resultado = if agora.is_empty() { "Nada que dê 1º ataque cabe nisso ainda.".to_owned() } else { format!("Gastando na ordem abaixo: +{total} de 1º ataque.") };
-    linhas.push(Vez { quem: "Com o que você tem".into(), onde: format!("{materiais}. {resultado}") });
-    // Cada sistema gasta o seu material: as linhas de um não podem esconder as do outro.
-    let nomes = MATERIAIS.map(|(_, nome)| nome);
-    for sistema in ["Ajuda Ninja", "Pergaminho"] {
-        let dele = |trechos: &[Trecho]| trechos.iter().filter(|(qual, _)| caminhos[*qual].sistema == sistema).cloned().collect::<Vec<_>>();
-        escrever(&mut linhas, sistema, &caminhos, &(dele(&agora), dele(&depois), sobra), &nomes, "1º ataque", (LINHAS, PROXIMOS));
+    let recursos = &conta.recursos;
+    let [pocoes, paginas, elixires] = MATERIAIS.map(|(id, _)| na_bolsa(conta, id));
+    let da_ajuda: Vec<_> = recursos.ajuda.iter().filter_map(|dele| tabelas.da_ajuda(dele, fichas)).collect();
+    focos(&mut plano, "Evolua a Ajuda Ninja", &da_ajuda, [pocoes, 0, 0], &MATERIAIS[..1]);
+    focos(&mut plano, "Suba os Pergaminhos Secretos", &tabelas.dos_pergaminhos(recursos), [0, paginas, elixires], &MATERIAIS);
+    let fora = recursos.ajuda.iter().filter(|dele| dele.custo > 0 && tabelas.da_ajuda(dele, fichas).is_none()).count();
+    if recursos.ajuda.is_empty() {
+        plano.avisos.push("Não deu para ler sua Ajuda Ninja. Abra a tela dela no jogo e monte de novo.".into());
+    } else if fora > 0 {
+        plano.avisos.push(format!("Ajuda Ninja: {fora} ninjas ficaram de fora, porque o custo que o jogo cobra não bate com a tabela."));
     }
-    if conta.recursos.ajuda.is_empty() {
-        linhas.push(aviso("Ajuda Ninja", "Não deu para ler seus níveis. Abra uma vez a tela da Ajuda Ninja no jogo e monte de novo."));
-    } else {
-        let fora = conta.recursos.ajuda.iter().filter(|dele| dele.custo > 0 && tabelas.da_ajuda(dele, fichas).is_none()).count();
-        if fora > 0 {
-            linhas.push(Vez { quem: "Ajuda Ninja".into(), onde: format!("{fora} ninjas ficaram de fora: o custo que o jogo cobra não bate com a tabela.") });
-        }
-    }
-    if conta.recursos.pergaminhos.is_empty() {
-        linhas.push(aviso("Pergaminho Secreto", "Abra uma vez a tela do Pergaminho Secreto no jogo e monte de novo: o app só vê seus níveis por ela."));
+    if recursos.pergaminhos.is_empty() {
+        plano.avisos.push("Abra a tela do Pergaminho Secreto no jogo e monte de novo: o app só vê seus níveis por ela.".into());
     }
     match &tabelas.extras {
-        Some(extras) => linhas.extend(extras::montar(extras, fichas, conta)),
-        None => linhas.push(aviso("Invocação, runas e magatamas", "O jogo não entregou as tabelas agora. Tente de novo mais tarde.")),
+        Some(extras) => {
+            extras::montar(extras, fichas, conta, &mut plano);
+            match objetivo::montar(extras, fichas, conta) {
+                Ok(objetivo) => plano.objetivo = Some(objetivo),
+                Err(aviso) => plano.avisos.push(aviso),
+            }
+        }
+        None => plano.avisos.push("O jogo não entregou as tabelas de invocação, runas e magatamas agora. Tente de novo mais tarde.".into()),
     }
-    linhas
+    plano.focos.sort_by(|a, b| (a.quando as u8).cmp(&(b.quando as u8)).then(b.peso.total_cmp(&a.peso)));
+    plano.resumo = match plano.focos.first() {
+        Some(foco) if foco.quando == Quando::Agora => format!("Comece pelo 1: é o que mais dá 1º ataque ({}) com o que já está na sua bolsa.", foco.ganho),
+        Some(foco) if foco.quando == Quando::Juntar => "Nada que dê 1º ataque cabe na sua bolsa hoje. Junte o primeiro da lista: é o que está mais perto.".into(),
+        _ => "Nada para gastar em 1º ataque agora.".into(),
+    };
+    plano
 }
 
 #[cfg(test)]
@@ -411,19 +499,48 @@ pub(super) mod tests {
         Conta { bolsa: Some(pacotes::Bolsa { itens, cartas: Vec::new() }), recursos, ..Conta::default() }
     }
 
+    pub fn foco<'a>(plano: &'a Plano, quando: Quando, titulo: &str) -> &'a Foco {
+        plano.focos.iter().find(|foco| foco.quando == quando && foco.titulo == titulo).unwrap_or_else(|| panic!("{titulo}: {plano:#?}"))
+    }
+
+    /// O nome, o caminho e o ganho de cada passo.
+    pub fn passos(foco: &Foco) -> Vec<String> {
+        foco.passos.iter().map(|passo| format!("{}: {} {}", passo.nome, passo.texto, passo.ganho)).collect()
+    }
+
+    const AJUDA: &str = "Evolua a Ajuda Ninja";
+    const PERGAMINHOS: &str = "Suba os Pergaminhos Secretos";
+
     #[test]
     fn gasta_primeiro_onde_rende_mais() {
         let fichas = Fichas { custos: Some(tabelas()), ..Fichas::default() };
         // O 1 está no fim do nível 1; o 2, no começo dele, onde cada poção rende mais.
         let recursos = Recursos { ajuda: vec![assistente(1, 2, 0, 8), assistente(2, 1, 0, 3)], ..Recursos::default() };
-        let linhas = montar(&fichas, &conta(&[(10_190_675, 7)], recursos.clone()));
-        assert_eq!(linhas[1].onde, "Do nível 1 nó 0 ao nível 1 nó 2: +22 de 1º ataque. Gasta 6 Poções de Treino.");
+        let plano = montar(&fichas, &conta(&[(10_190_675, 7)], recursos.clone()));
+        let agora = foco(&plano, Quando::Agora, AJUDA);
+        assert_eq!((&*agora.ganho, &*agora.sobre), ("+22", "Gasta 6 de 7 Poções de Treino."));
+        assert_eq!(passos(agora), ["Ninja sem nome: nível 1 nó 0 → nível 1 nó 2 +22"]);
+        assert_eq!((&*agora.imagem, &*agora.passos[0].imagem), ("assets/bag/item/10840089.png", &*retrato(30)));
+        assert!(plano.imagens().any(|imagem| imagem == retrato(30)));
+        assert!(plano.resumo.starts_with("Comece pelo 1") && plano.resumo.contains("(+22)"), "{}", plano.resumo);
         // Sobra uma poção: para os 50 do nível 2 faltam 15.
-        assert_eq!(linhas[2].onde, "Até o nível 2 nó 2: +50 de 1º ataque. Falta juntar 15 Poções de Treino.");
+        let depois = foco(&plano, Quando::Juntar, AJUDA);
+        assert_eq!((&*depois.ganho, &*depois.sobre), ("+50", "Falta juntar 15 Poções de Treino."));
         // As pilhas da bolsa somam, e com 38 dá para tudo.
-        let linhas = montar(&fichas, &conta(&[(10_190_675, 30), (10_190_675, 8)], recursos));
-        assert!(linhas[0].onde.contains("38 Poções de Treino") && linhas[0].onde.ends_with("+122 de 1º ataque."), "{linhas:#?}");
-        assert!(linhas.iter().all(|linha| !linha.quem.starts_with("Depois")), "{linhas:#?}");
+        let plano = montar(&fichas, &conta(&[(10_190_675, 30), (10_190_675, 8)], recursos));
+        assert_eq!(foco(&plano, Quando::Agora, AJUDA).ganho, "+122");
+        assert!(plano.focos.iter().all(|foco| foco.quando == Quando::Agora), "{plano:#?}");
+    }
+
+    #[test]
+    fn o_que_da_mais_vem_primeiro() {
+        let fichas = Fichas { custos: Some(tabelas()), ..Fichas::default() };
+        let recursos = Recursos { ajuda: vec![assistente(2, 1, 0, 3)], pergaminhos: vec![Pergaminho { id: 1_000_001, nivel: 1, folhas: vec![(7, 2)] }], ..Recursos::default() };
+        let titulos = |bolsa: &[(u32, u32)]| -> Vec<(Quando, String)> { montar(&fichas, &conta(bolsa, recursos.clone())).focos.into_iter().map(|foco| (foco.quando, foco.titulo)).collect() };
+        let bolsa = [(10_190_675, 6), (10_190_903, 9), (10_190_904, 9)];
+        assert_eq!(titulos(&bolsa), [(Quando::Agora, AJUDA.into()), (Quando::Agora, PERGAMINHOS.into()), (Quando::Juntar, AJUDA.into())]);
+        // Sem nada pronto, primeiro o que está mais perto: ao pergaminho falta um de quatro elixires.
+        assert_eq!(titulos(&[(10_190_675, 1), (10_190_903, 9), (10_190_904, 3)]), [(Quando::Juntar, PERGAMINHOS.into()), (Quando::Juntar, AJUDA.into())]);
     }
 
     #[test]
@@ -431,23 +548,25 @@ pub(super) mod tests {
         let fichas = Fichas { custos: Some(tabelas()), ..Fichas::default() };
         let pergaminho = |id: u32, folha: u32| Pergaminho { id, nivel: 1, folhas: vec![(7, folha)] };
         let de = |lista| conta(&[(10_190_903, 4), (10_190_904, 4)], Recursos { pergaminhos: lista, ..Recursos::default() });
-        let linhas = montar(&fichas, &de(vec![pergaminho(1_000_001, 1), pergaminho(1_000_002, 1)]));
-        assert_eq!(linhas[1].quem, "1. Pergaminho: Arcane Mastery");
-        assert_eq!(linhas[1].onde, "Do nível 1 ao nível 2: +18 de 1º ataque. Gasta 4 Páginas do Pergaminho, 4 Elixires de Mantra e 50000 moedas.");
-        assert_eq!(linhas[2].quem, "Depois, Pergaminho: Golpes Consecutivos");
+        let plano = montar(&fichas, &de(vec![pergaminho(1_000_001, 1), pergaminho(1_000_002, 1)]));
+        let agora = foco(&plano, Quando::Agora, PERGAMINHOS);
+        assert_eq!(passos(agora), ["Arcane Mastery: nível 1 → nível 2 +18"]);
+        assert_eq!(agora.sobre, "Gasta 4 de 4 Páginas do Pergaminho, 4 de 4 Elixires de Mantra e 50000 moedas.");
+        assert_eq!(agora.passos[0].imagem, "assets/secretroll/1000002.png");
+        assert_eq!(foco(&plano, Quando::Juntar, PERGAMINHOS).passos[0].nome, "Golpes Consecutivos");
         // O que já tem a folha pronta custa menos e passa na frente.
-        let linhas = montar(&fichas, &de(vec![pergaminho(1_000_001, 2), pergaminho(1_000_002, 1)]));
-        assert_eq!(linhas[1].quem, "1. Pergaminho: Golpes Consecutivos");
+        let plano = montar(&fichas, &de(vec![pergaminho(1_000_001, 2), pergaminho(1_000_002, 1)]));
+        assert_eq!(foco(&plano, Quando::Agora, PERGAMINHOS).passos[0].nome, "Golpes Consecutivos");
     }
 
     #[test]
     fn nao_inventa_quando_o_custo_nao_bate() {
         let fichas = Fichas { custos: Some(tabelas()), ..Fichas::default() };
         let recursos = Recursos { ajuda: vec![assistente(1, 1, 0, 99), assistente(2, 2, 2, 0)], ..Recursos::default() };
-        let linhas = montar(&fichas, &conta(&[(10_190_675, 100)], recursos));
-        assert!(linhas[0].onde.contains("Nada que dê 1º ataque"), "{linhas:#?}");
-        assert!(linhas.iter().any(|linha| linha.onde.starts_with("1 ninjas ficaram de fora")), "{linhas:#?}");
-        assert!(linhas.iter().any(|linha| linha.quem == "Pergaminho Secreto"));
+        let plano = montar(&fichas, &conta(&[(10_190_675, 100)], recursos));
+        assert!(plano.focos.is_empty() && plano.resumo.starts_with("Nada"), "{plano:#?}");
+        assert!(plano.avisos.iter().any(|aviso| aviso.contains("1 ninjas ficaram de fora")), "{plano:#?}");
+        assert!(plano.avisos.iter().any(|aviso| aviso.contains("Pergaminho Secreto")));
     }
 
     #[test]
@@ -471,7 +590,7 @@ pub(super) mod tests {
         let pergaminhos = tabelas.pergaminhos.keys().map(|id| Pergaminho { id: *id, nivel: 1, folhas: vec![(1_000_001, 1), (1_000_002, 1)] }).collect();
         let fichas = Fichas { custos: Some(tabelas), ..Fichas::default() };
         let inicio = std::time::Instant::now();
-        let linhas = montar(&fichas, &conta(&[(10_190_675, 60_000), (10_190_903, 9_000), (10_190_904, 5_000)], Recursos { ajuda, pergaminhos, ..Recursos::default() }));
-        println!("{:?} {linhas:#?}", inicio.elapsed());
+        let plano = montar(&fichas, &conta(&[(10_190_675, 60_000), (10_190_903, 9_000), (10_190_904, 5_000)], Recursos { ajuda, pergaminhos, ..Recursos::default() }));
+        println!("{:?} {plano:#?}", inicio.elapsed());
     }
 }

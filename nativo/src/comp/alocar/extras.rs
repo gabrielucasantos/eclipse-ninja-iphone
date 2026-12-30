@@ -22,12 +22,12 @@ pub const DADOS_DA_PECA: [&str; 12] = [
 
 const DESBLOQUEIO: u32 = 10_840_001;
 const CONTRATO: u32 = 10_840_002;
-const DA_INVOCACAO: [&str; 3] = ["Unbound Runes", "Summon Contracts", ""];
+const DA_INVOCACAO: [(u32, &str); 2] = [(DESBLOQUEIO, "Unbound Runes"), (CONTRATO, "Summon Contracts")];
 const CHAVE_DA_CAVERNA: u32 = 10_800_057;
 /// O encantamento da cabeça; os das outras peças não dão 1º ataque.
-const ENCANTO_DA_CABECA: u32 = 10_800_066;
+pub(super) const ENCANTO_DA_CABECA: u32 = 10_800_066;
 /// A runa de cada faixa de refino, e até que nível da peça ela serve.
-const REFINO: [(u32, &str, u32); 4] = [
+pub(super) const REFINO: [(u32, &str, u32); 4] = [
     (12_300_008, "Basic Refine Rune", 4),
     (12_300_009, "Medium Refine Rune", 7),
     (12_300_010, "Advanced Refine Rune", 10),
@@ -35,16 +35,10 @@ const REFINO: [(u32, &str, u32); 4] = [
 ];
 const LUGARES: [&str; 5] = ["cabeça", "arma", "armadura", "pergaminho", "acessório"];
 /// O tipo é o número do item sem os três últimos algarismos.
-const INICIATIVA: u32 = 44_006;
-/// O tipo, o nome e o que ele dá.
-const MAGATAMAS: [(u32, &str, &str); 6] = [
-    (40_702, "Magatama de Ataque", "ataque"),
-    (40_704, "Magatama de Ninjutsu", "ninjutsu"),
-    (40_701, "Magatama de Vida", "vida"),
-    (40_703, "Magatama de Defesa", "defesa"),
-    (40_705, "Magatama de Resistência", "resistência"),
-    (40_706, "Magatama Arco-íris", "atributos somados"),
-];
+pub(super) const INICIATIVA: u32 = 44_006;
+/// O tipo e o que ele dá.
+pub(super) const MAGATAMAS: [(u32, &str); 6] =
+    [(40_702, " ataque"), (40_704, " ninjutsu"), (40_701, " vida"), (40_703, " defesa"), (40_705, " resistência"), (40_706, " somados")];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Invocacao {
@@ -196,7 +190,7 @@ impl Tabelas {
         for (i, casas) in livros.iter().enumerate().skip(aberto + 1) {
             passos.push(passo(casas, *self.avancos.get(&(i as u32))?, format!("livro {} completo", i + 1))?);
         }
-        Some(Caminho { sistema: "Invocação", nome: nome.clone(), de: format!("livro {} com {feitas} casas", dela.livro), passos })
+        Some(Caminho { imagem: desenho(dela.id), nome: nome.clone(), de: format!("livro {} com {feitas} casas", dela.livro), passos })
     }
 
     fn joia(&self, id: u32) -> Option<&Joia> {
@@ -204,6 +198,11 @@ impl Tabelas {
         let nivel = id / 100 % 10;
         let nivel = if nivel == 9 { 9 + id / 10 % 10 } else { nivel };
         self.joias.get(&tipo(id))?.get(&nivel)
+    }
+
+    /// O nível de uma joia, se é de um dos tipos.
+    pub(super) fn nivel(&self, id: u32, tipos: &[u32]) -> Option<u32> {
+        self.joia(id).filter(|_| tipos.contains(&tipo(id))).map(|joia| joia.nivel)
     }
 
     fn da_joia(&self, peca: &Peca, (id, exp): (u32, u32), fichas: &Fichas) -> Option<Caminho> {
@@ -220,37 +219,58 @@ impl Tabelas {
             (antes, exp) = (joia, 0);
             passo
         });
-        Some(Caminho { sistema: "", nome: onde_fica(peca, fichas), de: format!("nível {}", joia.nivel), passos: passos.collect() })
+        Some(Caminho { imagem: desenho(id), nome: onde_fica(peca, fichas), de: format!("nível {}", joia.nivel), passos: passos.collect() })
     }
 
-    /// Onde gastar as joias deste tipo que estão na bolsa. As mais fortes que a mais fraca em uso não se gastam: se
+    /// O que fazer com as joias deste tipo que estão na bolsa. As mais fortes que a mais fraca em uso não se gastam: se
     /// encaixam no lugar dela.
-    fn das_joias(&self, qual: (u32, &str, &str), usadas: &[&Peca], bolsa: &[(u32, u32, u32)], fichas: &Fichas, limites: (usize, usize)) -> Vec<Vez> {
-        let (deste, nome, atributo) = qual;
+    fn das_joias(&self, deste: u32, usadas: &[&Peca], bolsa: &[(u32, u32, u32)], fichas: &Fichas) -> DasJoias {
         let em_uso = || usadas.iter().flat_map(|peca| peca.joias.iter().map(move |joia| (*peca, *joia))).filter(|(_, (id, _))| tipo(*id) == deste);
-        let fraca = em_uso().filter_map(|(peca, (id, _))| Some((self.joia(id)?.nivel, peca))).min_by_key(|(nivel, _)| *nivel);
-        let (mut exp, mut forte) = (0, 0);
+        let fraca = em_uso().filter_map(|(peca, (id, _))| Some((self.joia(id)?, peca))).min_by_key(|(joia, _)| joia.nivel);
+        let mut exp = 0;
+        let mut forte: Option<(u32, &Joia)> = None;
         for (id, tem, quantas) in bolsa.iter().filter(|(id, ..)| tipo(*id) == deste) {
             let Some(joia) = self.joia(*id) else { continue };
-            forte = forte.max(joia.nivel);
-            if fraca.is_some_and(|(nivel, _)| joia.nivel <= nivel) {
+            if forte.is_none_or(|(_, forte)| joia.nivel > forte.nivel) {
+                forte = Some((*id, joia));
+            }
+            if fraca.is_some_and(|(fraca, _)| joia.nivel <= fraca.nivel) {
                 exp += (joia.vale + tem) * quantas;
             }
         }
-        let Some((nivel, peca)) = fraca else {
-            let tem = format!("Ninguém do time usa, e você tem até o nível {forte} na bolsa. Encaixe.");
-            return if forte > 0 { vec![Vez { quem: nome.into(), onde: tem }] } else { Vec::new() };
-        };
-        let mut linhas = Vec::new();
-        if forte > nivel {
-            let onde = format!("Na bolsa há nível {forte}, e a de {} é nível {nivel}. Troque antes de gastar.", onde_fica(peca, fichas));
-            linhas.push(Vez { quem: format!("{nome}: troque"), onde });
-        }
         let caminhos: Vec<_> = em_uso().filter_map(|(peca, joia)| self.da_joia(peca, joia, fichas)).collect();
-        let material = format!("de exp em {nome} da bolsa");
-        let conta = alocar(&caminhos, [exp, 0, 0]);
-        escrever(&mut linhas, nome, &caminhos, &conta, &[&material, "", ""], atributo, limites);
-        linhas
+        let trocar = forte.filter(|(_, forte)| fraca.is_none_or(|(fraca, _)| forte.nivel > fraca.nivel)).map(|(id, forte)| match fraca {
+            Some((fraca, peca)) => (id, format!("Troque: {}", onde_fica(peca, fichas)), format!("nível {} → a de nível {} da bolsa", fraca.nivel, forte.nivel), forte.valor - fraca.valor),
+            None => (id, "Encaixe: ninguém do time usa".into(), format!("a de nível {} da bolsa", forte.nivel), forte.valor),
+        });
+        let (agora, depois, sobra) = alocar(&caminhos, [exp, 0, 0]);
+        // Em runas do nível 1, que é mais fácil de entender que a exp.
+        let falta = depois.first().map(|(_, passo)| {
+            let vale = self.joias.get(&deste).and_then(|niveis| niveis.values().next()).map_or(1, |joia| joia.vale.max(1));
+            (passo.falta(sobra)[0].div_ceil(vale), quanto_falta(passo.custo, passo.falta(sobra)))
+        });
+        DasJoias { trocar, caminhos, agora, depois, falta }
+    }
+}
+
+struct DasJoias {
+    /// O item, o que fazer, os níveis e o ganho.
+    trocar: Option<(u32, String, String, u32)>,
+    caminhos: Vec<Caminho>,
+    agora: Vec<Trecho>,
+    depois: Vec<Trecho>,
+    /// Quantas do nível 1 faltam para o primeiro de `depois`, e a parte que isso é do custo.
+    falta: Option<(u32, f64)>,
+}
+
+impl DasJoias {
+    fn etapas(&self, atributo: &str, quantos: usize) -> Vec<Etapa> {
+        let trocar = self.trocar.iter().map(|(id, nome, texto, ganho)| Etapa { imagem: desenho(*id), nome: nome.clone(), texto: texto.clone(), ganho: format!("+{ganho}{atributo}") });
+        trocar.chain(etapas(&self.caminhos, &self.agora, atributo, quantos)).take(quantos).collect()
+    }
+
+    fn ganho(&self) -> u32 {
+        self.trocar.iter().map(|(.., ganho)| ganho).chain(self.agora.iter().map(|(_, passo)| &passo.ganho)).sum()
     }
 }
 
@@ -266,68 +286,96 @@ fn onde_fica(peca: &Peca, fichas: &Fichas) -> String {
     format!("{lugar} de {}", do_ninja(peca.ninja, fichas))
 }
 
-/// Primeiro o que dá 1º ataque.
-pub(super) fn montar(tabelas: &Tabelas, fichas: &Fichas, conta: &Conta) -> Vec<Vez> {
-    let aviso = |quem: &str, onde: String| Vez { quem: quem.into(), onde };
+pub(super) fn montar(tabelas: &Tabelas, fichas: &Fichas, conta: &Conta, plano: &mut Plano) {
     let recursos = &conta.recursos;
     let tem = |id: u32| na_bolsa(conta, id);
-    let mut linhas = Vec::new();
 
     if recursos.invocacoes.is_empty() {
-        linhas.push(aviso("Invocação", "O jogo não mostrou suas invocações agora. Monte de novo.".into()));
+        plano.avisos.push("O jogo não mostrou suas invocações agora. Monte de novo.".into());
     } else {
         let caminhos: Vec<_> = recursos.invocacoes.iter().filter_map(|dela| tabelas.da_invocacao(dela)).collect();
-        let tenho = [tem(DESBLOQUEIO), tem(CONTRATO), 0];
-        linhas.push(aviso("Invocação: na bolsa", format!("{} Unbound Runes e {} Summon Contracts. Algumas casas também pedem uma tarefa.", tenho[0], tenho[1])));
-        escrever(&mut linhas, "Invocação", &caminhos, &alocar(&caminhos, tenho), &DA_INVOCACAO, "1º ataque", (LINHAS, PROXIMOS));
+        focos(plano, "Treine a Invocação", &caminhos, [tem(DESBLOQUEIO), tem(CONTRATO), 0], &DA_INVOCACAO);
     }
+
+    let chaves = tem(CHAVE_DA_CAVERNA);
+    let (quando, sobre) = if chaves > 0 { (Quando::Agora, format!("Você tem {chaves} Cave Keys.")) } else { (Quando::Juntar, "Você está sem Cave Keys.".into()) };
+    plano.focos.push(Foco {
+        quando,
+        titulo: "Explore a Caverna".into(),
+        imagem: desenho(CHAVE_DA_CAVERNA),
+        ganho: "Sorteio".into(),
+        sobre: format!("{sobre} Ela sorteia runas do nível 2 ao 5; só a de Iniciativa dá 1º ataque."),
+        passos: Vec::new(),
+        peso: -1.0,
+    });
 
     let do_time = |peca: &&Peca| conta.formacao.is_empty() || principal(peca.ninja).is_some() || conta.formacao.contains(&peca.ninja);
     let usadas: Vec<&Peca> = recursos.pecas.iter().filter(do_time).collect();
-    let chaves = tem(CHAVE_DA_CAVERNA);
-    let caverna = if chaves > 0 { format!("Você tem {chaves} Cave Keys: use.") } else { "Você está sem Cave Keys.".into() };
-    linhas.push(aviso("Caverna", format!("{caverna} Ela sorteia runas do nível 2 ao 5, e só a de Iniciativa dá 1º ataque. A chance fica no servidor.")));
     if usadas.is_empty() {
-        linhas.push(aviso("Runas, encantamento, refino e magatamas", "O jogo não mostrou seus equipamentos agora. Monte de novo.".into()));
-        return linhas;
+        plano.avisos.push("O jogo não mostrou seus equipamentos agora: runas, encantamento, refino e magatamas ficaram de fora. Monte de novo.".into());
+        return;
     }
-    linhas.extend(tabelas.das_joias((INICIATIVA, "Runa de Iniciativa", "1º ataque"), &usadas, &recursos.joias, fichas, (LINHAS, PROXIMOS)));
+    let runas = tabelas.das_joias(INICIATIVA, &usadas, &recursos.joias, fichas);
+    let titulo = "Suba as Runas de Iniciativa";
+    let imagem = desenho(INICIATIVA * 1000 + 101);
+    if runas.ganho() > 0 {
+        let sobre = "Use as runas de Iniciativa que estão na bolsa.".into();
+        plano.focos.push(Foco { quando: Quando::Agora, titulo: titulo.into(), imagem: imagem.clone(), ganho: format!("+{}", runas.ganho()), sobre, passos: runas.etapas("", PASSOS), peso: f64::from(runas.ganho()) });
+    }
+    if let (Some((_, passo)), Some((faltam, parte))) = (runas.depois.first(), runas.falta) {
+        let sobre = format!("Falta juntar o equivalente a {faltam} runas de Iniciativa nível 1. A Caverna dá.");
+        plano.focos.push(Foco { quando: Quando::Juntar, titulo: titulo.into(), imagem, ganho: format!("+{}", passo.ganho), sobre, passos: etapas(&runas.caminhos, &runas.depois[..1], "", 1), peso: -parte });
+    }
 
     // O jogo sorteia o sucesso: dá para dizer onde, mas não quanto gasta.
     let mut cabecas: Vec<_> = usadas.iter().filter(|peca| peca.encanto < peca.encanto_maximo && peca.encanto_ganho > 0).collect();
     cabecas.sort_by_key(|peca| std::cmp::Reverse(peca.encanto_ganho));
-    if !cabecas.is_empty() {
-        let quais = cabecas.iter().take(LINHAS).map(|peca| format!("{} do nível {} ao {}: +{}", do_ninja(peca.ninja, fichas), peca.encanto, peca.encanto + 1, peca.encanto_ganho));
-        let quais = quais.collect::<Vec<_>>().join("; ");
-        linhas.push(aviso("Encantamento da cabeça", format!("1º ataque de cada um: {quais}. Você tem {} Headband Charms; quantos gasta é sorteio.", tem(ENCANTO_DA_CABECA))));
+    if let Some(melhor) = cabecas.first() {
+        let encantos = tem(ENCANTO_DA_CABECA);
+        let quando = if encantos > 0 { Quando::Agora } else { Quando::Juntar };
+        let etapa = |peca: &&&Peca| Etapa {
+            imagem: retrato(peca.ninja),
+            nome: do_ninja(peca.ninja, fichas).to_owned(),
+            texto: format!("nível {} → nível {}", peca.encanto, peca.encanto + 1),
+            ganho: format!("+{}", peca.encanto_ganho),
+        };
+        plano.focos.push(Foco {
+            quando,
+            titulo: "Encante a peça da cabeça".into(),
+            imagem: desenho(ENCANTO_DA_CABECA),
+            ganho: format!("+{}", melhor.encanto_ganho),
+            sobre: format!("Você tem {encantos} Headband Charms. Quantos gasta por nível é sorteio."),
+            passos: cabecas.iter().take(PASSOS).map(etapa).collect(),
+            peso: if encantos > 0 { f64::from(melhor.encanto_ganho) } else { -1.0 },
+        });
     }
 
     let mut desde = 0;
-    let mut refinou = false;
+    let mut refinos = Vec::new();
     for (id, nome, ate) in REFINO {
         let daqui = usadas.iter().filter(|peca| (desde..ate).contains(&peca.refino) && peca.refino < peca.refino_maximo).min_by_key(|peca| peca.refino);
         desde = ate;
         if let Some(peca) = daqui.filter(|_| tem(id) > 0) {
-            refinou = true;
-            let onde = format!("Do nível {} ao {}. Você tem {} {nome}; quantas gasta é sorteio. Não dá 1º ataque.", peca.refino, peca.refino + 1, tem(id));
-            linhas.push(aviso(&format!("Refino: {}", onde_fica(peca, fichas)), onde));
+            let texto = format!("nível {} → nível {}. Você tem {} {nome}", peca.refino, peca.refino + 1, tem(id));
+            refinos.push(Etapa { imagem: desenho(id), nome: onde_fica(peca, fichas), texto, ganho: String::new() });
         }
     }
-    if !refinou {
-        linhas.push(aviso("Refino", "Nenhuma runa de refino da bolsa serve nas peças do time. E ele não dá 1º ataque.".into()));
-    }
-    for qual in MAGATAMAS {
-        linhas.extend(tabelas.das_joias(qual, &usadas, &recursos.joias, fichas, (2, 1)));
-    }
-    linhas
+    let mut outros = |titulo: &str, sobre: &str, passos: Vec<Etapa>, peso: f64| {
+        if let Some(primeira) = passos.first() {
+            plano.focos.push(Foco { quando: Quando::Outros, titulo: titulo.into(), imagem: primeira.imagem.clone(), ganho: String::new(), sobre: sobre.into(), passos, peso });
+        }
+    };
+    outros("Refine os equipamentos", "A peça mais fraca que cada runa sua refina. Quantas gasta é sorteio.", refinos, 1.0);
+    let magatamas = MAGATAMAS.iter().flat_map(|(deste, atributo)| tabelas.das_joias(*deste, &usadas, &recursos.joias, fichas).etapas(atributo, 1));
+    outros("Suba as magatamas", "O melhor uso das que estão na bolsa, uma de cada tipo.", magatamas.collect(), 0.0);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::tests::{conta, fechar, linha};
+pub(super) mod tests {
+    use super::super::tests::{conta, fechar, foco, linha, passos};
     use super::*;
 
-    fn tabelas() -> Tabelas {
+    pub fn tabelas() -> Tabelas {
         let mut joias = String::new();
         for (id, nivel, sobe, vale, valor) in [("44006101", "1", "5", "5", "20"), ("44006201", "2", "10", "10", "40"), ("44006301", "3", "20", "20", "55")] {
             joias += &linha(&[("id", id), ("quality", nivel), ("levelExp", sobe), ("matExp", vale), ("val6", valor)]);
@@ -350,40 +398,45 @@ mod tests {
         Tabelas::ler(std::array::from_fn(|i| &arquivos[i][..])).unwrap()
     }
 
-    fn linhas_de(bolsa: &[(u32, u32)], recursos: Recursos) -> Vec<Vez> {
-        montar(&tabelas(), &Fichas::default(), &conta(bolsa, recursos))
+    fn plano_de(conta: &Conta) -> Plano {
+        let mut plano = Plano::default();
+        montar(&tabelas(), &Fichas::default(), conta, &mut plano);
+        plano
     }
 
-    fn onde<'a>(linhas: &'a [Vez], quem: &str) -> &'a str {
-        &linhas.iter().find(|linha| linha.quem == quem).unwrap_or_else(|| panic!("{quem}: {linhas:#?}")).onde
-    }
+    const INVOCACAO: &str = "Treine a Invocação";
+    const RUNAS: &str = "Suba as Runas de Iniciativa";
 
     #[test]
     fn a_invocacao_gasta_nas_casas_que_ja_pode_abrir() {
         let recursos = Recursos { invocacoes: vec![Invocacao { id: 20, livro: 1, feitas: vec![3], prontas: vec![1, 2] }], ..Recursos::default() };
-        let linhas = linhas_de(&[(DESBLOQUEIO, 5)], recursos.clone());
-        assert_eq!(onde(&linhas, "1. Invocação: Tonton"), "Do livro 1 com 1 casas ao livro 1 com 2 casas: +2 de 1º ataque. Gasta 3 Unbound Runes e 100 moedas.");
+        let plano = plano_de(&conta(&[(DESBLOQUEIO, 5)], recursos.clone()));
+        let agora = foco(&plano, Quando::Agora, INVOCACAO);
+        assert_eq!(passos(agora), ["Tonton: livro 1 com 1 casas → livro 1 com 2 casas +2"]);
+        assert_eq!(agora.sobre, "Gasta 3 de 5 Unbound Runes e 100 moedas.");
         // Sobram duas: falta a casa 2, os contratos e o livro seguinte, sem a casa especial.
-        assert_eq!(onde(&linhas, "Depois, Invocação: Tonton"), "Até o livro 2 completo: +9 de 1º ataque. Falta juntar 9 Unbound Runes, 2 Summon Contracts.");
-        let linhas = linhas_de(&[(DESBLOQUEIO, 14), (CONTRATO, 2)], recursos);
-        assert!(onde(&linhas, "1. Invocação: Tonton").starts_with("Do livro 1 com 1 casas ao livro 2 completo: +11 "), "{linhas:#?}");
+        let depois = foco(&plano, Quando::Juntar, INVOCACAO);
+        assert_eq!((&*depois.ganho, &*depois.sobre), ("+9", "Falta juntar 9 Unbound Runes, 2 Summon Contracts."));
+        let plano = plano_de(&conta(&[(DESBLOQUEIO, 14), (CONTRATO, 2)], recursos));
+        assert_eq!(passos(foco(&plano, Quando::Agora, INVOCACAO)), ["Tonton: livro 1 com 1 casas → livro 2 completo +11"]);
     }
 
     #[test]
     fn as_runas_sobem_com_as_da_bolsa() {
         let peca = |joias| Peca { ninja: 10_000_201, lugar: 1, joias, ..Peca::default() };
         // Faltam 3 de exp para o nível 2, e mais 10 para o 3.
-        let recursos = |bolsa| Recursos { pecas: vec![peca(vec![(44_006_101, 2)])], joias: bolsa, ..Recursos::default() };
-        let linhas = linhas_de(&[], recursos(vec![(44_006_101, 0, 1), (44_007_101, 0, 50)]));
-        assert_eq!(onde(&linhas, "1. Runa de Iniciativa: cabeça de seu personagem"), "Do nível 1 ao nível 2: +20 de 1º ataque. Gasta 3 de exp em Runa de Iniciativa da bolsa.");
-        assert_eq!(onde(&linhas, "Depois, Runa de Iniciativa: cabeça de seu personagem"), "Até o nível 3: +15 de 1º ataque. Falta juntar 8 de exp em Runa de Iniciativa da bolsa.");
+        let com = |bolsa| plano_de(&conta(&[], Recursos { pecas: vec![peca(vec![(44_006_101, 2)])], joias: bolsa, ..Recursos::default() }));
+        let plano = com(vec![(44_006_101, 0, 1), (44_007_101, 0, 50)]);
+        assert_eq!(passos(foco(&plano, Quando::Agora, RUNAS)), ["cabeça de seu personagem: nível 1 → nível 2 +20"]);
+        // Sobram 2 de exp: faltam 8, que são duas runas do nível 1.
+        let depois = foco(&plano, Quando::Juntar, RUNAS);
+        assert!(depois.ganho == "+15" && depois.sobre.contains("equivalente a 2 runas"), "{depois:#?}");
         // A da bolsa é mais forte: encaixar, não gastar.
-        let linhas = linhas_de(&[], recursos(vec![(44_006_301, 0, 1)]));
-        assert!(onde(&linhas, "Runa de Iniciativa: troque").contains("há nível 3"));
-        assert!(linhas.iter().all(|linha| !linha.quem.starts_with("1. Runa")), "{linhas:#?}");
+        let plano = com(vec![(44_006_301, 0, 1)]);
+        assert_eq!(passos(foco(&plano, Quando::Agora, RUNAS)), ["Troque: cabeça de seu personagem: nível 1 → a de nível 3 da bolsa +35"]);
         // Sem nenhuma em uso.
-        let vazia = Recursos { pecas: vec![peca(Vec::new())], joias: vec![(44_006_201, 0, 1)], ..Recursos::default() };
-        assert!(onde(&linhas_de(&[], vazia), "Runa de Iniciativa").ends_with("Encaixe."));
+        let plano = plano_de(&conta(&[], Recursos { pecas: vec![peca(Vec::new())], joias: vec![(44_006_201, 0, 1)], ..Recursos::default() }));
+        assert_eq!(passos(foco(&plano, Quando::Agora, RUNAS)), ["Encaixe: ninguém do time usa: a de nível 2 da bolsa +40"]);
     }
 
     #[test]
@@ -400,12 +453,11 @@ mod tests {
         let recursos = Recursos { pecas: vec![outra, peca], joias: vec![(40_702_101, 0, 2)], ..Recursos::default() };
         let mut conta = conta(&[(12_300_008, 9), (12_300_009, 7), (ENCANTO_DA_CABECA, 3), (CHAVE_DA_CAVERNA, 12)], recursos);
         conta.formacao = vec![20];
-        let linhas = montar(&tabelas(), &Fichas::default(), &conta);
-        assert!(onde(&linhas, "Encantamento da cabeça").contains("seu personagem do nível 2 ao 3: +6. Você tem 3 "), "{linhas:#?}");
-        assert!(onde(&linhas, "Refino: cabeça de seu personagem").starts_with("Do nível 4 ao 5. Você tem 7 Medium"), "{linhas:#?}");
-        assert_eq!(linhas.iter().filter(|linha| linha.quem.starts_with("Refino")).count(), 1);
-        assert_eq!(onde(&linhas, "1. Magatama de Ataque: cabeça de seu personagem"), "Do nível 1 ao nível 2: +20 de ataque. Gasta 10 de exp em Magatama de Ataque da bolsa.");
-        assert!(onde(&linhas, "Caverna").starts_with("Você tem 12 Cave Keys: use."));
+        let plano = plano_de(&conta);
+        assert_eq!(passos(foco(&plano, Quando::Agora, "Encante a peça da cabeça")), ["seu personagem: nível 2 → nível 3 +6"]);
+        assert_eq!(passos(foco(&plano, Quando::Outros, "Refine os equipamentos")), ["cabeça de seu personagem: nível 4 → nível 5. Você tem 7 Medium Refine Rune "]);
+        assert_eq!(passos(foco(&plano, Quando::Outros, "Suba as magatamas")), ["cabeça de seu personagem: nível 1 → nível 2 +20 ataque"]);
+        assert!(foco(&plano, Quando::Agora, "Explore a Caverna").sobre.starts_with("Você tem 12 Cave Keys."));
     }
 
     /// Com os arquivos de verdade, em `EN_TABELAS`, na ordem de `ARQUIVOS`.
@@ -425,7 +477,8 @@ mod tests {
         let pecas = (0..25).map(|i| Peca { ninja: 10_000_201, lugar: i % 5 + 1, joias: vec![(44_006_301, 0), (40_702_501, 0), (40_706_301, 0)], ..Peca::default() }).collect();
         let joias = vec![(44_006_101, 0, 200), (44_006_201, 0, 90), (40_702_301, 10, 60), (40_706_101, 0, 99)];
         let inicio = std::time::Instant::now();
-        let linhas = montar(&tabelas, &Fichas::default(), &conta(&[(DESBLOQUEIO, 3000), (CONTRATO, 40)], Recursos { invocacoes, pecas, joias, ..Recursos::default() }));
-        println!("{:?} {linhas:#?}", inicio.elapsed());
+        let mut plano = Plano::default();
+        montar(&tabelas, &Fichas::default(), &conta(&[(DESBLOQUEIO, 3000), (CONTRATO, 40)], Recursos { invocacoes, pecas, joias, ..Recursos::default() }), &mut plano);
+        println!("{:?} {plano:#?}", inicio.elapsed());
     }
 }

@@ -27,8 +27,8 @@ pub struct Padrao {
     pub sobre: String,
     /// As metas de atributos que saem dos times do ranking, e onde o jogador está. Vazio com poucos times.
     pub stack: Vec<Vez>,
-    /// Só na aba Stack: onde gastar os materiais.
-    pub alocar: Vec<Vez>,
+    /// Só na aba Stack: o que focar.
+    pub alocar: Option<alocar::Plano>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -59,7 +59,8 @@ pub struct Trio {
 
 impl Padrao {
     pub fn imagens(&self) -> impl Iterator<Item = &str> {
-        self.ninjas.iter().map(|ninja| &*ninja.retrato).chain(self.modelo.iter().map(|membro| &*membro.retrato))
+        let do_plano = self.alocar.iter().flat_map(alocar::Plano::imagens);
+        self.ninjas.iter().map(|ninja| &*ninja.retrato).chain(self.modelo.iter().map(|membro| &*membro.retrato)).chain(do_plano)
     }
 }
 
@@ -85,13 +86,13 @@ fn nome_da_casa(casa: usize) -> String {
 }
 
 /// Um time com as quatro casas, na ordem de ação. O principal vai pela classe.
-struct Visto<'a> {
-    time: &'a TimeDoRanking,
-    ordem: Vec<(u32, usize)>,
+pub(super) struct Visto<'a> {
+    pub time: &'a TimeDoRanking,
+    pub ordem: Vec<(u32, usize)>,
 }
 
 impl<'a> Visto<'a> {
-    fn novo(time: &'a TimeDoRanking) -> Option<Self> {
+    pub fn novo(time: &'a TimeDoRanking) -> Option<Self> {
         let membros = time.ninjas.iter().copied().chain(time.principal);
         let mut ordem = membros.map(|(id, casa)| Some((id, casa.filter(|casa| *casa < ORDEM_DAS_CASAS.len())?))).collect::<Option<Vec<_>>>()?;
         ordem.sort_by_key(|(_, casa)| vez_da_casa(*casa));
@@ -125,7 +126,7 @@ pub(super) fn trios_dele(ranking: &[TimeDoRanking], ninjas: &[Ninja]) -> Vec<Tre
 }
 
 /// Interpola entre os vizinhos; `valores` em ordem e não vazio.
-fn percentil(valores: &[f64], parte: f64) -> f64 {
+pub(super) fn percentil(valores: &[f64], parte: f64) -> f64 {
     let posto = parte * (valores.len() - 1) as f64;
     let (baixo, alto) = (valores[posto.floor() as usize], valores[posto.ceil() as usize]);
     baixo + (alto - baixo) * posto.fract()
@@ -333,7 +334,7 @@ pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Result<Montagem, String>
         sobre_o_modelo,
         sobre,
         stack: stack(&vistos, &meu),
-        alocar: Vec::new(),
+        alocar: None,
     };
     let pesos = if topo > 0 { " Os 10 primeiros contam 3 vezes, até o 25º contam 2, e o resto 1." } else { "" };
     let aviso = format!("{} times do ranking.{pesos} Ser muito usado não prova que é o melhor: também conta ser fácil de conseguir.", ranking.len());

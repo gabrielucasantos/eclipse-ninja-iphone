@@ -321,13 +321,10 @@ impl Combate {
         let desde = *andamento.desde.get_or_insert(agora);
         let sabe = cena.meus.iter().chain(&cena.deles).all(|corpo| corpo.iniciativa.is_some());
         if (sabe || agora - desde >= ESPERA_DA_INICIATIVA) && !std::mem::replace(&mut andamento.avisou, true) {
-            let comeco = match cena.comeco() {
-                Some(true) => "seu time bate primeiro.",
-                Some(false) => "o inimigo bate primeiro: controle e escudo valem mais.",
-                None => "não dá para saber quem bate primeiro.",
-            };
-            tracing::warn!("Autocombate: {comeco} {:?} contra {:?}", cena.meus, cena.deles);
-            self.aviso = Some(format!("Autocombate: {comeco}"));
+            let comeco = cena.comeco().map(|meu| if meu { "seu time bate primeiro." } else { "o inimigo bate primeiro: controle e escudo valem mais." });
+            tracing::warn!("Autocombate: {} {:?} contra {:?}", comeco.unwrap_or("não dá para saber quem bate primeiro."), cena.meus, cena.deles);
+            // Sem saber, não há o que dizer ao jogador.
+            self.aviso = comeco.map(|comeco| format!("Autocombate: {comeco}"));
         }
         // Um inimigo que o jogador marcou na mão vale mais que a conta, até cair.
         let marcado = cena.deles.iter().find(|corpo| corpo.marcado).map(|corpo| corpo.pos);

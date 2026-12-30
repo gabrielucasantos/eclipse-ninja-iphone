@@ -1,7 +1,7 @@
 //! Pede ao servidor, com os comandos do próprio jogo, o que a melhor comp precisa e o jogo só carregaria ao
 //! abrir as telas dele. São só consultas, uma de cada vez.
 
-use crate::aplicar::PAGINA_DO_APICE;
+use crate::aplicar::{PAGINA_DO_APICE, VER};
 use crate::comp::alocar::extras::{DADOS_DA_PECA, Invocacao, Peca};
 use crate::comp::alocar::{Assistente, Recursos};
 use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, Ninja, TimeDoRanking, principal};
@@ -27,6 +27,8 @@ const MELHORES: f64 = 45.0;
 /// Quantos do nível do jogador, além dos melhores, e até quantos níveis de diferença.
 const DO_NIVEL: usize = 5;
 const NIVEIS_DE_DIFERENCA: f64 = 5.0;
+/// Quantos logo acima do jogador servem de objetivo para ele.
+const ACIMA: f64 = 10.0;
 /// `ProtoGetOtherPlayerInfoType.DETAIL`: a mesma consulta de quando se abre o time de outro jogador.
 const VER_O_TIME: f64 = 2.0;
 /// `NinjaSourceType.ARENA_THEME`: os ninjas que o Teste do Ápice empresta.
@@ -68,6 +70,8 @@ enum Passo {
     /// O que os ninjas usam, e as joias e runas da bolsa, para a aba Stack.
     Pecas,
     Joias,
+    /// Em que casa está cada um da formação normal.
+    Casas,
     /// As invocações do jogador, e o treino de uma delas.
     Invocacoes,
     Treino(f64),
@@ -84,7 +88,7 @@ impl Passo {
 
     /// Sem estes a comp sai do mesmo jeito.
     fn dispensavel(&self) -> bool {
-        self.do_ranking() || matches!(self, Self::Bolsa | Self::Pecas | Self::Joias | Self::Invocacoes | Self::Treino(_))
+        self.do_ranking() || matches!(self, Self::Bolsa | Self::Pecas | Self::Joias | Self::Casas | Self::Invocacoes | Self::Treino(_))
     }
 }
 
@@ -113,6 +117,11 @@ pub struct Pedidos {
     pub pecas: Option<Vec<Peca>>,
     pub joias: Option<Vec<(u32, u32, u32)>>,
     pub invocacoes: Vec<Invocacao>,
+    pub casas: Option<Vec<(u32, usize)>>,
+    /// A posição do jogador no ranking, para saber quem está logo acima.
+    meu: f64,
+    /// E a do último da lista.
+    ultimo: f64,
     times: Vec<TimeDoRanking>,
     pub apice: Option<Vec<(Ninja, u32)>>,
     /// Se tudo o que é da conta do jogador respondeu.
@@ -145,6 +154,9 @@ impl Pedidos {
             pecas: None,
             joias: None,
             invocacoes: Vec::new(),
+            casas: None,
+            meu: 0.0,
+            ultimo: 0.0,
             times: Vec::new(),
             apice: None,
             completo: da_conta,
@@ -153,7 +165,7 @@ impl Pedidos {
 
     /// Pede também o que só a aba Stack usa.
     pub fn com_stack(mut self) -> Self {
-        self.fila.extend([Passo::Pecas, Passo::Joias, Passo::Invocacoes]);
+        self.fila.extend([Passo::Pecas, Passo::Joias, Passo::Casas, Passo::Invocacoes]);
         self
     }
 
@@ -166,7 +178,7 @@ impl Pedidos {
         let texto = match self.atual.as_ref().map(|atual| &atual.passo).or(self.fila.front()) {
             Some(passo) if passo.do_ranking() => "Vendo os times do ranking…",
             Some(Passo::Bolsa | Passo::Joias) => "Vendo a sua bolsa…",
-            Some(Passo::Pecas) => "Vendo seus equipamentos…",
+            Some(Passo::Pecas | Passo::Casas) => "Vendo seus equipamentos…",
             Some(Passo::Invocacoes | Passo::Treino(_)) => "Vendo suas invocações…",
             Some(Passo::Apice) => "Vendo os ninjas do Teste do Ápice…",
             Some(Passo::Taticas | Passo::Talentos | Passo::TalentosDoApice | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
@@ -277,6 +289,7 @@ impl Pedidos {
             Passo::Pecas => pedir(player, "ninja.command::RequestNinjaPackageCommand", &[numero(1.0)]),
             // O 4 são as joias e runas; do servidor.
             Passo::Joias => pedir(player, "bag.command::GetBagTabDataCommand", &[numero(4.0), Argument::Bool(true)]),
+            Passo::Casas => pedir(player, VER, &[numero(0.0)]),
             Passo::Invocacoes => pedir(player, "throughTheBeast.command::ProtoGetAllSummonMonsterCmd", &[]),
             Passo::Treino(qual) => {
                 pedir(player, "throughTheBeast.command::BeastDevQueryCommand", &[numero(*qual), Argument::Bool(false)])
@@ -336,18 +349,13 @@ impl Pedidos {
                 self.nos = self.ajudas.as_ref().map(|_| Recursos::da_ajuda(&ler("rsp.ninjaList", &DADOS_DOS_NOS)));
             }
             Passo::Pecas => {
-                let ninjas = ler("ninjas", &["id", "equipments.id"]);
-                let donos: Vec<u32> = ninjas.iter().flat_map(|dados| {
-                    let id = dados[0].first().map_or(0, |id| *id as u32);
-                    std::iter::repeat_n(id, dados[1].len())
-                }).collect();
-                let pecas = ler("ninjas.equipments", &DADOS_DA_PECA);
-                if donos.len() == pecas.len() {
-                    let pecas = donos.into_iter().zip(&pecas).map(|(dono, dados)| Peca::do_jogo(dono, dados));
-                    self.pecas = Some(pecas.filter(|peca| (1..=5).contains(&peca.lugar)).collect());
-                } else {
-                    tracing::warn!("Pedido da comp: {} peças para {} donos", pecas.len(), donos.len());
-                }
+                let donos = ler("ninjas", &["id", "equipments.id"]);
+                self.pecas = pecas_de(&donos, &ler("ninjas.equipments", &DADOS_DA_PECA));
+            }
+            Passo::Casas => {
+                let casas = ler("formation.arranges", &["ninjaId", "location"]);
+                let casas = casas.iter().filter_map(|dados| Some((*dados[0].first()? as u32, *dados[1].first()? as usize))).collect::<Vec<_>>();
+                self.casas = Some(casas).filter(|casas| !casas.is_empty());
             }
             Passo::Joias => {
                 let numero = |dados: &Dados, i: usize| dados[i].first().map_or(0, |valor| *valor as u32);
@@ -379,6 +387,8 @@ impl Pedidos {
                 let meu = meu.first().and_then(|dados| dados[0].first()).copied().unwrap_or(0.0);
                 // Com a conta guardada só o ranking é pedido, e o nível ainda não foi lido.
                 let nivel = self.nivel.or_else(|| nivel_do_jogador(player)).map_or(0.0, f64::from);
+                self.meu = meu;
+                self.ultimo = lista.iter().filter_map(|dados| dados[0].first()).copied().fold(0.0, f64::max);
                 self.fila.extend(quem_ver(&lista, meu, nivel).into_iter().map(Passo::Time));
             }
             Passo::Time([posicao, ..]) => {
@@ -392,6 +402,13 @@ impl Pedidos {
                 time.fichas = fichas.iter().filter_map(|dados| Ninja::do_jogo(dados)).filter(|ninja| ninja.id > 0).collect();
                 let talentos = ler("data", &["roleTalentAwakenSkill", "roleTalentCommonSkill", "roleTalentSkill"]);
                 time.talentos = talentos.into_iter().flatten().flatten().map(|id| id as u32).filter(|id| *id > 0).collect();
+                time.perto = perto(*posicao, self.meu, self.ultimo);
+                if time.perto {
+                    let donos = ler("data.ninjaInfos", &["id", "equipments.id"]);
+                    time.pecas = pecas_de(&donos, &ler("data.ninjaInfos.equipments", &DADOS_DA_PECA)).unwrap_or_default();
+                    let no_time = |id: u32| principal(id).is_some() || time.ninjas.iter().any(|(outro, _)| *outro == id);
+                    time.pecas.retain(|peca| no_time(peca.ninja));
+                }
                 if !time.ninjas.is_empty() {
                     self.times.push(time);
                 }
@@ -469,20 +486,41 @@ fn nivel_do_jogador(player: &mut Player) -> Option<u32> {
     dados[1].first().map(|nivel| *nivel as u32)
 }
 
-/// Os primeiros do ranking e alguns do `nivel` do jogador, que fica em `meu`; 0 é fora do ranking. Se a lista veio
-/// sem os níveis, em vez destes vão os que estão logo acima dele.
+/// Se a posição é uma das `ACIMA` antes da do jogador, que fica em `meu`; 0 é fora do ranking, e aí valem as últimas da
+/// lista. Quem já está no topo se compara com o topo.
+fn perto(posicao: f64, meu: f64, ultimo: f64) -> bool {
+    let meu = if meu < 1.0 { ultimo + 1.0 } else { meu.min(ultimo + 1.0) };
+    let primeira = (meu - ACIMA).max(1.0);
+    posicao != meu && (primeira..=primeira + ACIMA).contains(&posicao)
+}
+
+/// As peças de cada um; `donos` traz o ninja e o número das peças dele. Nada se as listas não casam.
+fn pecas_de(donos: &[Dados], pecas: &[Dados]) -> Option<Vec<Peca>> {
+    let donos: Vec<u32> = donos.iter().flat_map(|dados| {
+        let id = dados[0].first().map_or(0, |id| *id as u32);
+        std::iter::repeat_n(id, dados[1].len())
+    }).collect();
+    if donos.len() != pecas.len() {
+        tracing::warn!("Pedido da comp: {} peças para {} donos", pecas.len(), donos.len());
+        return None;
+    }
+    let pecas = donos.into_iter().zip(pecas).map(|(dono, dados)| Peca::do_jogo(dono, dados));
+    Some(pecas.filter(|peca| (1..=5).contains(&peca.lugar)).collect())
+}
+
+/// Os primeiros do ranking, os logo acima do jogador e alguns do `nivel` dele.
 fn quem_ver(lista: &[Dados], meu: f64, nivel: f64) -> Vec<[f64; 4]> {
     let numero = |dados: &Dados, i: usize| dados.get(i).and_then(|valores| valores.first()).copied().unwrap_or(0.0);
     let outros = lista.iter().filter(|dados| numero(dados, 0) >= 1.0 && numero(dados, 0) != meu && numero(dados, 1) > 0.0);
-    let (mut quem, mut resto): (Vec<_>, Vec<_>) = outros.partition(|dados| numero(dados, 0) <= MELHORES);
+    let ultimo = lista.iter().map(|dados| numero(dados, 0)).fold(0.0, f64::max);
+    let (mut quem, mut resto): (Vec<_>, Vec<_>) = outros.partition(|dados| numero(dados, 0) <= MELHORES || perto(numero(dados, 0), meu, ultimo));
     let da_posicao = |dados: &Dados| (numero(dados, 0) - meu).abs();
     if nivel > 0.0 && lista.iter().any(|dados| numero(dados, 4) > 0.0) {
         let diferenca = |dados: &Dados| (numero(dados, 4) - nivel).abs();
         resto.retain(|dados| diferenca(dados) <= NIVEIS_DE_DIFERENCA);
         resto.sort_by(|a, b| diferenca(a).total_cmp(&diferenca(b)).then(da_posicao(a).total_cmp(&da_posicao(b))));
     } else {
-        resto.retain(|dados| numero(dados, 0) < meu);
-        resto.sort_by(|a, b| da_posicao(a).total_cmp(&da_posicao(b)));
+        resto.clear();
     }
     quem.extend(resto.into_iter().take(DO_NIVEL));
     quem.into_iter().map(|dados| [0, 1, 2, 3].map(|i| numero(dados, i))).collect()
@@ -617,16 +655,21 @@ pub mod tests {
             let quem = quem_ver(lista, meu, nivel);
             let topo: Vec<f64> = quem.iter().map(|dados| dados[0]).filter(|posicao| *posicao <= MELHORES).collect();
             assert_eq!(topo, (1..=45).map(f64::from).filter(|posicao| *posicao != meu).collect::<Vec<_>>());
+            // Os dez logo acima vêm em seguida; fora do ranking, os dez últimos.
+            let acima: Vec<f64> = quem[topo.len()..topo.len() + 10].iter().map(|dados| dados[0]).collect();
+            let fim = if meu == 0.0 { 81.0 } else { meu };
+            assert_eq!(acima, (1..=10).map(|i| fim - 11.0 + f64::from(i)).collect::<Vec<_>>());
             assert!(quem.iter().all(|dados| dados[1] == dados[0] + 100.0));
-            quem[topo.len()..].iter().map(|dados| dados[0]).collect()
+            quem[topo.len() + 10..].iter().map(|dados| dados[0]).collect()
         };
         // Os que estão logo acima são fracos; os do nível dele estão espalhados.
         let mistura = lista(|i| match i { 50 | 65 => 69.0, 75 => 71.0, 78 => 64.0, 55 => 75.0, _ => 45.0 });
-        assert_eq!(extras(&mistura, 70.0, 69.0), [65.0, 50.0, 75.0, 78.0]);
+        assert_eq!(extras(&mistura, 70.0, 69.0), [50.0, 75.0, 78.0]);
         // Fora do ranking também vale, e nunca passam de cinco.
         assert_eq!(extras(&lista(|_| 69.0), 0.0, 69.0), [46.0, 47.0, 48.0, 49.0, 50.0]);
-        // Sem os níveis, os de logo acima.
-        assert_eq!(extras(&lista(|_| 0.0), 70.0, 69.0), [69.0, 68.0, 67.0, 66.0, 65.0]);
+        // Sem os níveis, só os de logo acima. No topo, os outros do topo.
+        assert!(extras(&lista(|_| 0.0), 70.0, 69.0).is_empty());
+        assert_eq!((1..=80).filter(|i| perto(f64::from(*i), 3.0, 80.0)).collect::<Vec<_>>(), [1, 2, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]

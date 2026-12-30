@@ -656,7 +656,7 @@ impl Jogo {
         let arquivo_das_ajudas = publicacao.armazem.ao_lado(&format!("ajuda-ninja-{}.json", sessao.apelido()));
         let arquivo_dos_recursos = publicacao.armazem.ao_lado(&format!("recursos-{}.json", sessao.apelido()));
         let recursos = std::fs::read(&arquivo_dos_recursos).ok().and_then(|lido| serde_json::from_slice(&lido).ok()).unwrap_or_default();
-        let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("times-do-ranking-3-{}.json", sessao.apelido()));
+        let arquivo_do_ranking = publicacao.armazem.ao_lado(&format!("times-do-ranking-4-{}.json", sessao.apelido()));
         let anotador = Anotador::novo(publicacao.armazem.ao_lado(&format!("lutas-{}.json", sessao.apelido())));
         let mixer = AudioMixer::new(2, crate::AMOSTRAS_POR_SEGUNDO);
         let som = mixer.proxy();
@@ -770,13 +770,14 @@ impl Jogo {
             self.trocar_recursos(Recursos { ajuda, ..self.recursos.clone() });
         }
         let invocacoes = std::mem::take(&mut pedidos.invocacoes);
-        if pedidos.pecas.is_some() && pedidos.joias.is_some() && !invocacoes.is_empty() {
+        if pedidos.pecas.is_some() && pedidos.joias.is_some() && pedidos.casas.is_some() && !invocacoes.is_empty() {
             self.recursos_em = Some(Instant::now());
         }
         let antes = self.recursos.clone();
         self.trocar_recursos(Recursos {
             pecas: pedidos.pecas.take().unwrap_or(antes.pecas),
             joias: pedidos.joias.take().unwrap_or(antes.joias),
+            casas: pedidos.casas.take().unwrap_or(antes.casas),
             invocacoes: if invocacoes.is_empty() { antes.invocacoes } else { invocacoes },
             ..antes
         });

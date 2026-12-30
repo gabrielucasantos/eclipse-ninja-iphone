@@ -29,7 +29,7 @@ const PASSOS_NO_MAXIMO: usize = 20;
 
 const MEXER: &str = "ninja.command::OperateFormationCommand";
 /// Só este diz como a formação está: o de baixo esconde os erros e pode repetir uma velha.
-const VER: &str = "ninja.command::RequestFormationCommand";
+pub const VER: &str = "ninja.command::RequestFormationCommand";
 const VER_NINJAS: &str = "ninja.command::RequestFormationTroopCommand";
 
 /// O tema do Teste do Ápice de agora, se o jogador já abriu a tela dele, e os que têm as regras que a comp segue: um

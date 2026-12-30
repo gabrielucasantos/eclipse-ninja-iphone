@@ -549,12 +549,13 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
     let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, recursos, apice: _, patente: _, registro: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
-        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; peças: {}; joias: {}; invocações: {}; em luta: {em_luta}",
+        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}, {} de perto com peças; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; peças: {}; joias: {}; invocações: {}; em luta: {em_luta}",
         ninjas.len(),
         formacao.len(),
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
         ninjas.iter().filter(|ninja| !ninja.despertas.is_empty()).count(),
         ranking.as_ref().map(Vec::len),
+        ranking.iter().flatten().filter(|time| time.perto && !time.pecas.is_empty()).count(),
         bolsa.as_ref().map(|bolsa| (bolsa.itens.len(), bolsa.cartas.len())),
         recursos.ajuda.len(),
         recursos.pergaminhos.len(),
