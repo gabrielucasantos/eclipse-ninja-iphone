@@ -548,7 +548,7 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
     let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, recursos, invocacoes: _, apice: _, patente: _, registro: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
-        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}, {} de perto com peças; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; peças: {}; joias: {}; invocações: {}; em luta: {em_luta}",
+        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}, {} de perto com peças; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; peças: {}; joias: {}; invocações: {}; Myoboku: {:?}; em luta: {em_luta}",
         ninjas.len(),
         formacao.len(),
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
@@ -560,7 +560,8 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
         recursos.pergaminhos.len(),
         recursos.pecas.len(),
         recursos.joias.len(),
-        recursos.invocacoes.len()
+        recursos.invocacoes.len(),
+        recursos.myoboku.iter().map(|treino| (treino.qual, treino.pagina, treino.feitos, treino.faltam.first().map(|ponto| ponto.custo))).collect::<Vec<_>>()
     );
     app.rede.spawn(async move {
         let resultado = async {
@@ -573,6 +574,9 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
                 for caminho in [comp::evoluir::ALBUM, comp::evoluir::LOJA] {
                     origens.extend(publicacao.atender(caminho, 0).await.ok().flatten());
                 }
+            }
+            // A Stack conta os pacotes do Monte Myoboku.
+            if matches!(aba, comp::Aba::Evoluir | comp::Aba::Stack) {
                 for caminho in comp::pacotes::ARQUIVOS {
                     da_bolsa.extend(publicacao.atender(caminho, 0).await.ok().flatten());
                 }
