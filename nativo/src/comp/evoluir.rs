@@ -295,7 +295,7 @@ fn conselho(principais: &[Principal], times: usize) -> String {
 
 /// O que pegar nos pacotes da bolsa. `ganhos` tem os ninjas testados que o jogador não tem.
 /// Primeiro o plano, que gasta cada pacote uma vez; depois as outras opções dos mesmos pacotes, da melhor à pior.
-fn resgatar(fichas: &Fichas, guardados: &Guardados, ganhos: &HashMap<u32, f64>) -> (Vec<Resgate>, String) {
+fn resgatar(fichas: &Fichas, guardados: &Guardados, ganhos: &HashMap<u32, f64>, tem: impl Fn(u32) -> bool) -> (Vec<Resgate>, String) {
     if guardados.pacotes() == 0 {
         return (Vec::new(), "Você não tem baús nem pacotes de escolher ninja na bolsa.".into());
     }
@@ -321,11 +321,9 @@ fn resgatar(fichas: &Fichas, guardados: &Guardados, ganhos: &HashMap<u32, f64>) 
     let fecha = |ninja: u32| plano.iter().any(|escolha| escolha.ninja == ninja && escolha.fica >= escolha.precisa);
     let linha = |escolha: &Escolha, no_plano: bool| {
         let conta = format!("{} de {} fragmentos", escolha.fica, escolha.precisa);
-        let onde = match escolha.quantos {
-            1 => escolha.pacote.clone(),
-            quantos => format!("{} ({quantos} unidades)", escolha.pacote),
-        };
+        let onde = escolha.onde();
         let como = match (no_plano, plano.is_empty()) {
+            _ if escolha.inteiro => format!("Abra {onde}: fica com {conta}."),
             (true, _) => format!("Escolha em {onde}: fica com {conta}."),
             (false, true) => format!("Opção de {onde}: ficaria com {conta}."),
             (false, false) => format!("Outra opção de {onde}: ficaria com {conta}."),
@@ -340,10 +338,18 @@ fn resgatar(fichas: &Fichas, guardados: &Guardados, ganhos: &HashMap<u32, f64>) 
     };
     let fora_do_plano = opcoes.iter().filter(|(ninja, ..)| plano.iter().all(|escolha| escolha.ninja != *ninja));
     let outras: Vec<Escolha> = fora_do_plano.filter_map(|(ninja, ..)| guardados.so_nele(*ninja)).collect();
-    let linhas = plano.iter().map(|escolha| linha(escolha, true)).chain(outras.iter().map(|escolha| linha(escolha, false)));
-    let resgates: Vec<Resgate> = linhas.take(LINHAS_DE_PACOTES).collect();
+    let linhas = plano.iter().map(|escolha| (escolha, true)).chain(outras.iter().map(|escolha| (escolha, false)));
+    let linhas: Vec<_> = linhas.take(LINHAS_DE_PACOTES).collect();
+    let resgates: Vec<Resgate> = linhas.iter().map(|(escolha, no_plano)| linha(escolha, *no_plano)).collect();
+    // Quem não coube na lista ou não entrou nas lutas também está ali para escolher, e o jogador precisa saber.
+    let mut fora = guardados.ninjas();
+    fora.retain(|ninja| !tem(*ninja) && linhas.iter().all(|(escolha, _)| escolha.ninja != *ninja));
+    fora.sort_by(|a, b| forca(*b).total_cmp(&forca(*a)).then(a.cmp(b)));
+    let fora: Vec<&str> = fora.iter().filter_map(|ninja| Some(fichas.ninjas.get(ninja)?.nome.as_str())).collect();
 
-    let mut sobre = if resgates.is_empty() {
+    let mut sobre = if resgates.is_empty() && !fora.is_empty() {
+        "A conta não chegou aos ninjas dos seus pacotes.".to_owned()
+    } else if resgates.is_empty() {
         "Você já tem os ninjas dos seus pacotes: use nos fragmentos de quem joga na sua comp.".to_owned()
     } else if plano.is_empty() {
         "Nenhum ninja novo dos seus pacotes melhora a sua comp do PvP: use nos fragmentos de quem já joga nela.".to_owned()
@@ -354,6 +360,9 @@ fn resgatar(fichas: &Fichas, guardados: &Guardados, ganhos: &HashMap<u32, f64>) 
     };
     if sobram > 0 && !plano.is_empty() {
         sobre += &format!(" Outros pacotes ({sobram}): use nos fragmentos de quem já joga.");
+    }
+    if !fora.is_empty() {
+        sobre += &format!(" Seus pacotes também dão: {}.", fora.join(", "));
     }
     (resgates, sobre)
 }
@@ -419,8 +428,8 @@ fn invocar(busca: &Busca, base: &(Time, f64), catalogo: &Catalogo, bolsa: &Bolsa
     let nome = |qual: u32| catalogo.invocacoes.get(&qual).cloned().unwrap_or_default();
     let linha = |verbo: &str, escolha: &Escolha| {
         let (_, vence, usam) = opcoes.iter().find(|(qual, ..)| *qual == escolha.ninja)?;
-        let unidades = if escolha.quantos > 1 { format!(" ({} unidades)", escolha.quantos) } else { String::new() };
-        let mut como = format!("{verbo} {}{unidades}: fica com {} de {} fragmentos.", escolha.pacote, escolha.fica, escolha.precisa);
+        let verbo = if escolha.inteiro { "Abra" } else { verbo };
+        let mut como = format!("{verbo} {}: fica com {} de {} fragmentos.", escolha.onde(), escolha.fica, escolha.precisa);
         if escolha.misto {
             como += " Este pacote também dá ninja: só dá para escolher um.";
         }
@@ -486,8 +495,8 @@ pub(super) fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool
     outros.sort_by(|a, b| forca(*b).total_cmp(&forca(*a)).then(a.cmp(b)));
     let emprestar = |ids: &mut dyn Iterator<Item = u32>| -> Vec<Ninja> { ids.map(|id| Ninja { id, nivel, ..Ninja::default() }).collect() };
     let todos = || do_topo.iter().chain(&dos_pacotes).chain(&outros).copied();
-    // Nas lutas, que demoram, só os do topo, os melhores dos pacotes e os mais fortes de todos os servidores.
-    let nas_lutas = do_topo.iter().chain(dos_pacotes.iter().take(DOS_PACOTES)).chain(outros.iter().filter(|id| forca(**id) >= meta::FORTE));
+    // Nas lutas, que demoram, só os melhores dos pacotes, que já são dele, os do topo e os mais fortes de todos os servidores.
+    let nas_lutas = dos_pacotes.iter().take(DOS_PACOTES).chain(&do_topo).chain(outros.iter().filter(|id| forca(**id) >= meta::FORTE));
     let emprestados = emprestar(&mut nas_lutas.copied().take(NAS_LUTAS));
 
     // As táticas e a ajuda ninja somam pontos na escala de um ninja evoluído: aqui pesariam demais.
@@ -517,7 +526,7 @@ pub(super) fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool
     let mut com_eles: Vec<(u32, f64, Time)> = com_eles.into_iter().flatten().collect();
     let ganhos: HashMap<u32, f64> = com_eles.iter().map(|(id, ganho, _)| (*id, *ganho)).collect();
     let (resgates, sobre_os_resgates) = match &guardados {
-        Some(guardados) => resgatar(fichas, guardados, &ganhos),
+        Some(guardados) => resgatar(fichas, guardados, &ganhos, tem),
         None => (Vec::new(), format!("O jogo não mandou a sua bolsa. {tente}")),
     };
     let nome = |id: u32| fichas.ninjas.get(&id).map_or_else(String::new, |ficha| ficha.nome.clone());

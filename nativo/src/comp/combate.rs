@@ -26,8 +26,6 @@ const RESPOSTA: Duration = Duration::from_secs(3);
 const TENTATIVAS: u32 = 3;
 /// Leituras seguidas sem resposta antes de desistir.
 const FALHAS: u32 = 5;
-/// Quanto esperar a iniciativa de todos antes de dizer que não dá para saber quem começa.
-const ESPERA_DA_INICIATIVA: Duration = Duration::from_secs(5);
 /// O chakra que volta a cada rodada.
 const CHAKRA_POR_RODADA: i32 = 20;
 
@@ -137,13 +135,6 @@ impl Cena {
     fn vantagem(&self) -> f64 {
         let vidas = |corpos: &[Corpo]| corpos.iter().filter(|corpo| !corpo.invocado).map(|corpo| corpo.vida).sum::<f64>();
         vidas(&self.meus) - vidas(&self.deles)
-    }
-
-    /// Se o primeiro a agir é do jogador. Nada se o jogo não disse a iniciativa ou se empatou.
-    fn comeco(&self) -> Option<bool> {
-        let maior = |corpos: &[Corpo]| corpos.iter().map(|corpo| corpo.iniciativa).collect::<Option<Vec<_>>>()?.into_iter().reduce(f64::max);
-        let (minha, dele) = (maior(&self.meus)?, maior(&self.deles)?);
-        (minha != dele).then_some(minha > dele)
     }
 
     /// Que parte dos inimigos age depois de quem está em `pos`.
@@ -273,9 +264,7 @@ fn ver_a_luta(player: &mut Player) -> Option<Option<Luta>> {
 /// A luta que está na tela.
 #[derive(Debug, Default)]
 struct Andamento {
-    /// Quando os dois times apareceram.
-    desde: Option<Instant>,
-    /// Já disse quem começa.
+    /// Já deu o aviso do começo da luta.
     avisou: bool,
     /// O alvo que o app marcou.
     alvo: Option<i32>,
@@ -358,17 +347,12 @@ impl Combate {
         {
             self.aprendizado.anotar(Rodada { luta: andamento.quando, contra_jogador, usadas, ganho: UMA_VIDA * vidas });
         }
-        let desde = *andamento.desde.get_or_insert(agora);
-        let sabe = cena.meus.iter().chain(&cena.deles).all(|corpo| corpo.iniciativa.is_some());
-        if (sabe || agora - desde >= ESPERA_DA_INICIATIVA) && !std::mem::replace(&mut andamento.avisou, true) {
-            let comeco = cena.comeco().map(|meu| if meu { "seu time bate primeiro." } else { "o inimigo bate primeiro: controle e escudo valem mais." });
-            tracing::warn!("Autocombate: {} {:?} contra {:?}", comeco.unwrap_or("não dá para saber quem bate primeiro."), cena.meus, cena.deles);
-            // Sem saber, não há o que dizer ao jogador.
-            let aprendeu = match self.aprendizado.quantas(contra_jogador) {
-                0 => String::new(),
-                rodadas => format!(" Já aprendeu com {rodadas} rodadas."),
-            };
-            self.aviso = comeco.map(|comeco| format!("Autocombate: {comeco}{aprendeu}"));
+        if !std::mem::replace(&mut andamento.avisou, true) {
+            tracing::warn!("Autocombate: {:?} contra {:?}", cena.meus, cena.deles);
+            self.aviso = Some(match self.aprendizado.quantas(contra_jogador) {
+                0 => "Autocombate: ainda não aprendeu nenhuma rodada deste tipo de luta.".into(),
+                rodadas => format!("Autocombate: já aprendeu com {rodadas} rodadas."),
+            });
         }
         // Um inimigo que o jogador marcou na mão vale mais que a conta, até cair.
         let marcado = cena.deles.iter().find(|corpo| corpo.marcado).map(|corpo| corpo.pos);
@@ -557,14 +541,13 @@ mod tests {
     }
 
     #[test]
-    fn sabe_quem_comeca() {
+    fn sabe_quem_age_depois() {
         let mut cena = cena(0, &[]);
-        assert_eq!(cena.comeco(), Some(true));
         assert_eq!((cena.agem_depois(1), cena.agem_depois(99)), (1.0, 0.5));
         cena.deles[2].iniciativa = Some(50.0);
-        assert_eq!((cena.comeco(), cena.agem_depois(1)), (Some(false), 0.75));
+        assert_eq!(cena.agem_depois(1), 0.75);
         cena.deles[2].iniciativa = None;
-        assert_eq!(cena.comeco(), None);
+        assert_eq!(cena.agem_depois(1), 0.875);
     }
 
     /// Com as classes imitadas: só joga na luta dele, uma tecla por vez, e respeita o automático do jogo.
@@ -591,7 +574,7 @@ mod tests {
         // A segunda trava, por isso vai antes da primeira; a terceira está em recarga.
         assert_eq!(chamar(&mut player, "usadas(0)"), "2 1");
         assert_eq!(chamar(&mut player, "marcados(0)"), "102");
-        assert_eq!(modo.aviso().as_deref(), Some("Autocombate: seu time bate primeiro."));
+        assert_eq!(modo.aviso().as_deref(), Some("Autocombate: ainda não aprendeu nenhuma rodada deste tipo de luta."));
         // Na rodada seguinte aprende com a que passou: cada um dos quatro inimigos perdeu metade da vida.
         assert_eq!(modo.aprendizado.quantas(false), 0);
         chamar(&mut player, "virar(0)");

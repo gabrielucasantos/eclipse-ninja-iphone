@@ -808,8 +808,6 @@ private final class Memoria {
     }
     var aoMudarOAutocombate: (Bool) -> Void = { _ in }
     private var prontas: [String: CompViewController.Resposta] = [:]
-    /// As que abrem sem pedir nada ao jogo: todas, até o jogador recarregar uma.
-    private var emDia: Set<String> = []
     /// Onde ficam para a próxima partida; nada nos exemplos da prova.
     private let pasta: URL?
 
@@ -828,7 +826,6 @@ private final class Memoria {
     /// `json` é a resposta como veio do motor, para o arquivo.
     func guardar(_ resposta: CompViewController.Resposta, em arquivo: String, json: String? = nil) {
         prontas[arquivo] = resposta
-        emDia.insert(arquivo)
         guard let pasta, let json else { return }
         try? FileManager.default.createDirectory(at: pasta, withIntermediateDirectories: true)
         try? Data(json.utf8).write(to: pasta.appendingPathComponent(arquivo), options: .atomic)
@@ -838,20 +835,8 @@ private final class Memoria {
         if prontas[arquivo] == nil, let pasta, let dados = try? Data(contentsOf: pasta.appendingPathComponent(arquivo)),
            let resposta = try? JSONDecoder().decode(CompViewController.Resposta.self, from: dados) {
             prontas[arquivo] = resposta
-            emDia.insert(arquivo)
         }
         return prontas[arquivo]
-    }
-
-    func pronta(_ arquivo: String) -> CompViewController.Resposta? {
-        let resposta = ultima(arquivo)
-        return emDia.contains(arquivo) ? resposta : nil
-    }
-
-    /// Recarregar uma tela deixa as outras velhas também: cada uma pede tudo de novo quando abrir.
-    func vencer() {
-        emDia = []
-        if let pasta { try? FileManager.default.removeItem(at: pasta) }
     }
 }
 
@@ -1873,6 +1858,8 @@ final class CompViewController: UIViewController {
                     struct Nivel: Decodable {
                         let nome, imagem: String
                         let hoje, meta: Int
+                        /// As peças abaixo da meta, com o nível de cada uma.
+                        let faltam: String
                     }
                     let nome, imagem, texto: String
                     /// Onde começar; só um.
@@ -1956,8 +1943,7 @@ final class CompViewController: UIViewController {
     /// Vai e volta entre a comp do PvP e o que focar.
     private lazy var stack = botao("Stack", nil) { $0.montar($0.destino == .pvp ? .stack : .pvp) }
     private lazy var refazer = icone("Montar de novo", "arrow.clockwise") {
-        $0.memoria.vencer()
-        $0.montar($0.destino, patente: $0.qualPatente)
+        $0.montar($0.destino, patente: $0.qualPatente, deNovo: true)
     }
     private let aplicar = PainelViewController.botaoCheio("Aplicar no jogo")
     private lazy var aplicador = Aplicador(self)
@@ -2119,7 +2105,8 @@ final class CompViewController: UIViewController {
         recado.numberOfLines = 0
     }
 
-    private func montar(_ destino: Destino, patente: Int = 0) {
+    /// Abre a que está salva; só pede tudo ao jogo se não há nenhuma ou com `deNovo`.
+    private func montar(_ destino: Destino, patente: Int = 0, deNovo: Bool = false) {
         limpar()
         self.destino = destino
         qualPatente = patente
@@ -2130,8 +2117,7 @@ final class CompViewController: UIViewController {
         stack.isHidden = destino != .pvp && destino != .stack
         stack.configuration?.attributedTitle = PainelViewController.negrito(destino == .pvp ? "Stack" : "PvP", 13)
         if destino == .apice { UserDefaults.standard.set(escolhida.nome, forKey: "patente") }
-        // O do Ápice muda a cada luta: é sempre montado de novo.
-        if destino != .apice, let pronta = memoria.pronta(escolhida.arquivo) { return abrir(pronta) }
+        if !deNovo, let salva = memoria.ultima(escolhida.arquivo) { return abrir(salva) }
         recado.text = demora
         en_montar_comp(Int32(Self.opcoes[destino.rawValue].aba), Int32(patente))
         espera = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] relogio in
@@ -2170,10 +2156,15 @@ final class CompViewController: UIViewController {
     /// `nova` é o JSON da que acabou de chegar do motor.
     private func abrir(_ resposta: Resposta, nova: String? = nil) {
         guard let montagem = resposta.montagem, !montagem.sugestoes.isEmpty || montagem.evolucao != nil || montagem.padrao != nil else {
-            recado.text = resposta.erro ?? "Não deu para montar os times."
+            let erro = resposta.erro ?? "Não deu para montar os times."
+            // Recarregar e falhar não some com a que já estava salva.
+            let salva = nova == nil ? nil : memoria.ultima(escolhida.arquivo)
+            if let salva { abrir(salva) }
+            recado.text = salva == nil ? erro : "\(erro) Esta é a última salva."
+            recado.isHidden = false
             return
         }
-        // No meio de uma luta o jogo não responde, e a comp sai de dados velhos: a próxima abertura tenta de novo.
+        // No meio de uma luta o jogo não responde, e a comp sai de dados velhos: não troca a que está salva.
         if let nova, !en_numeros().em_luta { memoria.guardar(resposta, em: escolhida.arquivo, json: nova) }
         titulo = montagem.titulo
         imagens = (resposta.imagens ?? [:]).compactMapValues { UIImage(data: Data($0)) }
@@ -2289,7 +2280,7 @@ final class CompViewController: UIViewController {
         let usado = #"{"nome": "Kakuzu [Earth Grudge Fear]", "retrato": "", "onde": "Age em 1º (16), 2º (8). Casa mais usada: na frente em cima (7).", "tem": true, "times": 24, "no_topo": 10}"#
         let falta = #"{"nome": "Sasuke [Susano'o]", "retrato": "", "onde": "Age em 1º (4), 2º (3), 3º (1). Casa mais usada: na frente embaixo (2).", "tem": false, "times": 8, "no_topo": 6}"#
         let ordem = #"{"quem": "Kakuzu 16, Sasuke 4, Pain - Tendo 3", "onde": "Fica na frente 22, no meio 3."}"#
-        let plano = #"{"resumo": "Comece pelo 1: é o que mais dá 1º ataque (+212) com o que já está na sua bolsa.", "objetivo": {"resumo": "Para brigar com os 10 times logo acima de você no ranking geral: suba em Gaara, 1º do seu time a atacar, 3 níveis de runas de Iniciativa, 12 níveis de magatamas e 4 níveis de encantamento da cabeça.", "sobre": "Hoje → o nível que metade dos 10 times logo acima de você no ranking geral já tem em cada vez de atacar. São os níveis somados das 5 peças; o encantamento é só o da cabeça.", "alvos": [{"nome": "Gaara", "imagem": "", "texto": "Foque aqui primeiro. Faltam 3 metas", "foco": true, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 3, "meta": 6}, {"nome": "Magatamas", "imagem": "", "hoje": 98, "meta": 110}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 8, "meta": 12}, {"nome": "Refino", "imagem": "", "hoje": 9, "meta": 9}]}, {"nome": "Mei Terumi", "imagem": "", "texto": "Faltam 2 metas", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 0, "meta": 5}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 6}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 10, "meta": 10}, {"nome": "Refino", "imagem": "", "hoje": 8, "meta": 8}]}, {"nome": "Seu personagem", "imagem": "", "texto": "Falta 1 meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 5, "meta": 5}, {"nome": "Magatamas", "imagem": "", "hoje": 6, "meta": 6}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 9, "meta": 9}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 8}]}, {"nome": "Danzo Shimura", "imagem": "", "texto": "Tudo na meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 4, "meta": 4}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 5}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 7, "meta": 6}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 7}]}]}, "focos": [{"quando": "agora", "titulo": "Evolua a Ajuda Ninja", "imagem": "", "ganho": "+212", "sobre": "Gasta 146 de 150 Poções de Treino.", "passos": [{"imagem": "", "nome": "Mei Terumi", "texto": "nível 3 nó 2 → nível 4 nó 6", "ganho": "+94"}]}, {"quando": "agora", "titulo": "Suba as Runas de Iniciativa", "imagem": "", "ganho": "+75", "sobre": "Use as runas de Iniciativa que estão na bolsa.", "passos": [{"imagem": "", "nome": "Troque: cabeça de seu personagem", "texto": "nível 2 → a de nível 5 da bolsa", "ganho": "+65"}]}, {"quando": "juntar", "titulo": "Suba os Pergaminhos Secretos", "imagem": "", "ganho": "+18", "sobre": "Falta juntar 3 Elixires de Mantra.", "passos": [{"imagem": "", "nome": "Detonação", "texto": "nível 2 → nível 3", "ganho": "+18"}]}, {"quando": "outros", "titulo": "Refine os equipamentos", "imagem": "", "ganho": "", "sobre": "A peça mais fraca que cada runa sua refina.", "passos": [{"imagem": "", "nome": "armadura de Kakuzu", "texto": "nível 5 → nível 6", "ganho": ""}]}], "avisos": ["Abra a tela do Pergaminho Secreto no jogo e monte de novo."]}"#
+        let plano = #"{"resumo": "Comece pelo 1: é o que mais dá 1º ataque (+212) com o que já está na sua bolsa.", "objetivo": {"resumo": "Para brigar com os 10 times logo acima de você no ranking geral: suba em Gaara, 1º do seu time a atacar, runas de Iniciativa até o nível 6, magatamas até o nível 7 e encantamento da cabeça até o nível 12.", "sobre": "Seu nível mais baixo hoje → o nível em que colocar as peças, que é o que metade dos 10 times logo acima de você no ranking geral já usa em cada vez de atacar.", "alvos": [{"nome": "Gaara", "imagem": "", "texto": "Foque aqui primeiro. Faltam 3 metas", "foco": true, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 3, "meta": 6, "faltam": "cabeça 3/5, arma 3 e acessório 3"}, {"nome": "Magatamas", "imagem": "", "hoje": 4, "meta": 7, "faltam": "cabeça 4/6, arma 4 e acessório 4"}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 8, "meta": 12, "faltam": "cabeça 8"}, {"nome": "Refino", "imagem": "", "hoje": 9, "meta": 9, "faltam": ""}]}, {"nome": "Mei Terumi", "imagem": "", "texto": "Faltam 2 metas", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 0, "meta": 5, "faltam": "cabeça vazio, arma vazio e acessório 4"}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 6, "faltam": "cabeça 5, arma 5 e acessório 5"}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 10, "meta": 10, "faltam": ""}, {"nome": "Refino", "imagem": "", "hoje": 8, "meta": 8, "faltam": ""}]}, {"nome": "Seu personagem", "imagem": "", "texto": "Falta 1 meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 5, "meta": 5, "faltam": ""}, {"nome": "Magatamas", "imagem": "", "hoje": 6, "meta": 6, "faltam": ""}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 9, "meta": 9, "faltam": ""}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 8, "faltam": "cabeça 7, arma 7 e acessório 7"}]}, {"nome": "Danzo Shimura", "imagem": "", "texto": "Tudo na meta", "foco": false, "metas": [{"nome": "Runas de Iniciativa", "imagem": "", "hoje": 4, "meta": 4, "faltam": ""}, {"nome": "Magatamas", "imagem": "", "hoje": 5, "meta": 5, "faltam": ""}, {"nome": "Encantamento da cabeça", "imagem": "", "hoje": 7, "meta": 6, "faltam": ""}, {"nome": "Refino", "imagem": "", "hoje": 7, "meta": 7, "faltam": ""}]}]}, "focos": [{"quando": "agora", "titulo": "Evolua a Ajuda Ninja", "imagem": "", "ganho": "+212", "sobre": "Gasta 146 de 150 Poções de Treino.", "passos": [{"imagem": "", "nome": "Mei Terumi", "texto": "nível 3 nó 2 → nível 4 nó 6", "ganho": "+94"}]}, {"quando": "agora", "titulo": "Suba as Runas de Iniciativa", "imagem": "", "ganho": "+75", "sobre": "Use as runas de Iniciativa que estão na bolsa.", "passos": [{"imagem": "", "nome": "Troque: cabeça de seu personagem", "texto": "nível 2 → a de nível 5 da bolsa", "ganho": "+65"}]}, {"quando": "juntar", "titulo": "Suba os Pergaminhos Secretos", "imagem": "", "ganho": "+18", "sobre": "Falta juntar 3 Elixires de Mantra.", "passos": [{"imagem": "", "nome": "Detonação", "texto": "nível 2 → nível 3", "ganho": "+18"}]}, {"quando": "outros", "titulo": "Refine os equipamentos", "imagem": "", "ganho": "", "sobre": "A peça mais fraca que cada runa sua refina.", "passos": [{"imagem": "", "nome": "armadura de Kakuzu", "texto": "nível 5 → nível 6", "ganho": ""}]}], "avisos": ["Abra a tela do Pergaminho Secreto no jogo e monte de novo."]}"#
         let padrao = #"{"times": 50, "ninjas": [\#(usado), \#(falta), \#(usado)], "stack": [\#(ordem)], "alocar": \#(plano)}"#
         let lido = try? JSONDecoder().decode(Padrao.self, from: Data(padrao.utf8))
         if let padrao = lido {
@@ -2681,32 +2672,11 @@ private final class FolhaDaComp: UIView {
     }
 
     private func nivel(_ nivel: CompViewController.Padrao.Plano.Objetivo.Alvo.Nivel) -> UIView {
-        let falta = nivel.meta - nivel.hoje
-        let cor = falta > 0 ? Cor.viva : Tinta.ciano
-        let nome = letra(nivel.nome, 11, peso: .semibold)
-        nome.widthAnchor.constraint(equalToConstant: 112).isActive = true
-        let valores = letra("\(nivel.hoje) → \(nivel.meta)", 12, peso: .heavy)
-        valores.widthAnchor.constraint(equalToConstant: 72).isActive = true
-        let resta = letra(falta > 0 ? (falta == 1 ? "falta 1" : "faltam \(falta)") : "✓", 11, peso: .heavy, cor: cor)
-        resta.textAlignment = .right
-        resta.widthAnchor.constraint(equalToConstant: 54).isActive = true
-        let trilho = UIView()
-        trilho.backgroundColor = Cor.campo
-        trilho.layer.cornerRadius = 3
-        trilho.clipsToBounds = true
-        let cheio = UIView()
-        cheio.backgroundColor = cor
-        cheio.translatesAutoresizingMaskIntoConstraints = false
-        trilho.addSubview(cheio)
-        let parte = falta > 0 ? max(0.01, CGFloat(nivel.hoje) / CGFloat(nivel.meta)) : 1
-        NSLayoutConstraint.activate([
-            trilho.heightAnchor.constraint(equalToConstant: 6),
-            cheio.topAnchor.constraint(equalTo: trilho.topAnchor),
-            cheio.bottomAnchor.constraint(equalTo: trilho.bottomAnchor),
-            cheio.leadingAnchor.constraint(equalTo: trilho.leadingAnchor),
-            cheio.widthAnchor.constraint(equalTo: trilho.widthAnchor, multiplier: parte),
-        ])
-        return linha([figura(nivel.imagem, 24, redonda: false), nome, valores, trilho, resta])
+        let pronto = nivel.faltam.isEmpty
+        let valores = letra(pronto ? "nível \(nivel.hoje) ✓" : "nível \(nivel.hoje) → \(nivel.meta)", 12, peso: .heavy, cor: pronto ? Tinta.ciano : Cor.viva)
+        apertar(valores)
+        let onde = letra(pronto ? "Na meta, que é o nível \(nivel.meta)" : "Coloque no nível \(nivel.meta): \(nivel.faltam)", 10, cor: Cor.apagada)
+        return linha([figura(nivel.imagem, 24, redonda: false), coluna([letra(nivel.nome, 11, peso: .semibold), onde], 1), valores])
     }
 
     /// Numerados: o primeiro é por onde começar.

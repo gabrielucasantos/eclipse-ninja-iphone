@@ -6,7 +6,7 @@
 
 use crate::registro::{self, PVP, Registro, Tres};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::OnceLock;
 
@@ -3887,6 +3887,9 @@ mod tests {
         let evolucao = com(topo_com([20, 30, 40], &[1]), &[(3, 1)], &[]);
         assert_eq!(evolucao.resgates.iter().map(|resgate| &*resgate.nome).collect::<Vec<_>>(), ["E"]);
         assert!(evolucao.sobre_os_resgates.starts_with("Nenhum ninja novo"), "{}", evolucao.sobre_os_resgates);
+        // O pacote dentro do pacote entra na conta, e quem não cabe nela é dito.
+        let evolucao = com(topo_com([20, 30, 40], &[1]), &[(6, 1)], &[(400, 60)]);
+        assert_eq!((&*evolucao.resgates[0].nome, &*evolucao.resgates[0].como), ("C", "Escolha em Grande, no Um: fica com 90 de 80 fragmentos."));
         // Fragmentos soltos, sem pacote, não entram.
         assert!(com(topo_com([20, 30, 40], &[1]), &[(9, 1)], &[(400, 80)]).resgates.is_empty());
     }

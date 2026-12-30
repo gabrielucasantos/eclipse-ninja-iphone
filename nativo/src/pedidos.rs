@@ -1,8 +1,10 @@
 //! Pede ao servidor, com os comandos do próprio jogo, o que a melhor comp precisa e o jogo só carregaria ao
 //! abrir as telas dele. São só consultas, uma de cada vez.
 
+use crate::aplicar::mensagem::{Carta, Ouvinte, Resposta};
 use crate::aplicar::{PAGINA_DO_APICE, VER};
 use crate::comp::alocar::extras::{DADOS_DA_PECA, Invocacao, Peca};
+use crate::comp::alocar::myoboku::{DADOS_DO_PONTO, Treino};
 use crate::comp::alocar::{Assistente, Recursos};
 use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, Ninja, TimeDoRanking, principal};
 use crate::jogo::{
@@ -25,11 +27,11 @@ const NO_SERVIDOR: Argument = Argument::Text("RANK.CURRENT_SERVER");
 const RANKING: [Argument; 2] = [Argument::Number(30.0), NO_SERVIDOR];
 /// `RankTypeDef.COMBAT_0`, o "Overall Rankings": todos do servidor, pelo poder.
 const GERAL: [Argument; 2] = [Argument::Number(10.0), NO_SERVIDOR];
-/// Com os do nível do jogador dá 50. Se a lista vier mais curta, valem os que vierem.
-const MELHORES: f64 = 45.0;
-/// Quantos do nível do jogador, além dos melhores, e até quantos níveis de diferença.
-const DO_NIVEL: usize = 5;
-const NIVEIS_DE_DIFERENCA: f64 = 5.0;
+/// Só quem está acima do jogador serve de comparação. Dos que estão, os primeiros do ranking e os logo acima dele.
+const DO_TOPO: usize = 15;
+const LOGO_ACIMA: usize = 15;
+/// Para quem está no topo, completa com os logo abaixo: com menos times o uso e a meta não dizem nada.
+const NO_MINIMO: usize = 12;
 /// Quantos logo acima do jogador, no geral, servem de objetivo para ele.
 const ACIMA: f64 = 10.0;
 /// `ProtoGetOtherPlayerInfoType.DETAIL`: a mesma consulta de quando se abre o time de outro jogador.
@@ -49,6 +51,11 @@ fn fichas_do_tempo(acaba: f64, agora: f64) -> u32 {
 
 /// Onde o jogo guarda o treino de cada invocação que já consultou.
 const TREINOS: &str = "singleton.getModel('throughTheBeastModel').beastDevInfoDic";
+
+/// A consulta do Monte Myoboku. A vizinha, 196769, treina e gasta os itens: nunca enviar.
+const VER_O_MYOBOKU: f64 = 196_768.0;
+/// Na resposta do primeiro treino, se cada um dos outros já abriu, na ordem deles.
+const MYOBOKU_ABERTOS: [&str; 5] = ["oilControlAvalabile", "frogGroupHands", "naturalAbsorption", "ninjutsuPractice", "xianFaTiaoHeState"];
 
 /// Com menos times que isso, o uso não diz nada.
 const TIMES_NO_MINIMO: usize = 3;
@@ -78,6 +85,8 @@ enum Passo {
     /// As invocações do jogador, e o treino de uma delas.
     Invocacoes,
     Treino(f64),
+    /// Um dos treinos do Monte Myoboku, pelo número dele.
+    Myoboku(usize),
     PluginDoRanking,
     /// Quem está logo acima do jogador em poder.
     Geral,
@@ -96,12 +105,15 @@ enum Inicio {
     /// Não precisa: o jogo já tem.
     Pulou,
     Pediu(Option<HeldObject>),
+    /// Uma mensagem sem comando do jogo, e quem ouve a resposta.
+    Enviou(Ouvinte, Carta),
     Falhou,
 }
 
 struct Atual {
     passo: Passo,
     pedido: Option<HeldObject>,
+    carta: Option<(Ouvinte, Carta)>,
     desde: Instant,
 }
 
@@ -121,6 +133,7 @@ pub struct Pedidos {
     pub minhas: Option<Vec<u32>>,
     treinos: bool,
     pub casas: Option<Vec<(u32, usize)>>,
+    pub myoboku: Vec<Treino>,
     /// Os logo acima do jogador no geral: a posição lá e a identificação.
     acima: Vec<[f64; 4]>,
     times: Vec<TimeDoRanking>,
@@ -156,6 +169,7 @@ impl Pedidos {
             minhas: None,
             treinos: false,
             casas: None,
+            myoboku: Vec::new(),
             acima: Vec::new(),
             times: Vec::new(),
             apice: None,
@@ -164,7 +178,7 @@ impl Pedidos {
 
     /// Pede também o que só a aba Stack usa.
     pub fn com_stack(mut self) -> Self {
-        self.fila.extend([Passo::Pecas, Passo::Joias, Passo::Casas, Passo::Invocacoes]);
+        self.fila.extend([Passo::Pecas, Passo::Joias, Passo::Casas, Passo::Myoboku(0), Passo::Invocacoes]);
         self.treinos = true;
         self
     }
@@ -186,6 +200,7 @@ impl Pedidos {
             Some(Passo::Bolsa | Passo::Joias) => "Vendo a sua bolsa…",
             Some(Passo::Pecas | Passo::Casas) => "Vendo seus equipamentos…",
             Some(Passo::Invocacoes | Passo::Treino(_)) => "Vendo suas invocações…",
+            Some(Passo::Myoboku(_)) => "Vendo seu Monte Myoboku…",
             Some(Passo::Apice) => "Vendo os ninjas do Teste do Ápice…",
             Some(Passo::Taticas | Passo::Talentos | Passo::TalentosDoApice | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
             _ => "Pedindo seus ninjas ao jogo…",
@@ -199,12 +214,19 @@ impl Pedidos {
 
     /// Dá um passo, e diz se acabou. Quem chama espera um pouco entre um e outro, o que também espaça os pedidos.
     pub fn andar(&mut self, player: &mut Player, agora: Instant) -> bool {
-        if let Some(atual) = self.atual.take() {
-            match self.respondeu(player, &atual) {
+        if let Some(mut atual) = self.atual.take() {
+            let resposta = self.respondeu(player, &atual, agora);
+            if resposta.is_some()
+                && let Some((ouvinte, carta)) = atual.carta.take()
+            {
+                ouvinte.sair(player);
+                atual.pedido = Some(carta.resposta);
+            }
+            match resposta {
                 Some(true) => self.guardar(player, &atual),
                 Some(false) => self.falhou(&atual.passo, "o jogo recusou"),
                 None => {
-                    let baixa = matches!(atual.passo, Passo::PluginDoRanking | Passo::Ajuda | Passo::Invocacoes);
+                    let baixa = matches!(atual.passo, Passo::PluginDoRanking | Passo::Ajuda | Passo::Invocacoes | Passo::Myoboku(_));
                     let prazo = if baixa { PRAZO_DO_PLUGIN } else { PRAZO };
                     if agora.duration_since(atual.desde) < prazo {
                         self.atual = Some(atual);
@@ -222,10 +244,14 @@ impl Pedidos {
             return self.fila.is_empty();
         }
         while let Some(passo) = self.fila.pop_front() {
-            match self.comecar(player, &passo) {
+            match self.comecar(player, &passo, agora) {
                 Inicio::Pulou => {}
                 Inicio::Pediu(pedido) => {
-                    self.atual = Some(Atual { passo, pedido, desde: agora });
+                    self.atual = Some(Atual { passo, pedido, carta: None, desde: agora });
+                    return false;
+                }
+                Inicio::Enviou(ouvinte, carta) => {
+                    self.atual = Some(Atual { passo, pedido: None, carta: Some((ouvinte, carta)), desde: agora });
                     return false;
                 }
                 Inicio::Falhou => {
@@ -250,7 +276,7 @@ impl Pedidos {
         tracing::warn!("Pedido da comp: {qual}: {motivo}");
     }
 
-    fn comecar(&mut self, player: &mut Player, passo: &Passo) -> Inicio {
+    fn comecar(&mut self, player: &mut Player, passo: &Passo, agora: Instant) -> Inicio {
         let numero = Argument::Number;
         match passo {
             Passo::Ninjas => {
@@ -299,6 +325,20 @@ impl Pedidos {
             Passo::Treino(qual) => {
                 pedir(player, "throughTheBeast.command::BeastDevQueryCommand", &[numero(*qual), Argument::Bool(false)])
             }
+            Passo::Myoboku(qual) => {
+                let Some(ouvinte) = Ouvinte::novo(player, &[VER_O_MYOBOKU]) else { return Inicio::Falhou };
+                // Sem a página, o servidor manda a que está aberta.
+                let campos = [("type", numero(*qual as f64))];
+                let pedido = ("serverProto.frogPractice::ProtoFrogPracticeReq", &campos[..]);
+                let resposta = ("serverProto.frogPractice::ProtoFrogPracticeRsp", "ret");
+                match ouvinte.enviar(player, VER_O_MYOBOKU, pedido, resposta, Argument::Null, agora) {
+                    Some(carta) => Inicio::Enviou(ouvinte, carta),
+                    None => {
+                        ouvinte.sair(player);
+                        Inicio::Falhou
+                    }
+                }
+            }
             Passo::PluginDoRanking => {
                 if tem_o_plugin(player) {
                     return Inicio::Pulou;
@@ -317,7 +357,13 @@ impl Pedidos {
     }
 
     /// Nada enquanto a resposta não chega; depois, se deu certo.
-    fn respondeu(&self, player: &mut Player, atual: &Atual) -> Option<bool> {
+    fn respondeu(&self, player: &mut Player, atual: &Atual, agora: Instant) -> Option<bool> {
+        if let Some((_, carta)) = &atual.carta {
+            return match carta.chegou(player, agora) {
+                Resposta::Esperando => None,
+                resposta => Some(resposta == Resposta::Certo),
+            };
+        }
         match (&atual.passo, &atual.pedido) {
             (Passo::Talentos, _) => {
                 let pagina = pagina_dos_talentos(player);
@@ -391,6 +437,16 @@ impl Pedidos {
                     });
                 }
             }
+            Passo::Myoboku(qual) => {
+                let sim = |lido: Vec<Dados>| lido.first().map_or(Vec::new(), |dados| dados.iter().map(|valor| valor.first().is_some_and(|valor| *valor > 0.0)).collect::<Vec<_>>());
+                let luta = sim(ler("", &["hasFight"])).contains(&true);
+                self.myoboku.extend(Treino::do_jogo(*qual, luta, &ler("frogList", &DADOS_DO_PONTO)));
+                if *qual == 0 {
+                    let abertos = sim(ler("", &MYOBOKU_ABERTOS));
+                    let abertos = abertos.iter().enumerate().filter(|(_, aberto)| **aberto);
+                    self.fila.extend(abertos.map(|(i, _)| Passo::Myoboku(i + 1)));
+                }
+            }
             Passo::Geral | Passo::Ranking => {
                 let lista = ler("model.list", &["order", "key.uin", "key.roleId", "key.svrId", "level"]);
                 let meu = ler("model.rank", &["order"]);
@@ -399,9 +455,7 @@ impl Pedidos {
                     self.acima = logo_acima(&lista, meu);
                     return;
                 }
-                // Sem a resposta dos ninjas, o nível ainda não foi lido.
-                let nivel = self.nivel.or_else(|| nivel_do_jogador(player)).map_or(0.0, f64::from);
-                self.fila.extend(quem_ver(&lista, meu, nivel, &self.acima).into_iter().map(Passo::Time));
+                self.fila.extend(quem_ver(&lista, meu, &self.acima).into_iter().map(Passo::Time));
             }
             Passo::Time(quem) => {
                 let ninjas = ler("data.ninjaInfos", &["id", "sequence"]);
@@ -539,20 +593,18 @@ fn pecas_de(donos: &[Dados], pecas: &[Dados]) -> Option<Vec<Peca>> {
     Some(pecas.filter(|peca| (1..=5).contains(&peca.lugar)).collect())
 }
 
-/// Os primeiros do ranking, alguns do `nivel` do jogador e os `acima` dele no geral. Destes, quem não está entre os
-/// outros vai com a posição 0: a do geral é de outra lista.
-fn quem_ver(lista: &[Dados], meu: f64, nivel: f64, acima: &[[f64; 4]]) -> Vec<[f64; 4]> {
-    let (mut quem, mut resto): (Vec<_>, Vec<_>) = os_outros(lista, meu).partition(|dados| numero_de(dados, 0) <= MELHORES);
-    let da_posicao = |dados: &Dados| (numero_de(dados, 0) - meu).abs();
-    if nivel > 0.0 && lista.iter().any(|dados| numero_de(dados, 4) > 0.0) {
-        let diferenca = |dados: &Dados| (numero_de(dados, 4) - nivel).abs();
-        resto.retain(|dados| diferenca(dados) <= NIVEIS_DE_DIFERENCA);
-        resto.sort_by(|a, b| diferenca(a).total_cmp(&diferenca(b)).then(da_posicao(a).total_cmp(&da_posicao(b))));
-    } else {
-        resto.clear();
+/// Quem está acima do jogador no ranking, e os `acima` dele no geral. Destes, quem não está entre os outros vai com a
+/// posição 0: a do geral é de outra lista.
+fn quem_ver(lista: &[Dados], meu: f64, acima: &[[f64; 4]]) -> Vec<[f64; 4]> {
+    let mut todos: Vec<[f64; 4]> = os_outros(lista, meu).map(da_lista).collect();
+    todos.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    // Fora do ranking, todos estão acima.
+    let melhores = if meu < 1.0 { todos.len() } else { todos.iter().filter(|dados| dados[0] < meu).count() };
+    todos.truncate(melhores.max(NO_MINIMO));
+    let mut quem = todos;
+    if quem.len() > DO_TOPO + LOGO_ACIMA {
+        quem.drain(DO_TOPO..quem.len() - LOGO_ACIMA);
     }
-    quem.extend(resto.into_iter().take(DO_NIVEL));
-    let mut quem: Vec<[f64; 4]> = quem.into_iter().map(da_lista).collect();
     for [_, uin, personagem, servidor] in acima {
         if !quem.iter().any(|outro| outro[1..] == [*uin, *personagem, *servidor]) {
             quem.push([0.0, *uin, *personagem, *servidor]);
@@ -656,16 +708,16 @@ pub mod tests {
         let registro = chamar(&mut player, "registro(0)");
         let (conta, times) = registro.split_once(" ranking:10:RANK.CURRENT_SERVER ranking:30:RANK.CURRENT_SERVER ").expect(&registro);
         assert_eq!(conta, "ninjas:1:true detalhes:20 detalhes:5 taticas:1 talentos ajuda:1");
-        // Todos os trinta da lista, sem o próprio jogador, que é o vigésimo.
-        let esperados = (1..=30).filter(|i| *i != 20).map(|i| format!("{i}/1/7/2")).collect::<Vec<_>>();
+        // Só os dezenove acima do jogador, que é o vigésimo.
+        let esperados = (1..20).map(|i| format!("{i}/1/7/2")).collect::<Vec<_>>();
         assert_eq!(times, esperados.join(" "));
         assert_eq!(pedidos.detalhes.len(), 25);
         assert_eq!(pedidos.detalhes[&27][2], [1027.0]);
         assert_eq!(pedidos.ajudas, Some(vec![(11, 4)]));
         // O terceiro recusou; o principal e quem está fora do time não contam.
         let times = pedidos.times().unwrap();
-        assert_eq!(times.len(), 28);
-        assert_eq!((times[0].posicao, times[2].posicao, times[27].posicao), (1, 4, 30));
+        assert_eq!(times.len(), 18);
+        assert_eq!((times[0].posicao, times[2].posicao, times[17].posicao), (1, 4, 19));
         // O jogador é o vigésimo também no geral: os de perto são os dez antes dele.
         assert_eq!(times.iter().map(|time| time.no_geral).filter(|posicao| *posicao > 0).collect::<Vec<_>>(), (10..20).collect::<Vec<_>>());
         assert_eq!(times[0].fichas.iter().map(|ninja| ninja.id).collect::<Vec<_>>(), [10_000_201, 20, 30, 101, 99]);
@@ -683,32 +735,23 @@ pub mod tests {
     }
 
     #[test]
-    fn enfrenta_gente_do_nivel_do_jogador() {
-        let lista = |niveis: fn(i32) -> f64| -> Vec<Dados> {
-            (1..=80).map(|i| vec![vec![f64::from(i)], vec![f64::from(100 + i)], vec![1.0], vec![7.0], vec![niveis(i)]]).collect()
-        };
-        let extras = |lista: &[Dados], meu, nivel| -> Vec<f64> {
-            let quem = quem_ver(lista, meu, nivel, &[]);
-            let topo: Vec<f64> = quem.iter().map(|dados| dados[0]).filter(|posicao| *posicao <= MELHORES).collect();
-            assert_eq!(topo, (1..=45).map(f64::from).filter(|posicao| *posicao != meu).collect::<Vec<_>>());
-            assert!(quem.iter().all(|dados| dados[1] == dados[0] + 100.0));
-            quem[topo.len()..].iter().map(|dados| dados[0]).collect()
-        };
-        // Os do nível dele estão espalhados.
-        let mistura = lista(|i| match i { 50 | 65 => 69.0, 75 => 71.0, 78 => 64.0, 55 => 75.0, _ => 45.0 });
-        assert_eq!(extras(&mistura, 70.0, 69.0), [65.0, 50.0, 75.0, 78.0]);
-        // Fora do ranking também vale, e nunca passam de cinco.
-        assert_eq!(extras(&lista(|_| 69.0), 0.0, 69.0), [46.0, 47.0, 48.0, 49.0, 50.0]);
-        assert!(extras(&lista(|_| 0.0), 70.0, 69.0).is_empty());
+    fn so_se_compara_com_quem_esta_acima() {
+        let geral: Vec<Dados> = (1..=80).map(|i| vec![vec![f64::from(i)], vec![f64::from(100 + i)], vec![1.0], vec![7.0], vec![0.0]]).collect();
+        let ver = |meu| quem_ver(&geral, meu, &[]).iter().map(|dados| dados[0] as u32).collect::<Vec<_>>();
+        assert_eq!(ver(23.0), (1..23).collect::<Vec<_>>());
+        // De longe, os primeiros e os logo acima; fora do ranking, os últimos.
+        assert_eq!(ver(70.0), (1..=15).chain(55..70).collect::<Vec<_>>());
+        assert_eq!(ver(0.0), (1..=15).chain(66..=80).collect::<Vec<_>>());
+        // No topo quase não há quem esteja acima.
+        assert_eq!(ver(3.0), [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
 
         // Os dez logo acima no geral; fora dele, os dez últimos; no topo, os outros do topo.
-        let geral = lista(|_| 0.0);
         let posicoes = |meu| logo_acima(&geral, meu).iter().map(|dados| dados[0]).collect::<Vec<_>>();
         assert_eq!(posicoes(70.0), (60..70).map(f64::from).collect::<Vec<_>>());
         assert_eq!(posicoes(0.0), (71..=80).map(f64::from).collect::<Vec<_>>());
         // Quem já veio pela Batalha de Ranking não é pedido duas vezes; os outros vão sem a posição do geral.
-        let quem = quem_ver(&geral, 0.0, 0.0, &[[60.0, 103.0, 1.0, 7.0], [61.0, 999.0, 1.0, 7.0]]);
-        assert_eq!((quem.len(), quem[2], quem[45]), (46, [3.0, 103.0, 1.0, 7.0], [0.0, 999.0, 1.0, 7.0]));
+        let quem = quem_ver(&geral, 0.0, &[[60.0, 103.0, 1.0, 7.0], [61.0, 999.0, 1.0, 7.0]]);
+        assert_eq!((quem.len(), quem[2], quem[30]), (31, [3.0, 103.0, 1.0, 7.0], [0.0, 999.0, 1.0, 7.0]));
         assert_eq!((1..=80).filter(|i| perto(f64::from(*i), 3.0, 80.0)).collect::<Vec<_>>(), [1, 2, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
@@ -748,6 +791,33 @@ pub mod tests {
         // O jogo mantém a bolsa em dia sozinho: da segunda vez não há o que pedir.
         tudo(&mut Pedidos::novo(false, true, false, false), &mut player, RAPIDO);
         assert_eq!(chamar(&mut player, "registro(0)"), "bolsa");
+    }
+
+    #[test]
+    fn ve_o_monte_myoboku_sem_treinar() {
+        let so_ele = || {
+            let mut pedidos = Pedidos::novo(false, false, false, false);
+            pedidos.fila.push_back(Passo::Myoboku(0));
+            pedidos
+        };
+        let player = jogo();
+        let mut player = player.lock().unwrap();
+        let mut pedidos = so_ele();
+        tudo(&mut pedidos, &mut player, RAPIDO);
+        // Só a consulta, sem escolher a página, e só dos treinos que já abriram.
+        assert_eq!(chamar(&mut player, "registro(0)"), "196768:0:0 196768:1:0");
+        assert_eq!(chamar(&mut player, "ouvintes(0)"), "0");
+        let visto: Vec<_> = pedidos.myoboku.iter().map(|treino| (treino.qual, treino.pagina, treino.feitos, treino.faltam.len(), treino.luta)).collect();
+        assert_eq!(visto, [(0, 4, 1, 2, false), (1, 5, 3, 0, true)]);
+        let ponto = &pedidos.myoboku[0].faltam[0];
+        assert_eq!((ponto.custo, ponto.iniciativa, ponto.outros[0], ponto.outros[1]), (20, 2, 100, 0));
+
+        // Sem resposta desiste, e não deixa ninguém ouvindo.
+        chamar(&mut player, "calar(2)");
+        let mut pedidos = so_ele();
+        assert!(tudo(&mut pedidos, &mut player, RAPIDO) <= PRAZO_DO_PLUGIN + RAPIDO);
+        assert!(pedidos.myoboku.is_empty());
+        assert_eq!(chamar(&mut player, "ouvintes(0)"), "0");
     }
 
     #[test]

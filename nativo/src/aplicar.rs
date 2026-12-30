@@ -6,7 +6,7 @@ mod ajuda;
 mod encaixe;
 mod equipamentos;
 mod links;
-mod mensagem;
+pub mod mensagem;
 mod talentos;
 mod tatica;
 mod tesouros;

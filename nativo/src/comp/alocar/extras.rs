@@ -33,7 +33,7 @@ pub(super) const REFINO: [(u32, &str, u32); 4] = [
     (12_300_010, "Advanced Refine Rune", 10),
     (12_300_011, "Epic Refine Rune", u32::MAX),
 ];
-const LUGARES: [&str; 5] = ["cabeça", "arma", "armadura", "pergaminho", "acessório"];
+pub(super) const LUGARES: [&str; 5] = ["cabeça", "arma", "armadura", "pergaminho", "acessório"];
 /// O tipo é o número do item sem os três últimos algarismos.
 pub(super) const INICIATIVA: u32 = 44_006;
 /// O tipo e o que ele dá.

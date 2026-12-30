@@ -11,8 +11,10 @@ pub const ARQUIVOS: [&str; 5] = [
     "config/reward/rewarditemconfig.xml",
     "config/throughthebeast/summonbeastfragmentcfg.xml",
 ];
-/// `reandomType` (assim mesmo, no arquivo) do prêmio em que o jogador escolhe; nos outros é sorteio.
+/// `reandomType` (assim mesmo, no arquivo) do prêmio em que o jogador escolhe; nos outros é sorteio, fora o que vem sempre.
 const ESCOLHE: u32 = 3;
+/// Quantos pacotes um dentro do outro seguir até o que se procura.
+const FUNDO: u32 = 3;
 
 /// O que o jogador tem na bolsa: o número e quantos de cada, e nos itens o nome que o jogo mostra.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -23,13 +25,67 @@ pub struct Bolsa {
     pub fragmentos: Vec<(u32, u32)>,
 }
 
+/// Um pacote que dá, sem sorteio, o que se procura: fragmentos de ninja ou de invocação, ou itens do Monte Myoboku.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Pacote {
-    nome: String,
-    /// Os ninjas, ou as invocações, que dá para escolher e quantos fragmentos vêm de cada um.
-    ninjas: Vec<(u32, u32)>,
-    /// Se é de invocação e também dá ninja: só se escolhe um dos dois.
-    misto: bool,
+pub(super) struct Pacote {
+    pub nome: String,
+    /// Os ninjas, as invocações ou os itens, e quantos vêm de cada um.
+    pub vem: Vec<(u32, u32)>,
+    /// Os que vêm em outro pacote dentro deste, e o nome dele.
+    dentro: HashMap<u32, String>,
+    /// Só vem um deles, à escolha.
+    pub escolhe: bool,
+    /// Escolher um deles é deixar de escolher outra coisa.
+    pub misto: bool,
+}
+
+/// O que há em cada prêmio, enquanto se lê o catálogo.
+#[derive(Default)]
+struct Premios {
+    /// O prêmio e o nome de cada pacote.
+    de: HashMap<u32, (u32, String)>,
+    /// O item, quantos vêm e se vem sempre.
+    vem: HashMap<u32, Vec<(u32, u32, bool)>>,
+    de_escolher: HashSet<u32>,
+}
+
+impl Premios {
+    /// O que o pacote dá do que se procura; `qual` diz o que é cada item.
+    fn abrir(&self, item: u32, fundo: u32, qual: &dyn Fn(u32) -> Option<u32>) -> Option<Pacote> {
+        let (premio, nome) = self.de.get(&item).filter(|_| fundo > 0)?;
+        let escolhe = self.de_escolher.contains(premio);
+        let certos = self.vem.get(premio)?.iter().filter(|(_, quantos, sempre)| *quantos > 0 && (escolhe || *sempre));
+        let mut novo = Pacote { nome: nome.clone(), escolhe, ..Pacote::default() };
+        let (mut achados, mut outros) = (Vec::new(), false);
+        for (item, quantos, _) in certos {
+            if let Some(qual) = qual(*item) {
+                achados.push((qual, *quantos, None));
+            } else if let Some(dentro) = self.abrir(*item, fundo - 1, qual) {
+                novo.escolhe |= dentro.escolhe;
+                novo.misto |= dentro.misto;
+                achados.extend(dentro.vem.iter().map(|(qual, vem)| (*qual, vem * quantos, Some(dentro.nome.clone()))));
+            } else {
+                outros = true;
+            }
+        }
+        novo.misto |= escolhe && outros;
+        for (qual, quantos, dentro) in achados {
+            match novo.vem.iter_mut().find(|(outro, _)| *outro == qual) {
+                Some((_, soma)) if !novo.escolhe => *soma += quantos,
+                Some((_, maior)) if *maior >= quantos => {}
+                Some((_, maior)) => {
+                    *maior = quantos;
+                    novo.dentro.remove(&qual);
+                    novo.dentro.extend(dentro.map(|dentro| (qual, dentro)));
+                }
+                None => {
+                    novo.vem.push((qual, quantos));
+                    novo.dentro.extend(dentro.map(|dentro| (qual, dentro)));
+                }
+            }
+        }
+        Some(novo).filter(|novo| !novo.vem.is_empty())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +101,7 @@ pub struct Catalogo {
     fragmentos: HashMap<u32, u32>,
     completa: HashMap<u32, u32>,
     de_invocar: HashMap<u32, Pacote>,
+    pub(super) de_treino: HashMap<u32, Pacote>,
 }
 
 /// Os arquivos de prêmios têm um elemento por linha, com os valores em atributos.
@@ -87,32 +144,29 @@ impl Catalogo {
                 novo.invocacoes.insert(qual, um(linha, "name").trim().to_owned());
             }
         })?;
-        let mut de_invocar: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-        let mut de_escolher: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        let mut tudo = Premios::default();
         elementos(premios, |linha| {
             if numero::<u32>(linha, "reandomType") == ESCOLHE && numero::<u32>(linha, "randomNum") == 1 {
-                de_escolher.insert(numero(linha, "id"), Vec::new());
+                tudo.de_escolher.insert(numero(linha, "id"));
             }
         })?;
         elementos(vem, |linha| {
-            let (premio, item, quantos) = (numero(linha, "id"), numero(linha, "itemId"), numero(linha, "num"));
-            let Some(ninjas) = de_escolher.get_mut(&premio) else { return };
-            if let Some(ninja) = novo.cartas.get(&item) {
-                ninjas.push((*ninja, quantos));
-            } else if let Some(qual) = novo.fragmentos.get(&item).filter(|_| quantos > 0) {
-                de_invocar.entry(premio).or_default().push((*qual, quantos));
-            }
+            let vem = (numero(linha, "itemId"), numero(linha, "num"), um(linha, "sure") == "1");
+            tudo.vem.entry(numero(linha, "id")).or_default().push(vem);
         })?;
         linhas(itens, |linha| {
-            let (id, premio, nome) = (numero(linha, "id"), numero(linha, "val2"), um(linha, "name"));
-            let ninjas = de_escolher.get(&premio).filter(|ninjas| !ninjas.is_empty());
-            if let Some(quais) = de_invocar.get(&premio) {
-                novo.de_invocar.insert(id, Pacote { nome: nome.to_owned(), ninjas: quais.clone(), misto: ninjas.is_some() });
-            }
-            if let Some(ninjas) = ninjas {
-                novo.pacotes.insert(id, Pacote { nome: nome.to_owned(), ninjas: ninjas.clone(), misto: false });
+            let premio = numero(linha, "val2");
+            if tudo.vem.contains_key(&premio) {
+                tudo.de.insert(numero(linha, "id"), (premio, um(linha, "name").to_owned()));
             }
         })?;
+        let todos = |qual: &dyn Fn(u32) -> Option<u32>| tudo.de.keys().filter_map(|id| Some((*id, tudo.abrir(*id, FUNDO, qual)?))).collect::<HashMap<_, _>>();
+        novo.pacotes = todos(&|item| novo.cartas.get(&item).copied());
+        novo.de_invocar = todos(&|item| novo.fragmentos.get(&item).copied());
+        for (id, pacote) in &mut novo.de_invocar {
+            pacote.misto = pacote.escolhe && novo.pacotes.contains_key(id);
+        }
+        novo.de_treino = todos(&|item| alocar::myoboku::TREINOS.iter().any(|(_, dele, _)| *dele == item).then_some(item));
         Ok(novo)
     }
 }
@@ -127,6 +181,19 @@ pub(super) struct Escolha {
     pub fica: u32,
     pub precisa: u32,
     pub misto: bool,
+    /// O pacote de dentro em que ele vem, se não é neste mesmo.
+    pub dentro: Option<String>,
+    /// Vem sempre, sem escolher.
+    pub inteiro: bool,
+}
+
+impl Escolha {
+    /// "Escolha em X (2 unidades), no Y".
+    pub fn onde(&self) -> String {
+        let unidades = if self.quantos > 1 { format!(" ({} unidades)", self.quantos) } else { String::new() };
+        let dentro = self.dentro.as_ref().map_or_else(String::new, |dentro| format!(", no {dentro}"));
+        format!("{}{unidades}{dentro}", self.pacote)
+    }
 }
 
 /// Os pacotes da bolsa que dão ninja à escolha, e o que o jogador já tem de cada ninja. O mesmo vale para as invocações.
@@ -173,14 +240,14 @@ impl<'a> Guardados<'a> {
     /// Quantos fragmentos o jogador tem do ninja, quantos teria com todos os pacotes nele e de quantos precisa.
     pub fn alcance(&self, ninja: u32) -> Option<(u32, u32, u32)> {
         let tem = self.fragmentos.get(&ninja).copied().unwrap_or(0);
-        let vem = |pacote: &Pacote| pacote.ninjas.iter().find(|(id, _)| *id == ninja).map_or(0, |(_, vem)| *vem);
+        let vem = |pacote: &Pacote| pacote.vem.iter().find(|(id, _)| *id == ninja).map_or(0, |(_, vem)| *vem);
         let com_todos = tem + self.pacotes.iter().map(|(_, quantos, pacote)| quantos * vem(pacote)).sum::<u32>();
         Some((tem, com_todos, *self.precisa.get(&ninja)?))
     }
 
     /// Os ninjas que os pacotes podem dar, menos os que os fragmentos da bolsa já recrutam: neles o pacote se perde.
     pub fn ninjas(&self) -> Vec<u32> {
-        let mut todos: Vec<u32> = self.pacotes.iter().flat_map(|(_, _, pacote)| pacote.ninjas.iter().map(|(ninja, _)| *ninja)).collect();
+        let mut todos: Vec<u32> = self.pacotes.iter().flat_map(|(_, _, pacote)| pacote.vem.iter().map(|(ninja, _)| *ninja)).collect();
         todos.retain(|ninja| self.alcance(*ninja).is_some_and(|(tem, _, precisa)| tem < precisa));
         todos.sort_unstable();
         todos.dedup();
@@ -202,7 +269,7 @@ impl<'a> Guardados<'a> {
                 continue;
             };
             // Primeiro os que dão mais fragmentos dele.
-            let vem = |i: usize| self.pacotes[i].2.ninjas.iter().find(|(id, _)| *id == ninja).map_or(0, |(_, vem)| *vem);
+            let vem = |i: usize| self.pacotes[i].2.vem.iter().find(|(id, _)| *id == ninja).map_or(0, |(_, vem)| *vem);
             let mut quais: Vec<usize> = (0..restam.len()).filter(|&i| vem(i) > 0).collect();
             quais.sort_by_key(|&i| std::cmp::Reverse(vem(i)));
             for i in quais {
@@ -210,7 +277,9 @@ impl<'a> Guardados<'a> {
                 if quantos > 0 {
                     restam[i] -= quantos;
                     fica += quantos * vem(i);
-                    escolhas.push(Escolha { pacote: self.pacotes[i].0.clone(), quantos, ninja, fica, precisa, misto: self.pacotes[i].2.misto });
+                    let (nome, _, pacote) = &self.pacotes[i];
+                    let dentro = pacote.dentro.get(&ninja).cloned();
+                    escolhas.push(Escolha { pacote: nome.clone(), quantos, ninja, fica, precisa, misto: pacote.misto, dentro, inteiro: !pacote.escolhe });
                 }
             }
         }
@@ -239,14 +308,44 @@ pub(super) mod testes {
         comprimir(&texto)
     }
 
+    /// Os do Monte Myoboku: o 21 dá 10 do primeiro item e, por sorteio, o segundo; o 22 deixa escolher 5 de um dos dois;
+    /// o 23 traz três do 22 e um item qualquer; o 24 deixa escolher 50 do primeiro ou outra coisa; o 25 é sorteio.
+    pub fn de_treino() -> Catalogo {
+        let (um, dois) = (10_840_044, 10_840_052);
+        let itens = [21, 22, 23, 24, 25].map(|id| format!("id={id} name=P{id} val2={}", id + 100));
+        let itens = fechar(&itens.each_ref().map(String::as_str));
+        let premios = [(121, 1, 0), (122, 3, 1), (123, 1, 0), (124, 3, 1), (125, 1, 1)];
+        let premios = premios.map(|(id, tipo, num)| format!("<rewardCfg id=\"{id}\" reandomType=\"{tipo}\" randomNum=\"{num}\"/>\n"));
+        let vem = [(121, um, 1, 10), (121, dois, 0, 10), (122, um, 0, 5), (122, dois, 0, 5), (123, 22, 1, 3), (123, 7, 1, 1), (124, um, 0, 50), (124, 7, 0, 1), (125, um, 0, 99)];
+        let vem = vem.map(|(id, item, sempre, num)| format!("\t<rewardItemCfg id=\"{id}\" itemId=\"{item}\" sure=\"{sempre}\" num=\"{num}\" name=\"\"/>\n"));
+        Catalogo::ler([&fechar(&[]), &itens, &comprimir(&premios.concat()), &comprimir(&vem.concat()), &fechar(&[])]).unwrap()
+    }
+
+    #[test]
+    fn acha_os_itens_do_myoboku_sem_contar_sorteio() {
+        let catalogo = de_treino();
+        let mut todos: Vec<_> = catalogo.de_treino.iter().map(|(id, pacote)| (*id, pacote.vem.clone(), pacote.escolhe, pacote.misto)).collect();
+        todos.sort();
+        let (um, dois) = (10_840_044, 10_840_052);
+        let certo = [
+            (21, vec![(um, 10)], false, false),
+            (22, vec![(um, 5), (dois, 5)], true, false),
+            (23, vec![(um, 15), (dois, 15)], true, false),
+            (24, vec![(um, 50)], true, true),
+        ];
+        assert_eq!(todos, certo);
+        let dentro = |id: u32| catalogo.de_treino[&id].dentro.get(&um).map(String::as_str);
+        assert_eq!((&*catalogo.de_treino[&22].nome, dentro(22), dentro(23)), ("P22", None, Some("P22")));
+    }
+
     /// O pacote 1 dá 30 do ninja 40 ou 10 do 60; o 2 é sorteio; o 3 dá 5 do 60. O 5 dá a Cobra ou a Lesma inteiras, ou
-    /// uns fragmentos do Touro.
+    /// uns fragmentos do Touro. O 6 deixa escolher entre o 1 e o 3; o 7 dá sempre 8 do 60.
     pub fn catalogo() -> Catalogo {
         let cartas = fechar(&["id=600 ninja=60 cardFragNum=80", "id=400 ninja=40 cardFragNum=80", "id=700 ninja=0 cardFragNum=80"]);
-        let itens = fechar(&["id=1 name=Um val2=11", "id=2 name=Dois val2=12", "id=3 name=Três val2=13", "id=4 name=Outro val2=0", "id=5 name=Baú val2=14"]);
-        let premios = [(11, 3), (12, 1), (13, 3), (14, 3)].map(|(id, tipo)| format!("<rewardCfg id=\"{id}\" reandomType=\"{tipo}\" randomNum=\"1\"/>\n"));
-        let vem = [(11, 400, 30), (11, 600, 10), (12, 400, 80), (13, 600, 5), (14, 923, 80), (14, 924, 80), (14, 925, 5)];
-        let vem = vem.map(|(id, item, num)| format!("\t<rewardItemCfg id=\"{id}\" itemId=\"{item}\" sure=\"\" num=\"{num}\" name=\"\"/>\n"));
+        let itens = fechar(&["id=1 name=Um val2=11", "id=2 name=Dois val2=12", "id=3 name=Três val2=13", "id=4 name=Outro val2=0", "id=5 name=Baú val2=14", "id=6 name=Grande val2=15", "id=7 name=Certo val2=16"]);
+        let premios = [(11, 3), (12, 1), (13, 3), (14, 3), (15, 3), (16, 1)].map(|(id, tipo)| format!("<rewardCfg id=\"{id}\" reandomType=\"{tipo}\" randomNum=\"1\"/>\n"));
+        let vem = [(11, 400, 30), (11, 600, 10), (12, 400, 80), (13, 600, 5), (14, 923, 80), (14, 924, 80), (14, 925, 5), (15, 1, 1), (15, 3, 4), (16, 600, 8)];
+        let vem = vem.map(|(id, item, num)| format!("\t<rewardItemCfg id=\"{id}\" itemId=\"{item}\" sure=\"{}\" num=\"{num}\" name=\"\"/>\n", if id == 16 { "1" } else { "" }));
         let (premios, vem) = (comprimir(&format!("<rewardConfig>\n{}</rewardConfig>\n", premios.concat())), comprimir(&vem.concat()));
         let invocacoes = [(923, "Cobra"), (924, "Lesma"), (925, "Touro")];
         let invocacoes = invocacoes.map(|(id, nome)| format!("id={id} name={nome} beastFragmentNum=80 beastId={}", 20_000_000 + id - 900));
@@ -265,6 +364,19 @@ pub(super) mod testes {
         assert_eq!((escolhas[0].quantos, escolhas[0].fica, escolhas[0].precisa, sobram), (2, 82, 80, 0));
         assert!(!escolhas[0].misto);
         assert_eq!(Guardados::de_invocar(&catalogo, &Bolsa::default()).pacotes(), 0);
+    }
+
+    #[test]
+    fn olha_o_pacote_dentro_do_pacote() {
+        let catalogo = catalogo();
+        let bolsa = Bolsa { itens: vec![(6, 2, String::new()), (7, 1, String::new())], ..Bolsa::default() };
+        let guardados = Guardados::novos(&catalogo, &bolsa);
+        assert_eq!(guardados.ninjas(), [40, 60]);
+        // O 60 vem nos dois de dentro: vale o que dá mais, os quatro do 3.
+        assert_eq!((guardados.alcance(40), guardados.alcance(60)), (Some((0, 60, 80)), Some((0, 48, 80))));
+        let onde: Vec<_> = guardados.gastar(&[60]).0.iter().map(|escolha| (escolha.onde(), escolha.inteiro)).collect();
+        assert_eq!(onde, [("Grande (2 unidades), no Três".to_owned(), false), ("Certo".to_owned(), true)]);
+        assert_eq!(guardados.so_nele(40).unwrap().onde(), "Grande (2 unidades), no Um");
     }
 
     #[test]

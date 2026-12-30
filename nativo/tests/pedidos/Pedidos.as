@@ -283,11 +283,81 @@ package user.command {
     }
 }
 
+package serverProto.frogPractice {
+    public class ProtoFrogPracticeReq { public var chapterId:int, pageId:int, type:int = -1; }
+}
+
+package serverProto.frogPractice {
+    public class ProtoFrogPracticeRsp {
+        public var ret:Object;
+        public var frogList:Array = [];
+        public var hasFight:Boolean, oilControlAvalabile:Boolean;
+        public var frogGroupHands:int, naturalAbsorption:int, ninjutsuPractice:int, xianFaTiaoHeState:int;
+    }
+}
+
+package base {
+    import flash.utils.Dictionary;
+    public class GameServer {
+        private var m_callBackProtocolMap:Dictionary = new Dictionary();
+        public function registerBusy(cmd:uint, ignora:Boolean, repete:Boolean):void {}
+        public function addProtocolListener(cmd:uint, ouve:Function, priority:int = 0):void {
+            if (!m_callBackProtocolMap[cmd]) m_callBackProtocolMap[cmd] = [];
+            m_callBackProtocolMap[cmd].push({callback: ouve, priority: priority});
+        }
+        public function removeProtocolListener(cmd:uint, ouve:Function):void {
+            var lista:Array = m_callBackProtocolMap[cmd];
+            for (var i:int = lista.length - 1; i >= 0; i--) if (lista[i].callback == ouve) lista.splice(i, 1);
+        }
+        public function quantos():int {
+            var total:int = 0;
+            for each (var lista:Array in m_callBackProtocolMap) total += lista.length;
+            return total;
+        }
+    }
+}
+
+package base {
+    import com.tencent.morefun.framework.base.Command;
+    import com.tencent.morefun.framework.base.Servidor;
+    // O Monte Myoboku: o primeiro treino diz que só o segundo já abriu, e o segundo está na luta do fim da página.
+    public class Mensagem extends Command {
+        private var id:uint;
+        private var pedido:Object, resposta:Object;
+        public function Mensagem(id:uint, pedido:Object, resposta:Object) { this.id = id; this.pedido = pedido; this.resposta = resposta; }
+        override public function nome():String { return id + ":" + pedido.type + ":" + pedido.pageId; }
+        override public function responder():void {
+            resposta.oilControlAvalabile = true;
+            resposta.hasFight = pedido.type == 1;
+            for (var i:int = 1; i <= 3; i++) {
+                resposta.frogList.push({key: {chapterId: 1, pageId: 4 + pedido.type, nodeId: i}, flag: i == 1 || pedido.type == 1 ? 2 : 0, needMaterial: 10 * i, property: {speed: i, hpUlimit: 100}});
+            }
+            resposta.ret = {code: 0, msg: ""};
+        }
+    }
+}
+
+package base {
+    import com.tencent.morefun.framework.base.Servidor;
+    public class ProtocalUtil {
+        public static var instance:ProtocalUtil = new ProtocalUtil();
+        private var _gameServer:GameServer = new GameServer();
+        public function sendMessage(id:uint, pedido:Object, resposta:Object, dados:Object, repete:Boolean = true, conexao:int = 0):void {
+            if (_gameServer.quantos() != 1) throw new Error("sem ouvinte");
+            Servidor.fila.push(new Mensagem(id, pedido, resposta));
+        }
+        public function ouvintes():int { return _gameServer.quantos(); }
+    }
+}
+
 package {
     import flash.display.MovieClip;
     import flash.events.Event;
     import com.tencent.morefun.framework.base.Servidor;
     import base.ApplicationData;
+    import base.ProtocalUtil;
+    import serverProto.frogPractice.ProtoFrogPracticeReq;
+    import serverProto.frogPractice.ProtoFrogPracticeRsp;
     import ninja.model.NinjaModel;
     import ninja.command.RequestNinjaListCommand;
     import ninja.command.RequestNinjaDetailCommand;
@@ -298,10 +368,11 @@ package {
     import user.command.GetOtherUserInfoCommand;
 
     public class Principal extends MovieClip {
-        private static var usadas:Array = [NinjaModel, RequestNinjaListCommand, RequestNinjaDetailCommand, TacticQueryCommand, QueryNinjaAidCommand, RequestRankDataCommand, RequestRankInfoCommand, GetOtherUserInfoCommand];
+        private static var usadas:Array = [NinjaModel, RequestNinjaListCommand, RequestNinjaDetailCommand, TacticQueryCommand, QueryNinjaAidCommand, RequestRankDataCommand, RequestRankInfoCommand, GetOtherUserInfoCommand, ProtoFrogPracticeReq, ProtoFrogPracticeRsp];
         public function Principal() { addEventListener(Event.ENTER_FRAME, function(_:Event):void { Servidor.atender(); }); }
         public static function registro(_:int):String { return Servidor.registro(0); }
         public static function calar(quantos:int):String { return Servidor.calar(quantos); }
         public static function abrir(nivel:int):String { return ApplicationData.abrir(nivel); }
+        public static function ouvintes(_:int):String { return "" + ProtocalUtil.instance.ouvintes(); }
     }
 }

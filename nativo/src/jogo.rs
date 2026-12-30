@@ -779,6 +779,7 @@ impl Jogo {
             pecas: pedidos.pecas.take().unwrap_or(antes.pecas),
             joias: pedidos.joias.take().unwrap_or(antes.joias),
             casas: pedidos.casas.take().unwrap_or(antes.casas),
+            myoboku: Some(std::mem::take(&mut pedidos.myoboku)).filter(|treinos| !treinos.is_empty()).unwrap_or(antes.myoboku),
             invocacoes: if invocacoes.is_empty() { antes.invocacoes } else { invocacoes },
             ..antes
         });

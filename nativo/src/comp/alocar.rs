@@ -4,6 +4,7 @@
 use super::*;
 
 pub mod extras;
+pub mod myoboku;
 mod objetivo;
 
 /// Os nós da Ajuda Ninja, os pergaminhos e as folhas deles, na ordem que `Tabelas::ler` espera.
@@ -126,6 +127,8 @@ pub struct Recursos {
     pub joias: Vec<(u32, u32, u32)>,
     /// Quem está na formação normal e em que casa.
     pub casas: Vec<(u32, usize)>,
+    /// A página de cada treino do Monte Myoboku que já abriu.
+    pub myoboku: Vec<myoboku::Treino>,
 }
 
 /// Um ninja liberado da Ajuda Ninja.
@@ -437,6 +440,7 @@ pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Plano {
     if recursos.pergaminhos.is_empty() {
         plano.avisos.push("Abra a tela do Pergaminho Secreto no jogo e monte de novo: o app só vê seus níveis por ela.".into());
     }
+    myoboku::montar(fichas.pacotes.as_ref(), conta, &mut plano);
     match &tabelas.extras {
         Some(extras) => {
             extras::montar(extras, fichas, conta, &mut plano);
