@@ -2268,7 +2268,7 @@ final class CompViewController: UIViewController {
             #"{"nota": 100, "perseguicoes_por_rodada": 6.5, "dano": [9, 88, 3], "times_do_ranking": 13, "observacao": "A nota conta dano e vida.", "placar": {"vitorias": 1, "com_os_atributos": 0, "times": [{"ninjas": ["Azure Fang", "Gaara [Fifth Kazekage]", "Darui", "Onoki"], "venceu": true}, {"ninjas": ["Scarlet Blaze", "Darui", "Onoki", "Guren"], "venceu": false}]}, "historico": {"recentes": [6, 10], "times": [{"ninjas": ["Onoki", "Gaara [Fifth Kazekage]", "Darui"], "lutas": [4, 6]}, {"ninjas": ["Guren", "Darui", "Onoki"], "lutas": [2, 4]}]}, "#,
             #""usados": [{"nome": "Gaara [Fifth Kazekage]", "times": 11}, {"nome": "Darui", "times": 6}], "ninjas": [\#(ninjas.joined(separator: ","))], "esotericas": [\#(vez), \#(vez), \#(vez)], "sobre_as_esotericas": "Não solte a de: Darui. O chakra rende mais nas outras.", "#,
             #""talentos": [\#(Array(repeating: talento, count: 5).joined(separator: ","))], "invocacao": \#(talento), "sobre_a_invocacao": "A que você tem equipada.", "#,
-            #""tatica": "Formação do Lobo", "casas": ["", "", "", "+1270 ataque", "+1270 ataque", "+1270 ataque", "", "", "+40 ninjutsu +5% vida"], "sobre_a_tatica": "+12% de ataque, em média, em 4 casas", "sobre_a_ajuda": "A que mais rende hoje, no nível 4.", "ajuda_evoluir": {"nome": "Kotetsu", "icone": ""}, "sobre_evoluir": "Ela no nível 8 daria +20% de dano (hoje está no 1).", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#,
+            #""tatica": "Formação do Lobo", "casas": ["+2540 vida +5% vida", "+1270 defesa +5% defesa", "+1270 ataque +5% ataque", "+1270 resistência +5% resistência", "+1270 ataque +5% ataque", "+1270 ninjutsu +5% ninjutsu", "+2540 vida +5% vida", "+1270 defesa +5% defesa", "+1270 ninjutsu +5% ninjutsu"], "sobre_a_tatica": "+12% de ataque, em média, em 4 casas", "sobre_a_ajuda": "A que mais rende hoje, no nível 4.", "ajuda_evoluir": {"nome": "Kotetsu", "icone": ""}, "sobre_evoluir": "Ela no nível 8 daria +20% de dano (hoje está no 1).", "ajuda": {"nome": "Onoki [The Third Tsuchikage]", "icone": ""}, "#,
             #""corrente": [\#(Array(repeating: elo, count: 7).joined(separator: ","))]}"#,
         ]
         let json = partes.joined()
@@ -2281,7 +2281,8 @@ final class CompViewController: UIViewController {
         let listas = [lista("Para o PvP", "+12,4%"), lista("Para a Ilusão", "+142%"), lista("Para o PvE (chefes)", "+78%")].joined(separator: ",")
         let principais = [principal("Scarlet Blaze", false, 60.5), principal("Azure Fang", true, 50)].joined(separator: ",")
         let resgate = #"{"nome": "Gaara [Fifth Kazekage]", "retrato": "", "como": "Escolha em 2 pacotes 2026 Slot Machine Lucky Pack III: fica com 85 de 80 fragmentos.", "recruta": true, "ganho": 3.4}"#
-        let evolucao = #"{"time_de_hoje": \#(time), "times": 50, "formacao": {"time": \#(time), "vence": 38.2}, "listas": [\#(listas)], "resgates": [\#(resgate)], "sobre_os_resgates": "Comece pelo primeiro: com o que está na sua bolsa já dá para recrutar.", "invocacoes": [\#(resgate)], "sobre_as_invocacoes": "O número é quantas lutas a mais venceria em cada 100 no PvP do que com Lesma, a melhor que você já tem.", "principais": [\#(principais)], "sobre_o_principal": "Vale testar Scarlet Blaze."}"#
+        let invocacao = #"{"nome": "Serpent", "retrato": "", "como": "Escolha em Optional Summon Pack I: fica com 80 de 80 fragmentos.", "recruta": false, "ganho": 3.4}"#
+        let evolucao = #"{"time_de_hoje": \#(time), "times": 50, "formacao": {"time": \#(time), "vence": 38.2}, "listas": [\#(listas)], "resgates": [\#(resgate)], "sobre_os_resgates": "Comece pelo primeiro: com o que está na sua bolsa já dá para recrutar.", "invocacoes": [\#(invocacao)], "sobre_as_invocacoes": "O número é quantas lutas a mais venceria em cada 100 no PvP do que com Lesma, a melhor que você já tem.", "principais": [\#(principais)], "sobre_o_principal": "Vale testar Scarlet Blaze."}"#
         if let evolucao = try? JSONDecoder().decode(Evolucao.self, from: Data(evolucao.utf8)) {
             try? png(FolhaDaComp("Evoluir", evolucao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-evoluir.png"))
         }
@@ -2525,8 +2526,8 @@ private final class FolhaDaComp: UIView {
         self.naTela = naTela
         super.init(frame: .zero)
         montar(titulo, [hoje(evolucao)] + evolucao.listas.prefix(2).map(alvos), evolucao.listas.dropFirst(2).map(alvos) + [
-            resgates("O que pegar nos seus pacotes", evolucao.sobreOsResgates, evolucao.resgates),
-            resgates("Qual invocação pegar no baú", evolucao.sobreAsInvocacoes, evolucao.invocacoes),
+            resgates("Qual ninja pegar no baú e pacote", evolucao.sobreOsResgates, evolucao.resgates),
+            resgates("Qual invocação pegar no baú e pacote", evolucao.sobreAsInvocacoes, evolucao.invocacoes),
             principais(evolucao),
         ])
     }
@@ -2815,7 +2816,6 @@ private final class FolhaDaComp: UIView {
             apertar(quantas)
             return linha([letra(resumo(time.ninjas), 10.5), quantas])
         }
-        if !lutas.times.isEmpty { tudo.append(letra("Com menos de 30 lutas por time, é só um indício.", 9.5, cor: Cor.apagada)) }
         return tudo
     }
 

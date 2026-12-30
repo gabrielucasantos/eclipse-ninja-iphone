@@ -297,7 +297,7 @@ fn conselho(principais: &[Principal], times: usize) -> String {
 /// Primeiro o plano, que gasta cada pacote uma vez; depois as outras opções dos mesmos pacotes, da melhor à pior.
 fn resgatar(fichas: &Fichas, guardados: &Guardados, ganhos: &HashMap<u32, f64>) -> (Vec<Resgate>, String) {
     if guardados.pacotes() == 0 {
-        return (Vec::new(), "Você não tem pacotes de escolher ninja na bolsa.".into());
+        return (Vec::new(), "Você não tem baús nem pacotes de escolher ninja na bolsa.".into());
     }
     let mut opcoes: Vec<(u32, bool, f64)> = guardados
         .ninjas()
@@ -382,12 +382,12 @@ fn da_habilidade(habilidade: u32) -> Option<u32> {
     HABILIDADES_DE_INVOCACAO.contains(&habilidade).then(|| 20_000_001 + (habilidade - HABILIDADES_DE_INVOCACAO.start) % 100)
 }
 
-/// O que pegar nos baús que dão uma invocação inteira. Cada uma entra na comp do PvP, que se ajeita em volta dela, e a
-/// régua é a melhor das que o jogador já tem: ele só usa uma por vez.
+/// O que pegar nos baús e pacotes que dão invocação, inteira ou em fragmentos. Cada uma entra na comp do PvP, que se
+/// ajeita em volta dela, e a régua é a melhor das que o jogador já tem: ele só usa uma por vez.
 fn invocar(busca: &Busca, base: &(Time, f64), catalogo: &Catalogo, bolsa: &Bolsa, conta: &Conta, ranking: &[TimeDoRanking]) -> (Vec<Resgate>, String) {
-    let baus = catalogo.baus(bolsa);
-    if baus.is_empty() {
-        return (Vec::new(), "Você não tem baús de escolher invocação na bolsa.".into());
+    let guardados = Guardados::de_invocar(catalogo, bolsa);
+    if guardados.pacotes() == 0 {
+        return (Vec::new(), "Você não tem baús nem pacotes de escolher invocação na bolsa.".into());
     }
     let equipada = conta.talentos.as_ref().and_then(|talentos| da_habilidade(talentos.invocacao?));
     let minhas: Vec<u32> = conta.invocacoes.iter().flatten().copied().chain(equipada).collect();
@@ -405,47 +405,53 @@ fn invocar(busca: &Busca, base: &(Time, f64), catalogo: &Catalogo, bolsa: &Bolsa
         todas.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
         todas
     };
-    let mut opcoes: Vec<u32> = baus.iter().flat_map(|(.., quais)| *quais).copied().filter(|qual| !minhas.contains(qual)).collect();
-    opcoes.sort_unstable();
-    opcoes.dedup();
+    let mut opcoes = guardados.ninjas();
+    opcoes.retain(|qual| !minhas.contains(qual));
     if opcoes.is_empty() {
-        return (Vec::new(), "Você já tem todas as invocações dos seus baús.".into());
+        return (Vec::new(), "Você já tem todas as invocações dos seus baús e pacotes, ou os fragmentos delas.".into());
     }
-    let opcoes = melhores(&opcoes);
+    let mut opcoes = melhores(&opcoes);
+    // Primeiro as que a bolsa completa: fragmento parado não luta.
+    let completa = |qual: u32| guardados.alcance(qual).is_some_and(|(_, com_todos, precisa)| com_todos >= precisa);
+    opcoes.sort_by_key(|(qual, ..)| !completa(*qual));
     let minha = melhores(&minhas).first().copied();
     let regua = minha.map_or(base.1, |(_, vence, _)| vence);
     let nome = |qual: u32| catalogo.invocacoes.get(&qual).cloned().unwrap_or_default();
-    let mut restam: Vec<u32> = baus.iter().map(|(_, quantos, _)| *quantos).collect();
-    let (mut pegar, mut outras) = (Vec::new(), Vec::new());
-    for (qual, vence, usam) in &opcoes {
-        let dela = |i: &usize| baus[*i].2.contains(qual);
-        let livre = (0..baus.len()).filter(dela).find(|i| restam[*i] > 0);
-        let Some(bau) = livre.or_else(|| (0..baus.len()).find(dela)) else { continue };
-        let usam = match usam {
+    let linha = |verbo: &str, escolha: &Escolha| {
+        let (_, vence, usam) = opcoes.iter().find(|(qual, ..)| *qual == escolha.ninja)?;
+        let unidades = if escolha.quantos > 1 { format!(" ({} unidades)", escolha.quantos) } else { String::new() };
+        let mut como = format!("{verbo} {}{unidades}: fica com {} de {} fragmentos.", escolha.pacote, escolha.fica, escolha.precisa);
+        if escolha.misto {
+            como += " Este pacote também dá ninja: só dá para escolher um.";
+        }
+        como += &match usam {
             0 => String::new(),
             1 => " Em 1 time do ranking.".to_owned(),
             quantos => format!(" Em {quantos} times do ranking."),
         };
-        let como = format!("{} {}.{usam}", if livre.is_some() { "Escolha em" } else { "Outra opção de" }, baus[bau].0);
-        let linha = Resgate { nome: nome(*qual), retrato: format!("assets/bag/item/{qual}.png"), como, recruta: false, ganho: uma_casa(vence - regua) };
-        if livre.is_some() {
-            restam[bau] -= 1;
-            pegar.push(linha);
-        } else {
-            outras.push(linha);
-        }
-    }
+        let retrato = format!("assets/bag/item/{}.png", escolha.ninja);
+        Some(Resgate { nome: nome(escolha.ninja), retrato, como, recruta: false, ganho: uma_casa(vence - regua) })
+    };
+    let ordem: Vec<u32> = opcoes.iter().map(|(qual, ..)| *qual).collect();
+    let (plano, _) = guardados.gastar(&ordem);
+    let mut pegar: Vec<Resgate> = plano.iter().filter_map(|escolha| linha("Escolha em", escolha)).take(LINHAS_DE_PACOTES).collect();
+    let fora_do_plano = ordem.iter().filter(|qual| plano.iter().all(|escolha| escolha.ninja != **qual));
+    let outras = fora_do_plano.filter_map(|qual| linha("Outra opção de", &guardados.so_nele(*qual)?)).take(OUTRAS_INVOCACOES);
+    pegar.extend(outras);
+    let nenhuma_fecha = !opcoes.iter().any(|(qual, ..)| completa(*qual));
     let melhora = pegar.first().is_some_and(|linha| linha.ganho > 0.0);
     let mut sobre = match (melhora, minha) {
         (true, Some((qual, ..))) => format!("O número é quantas lutas a mais venceria em cada 100 no PvP do que com {}, a melhor que você já tem.", nome(qual)),
         (true, None) => "O número é quantas lutas a mais venceria em cada 100 no PvP do que sem invocação.".to_owned(),
-        (false, Some((qual, ..))) => format!("Nenhuma vence mais no PvP que {}, que você já tem. A primeira é a melhor dos seus baús.", nome(qual)),
-        (false, None) => "Nenhuma segue os ataques da sua comp do PvP. A primeira é a melhor dos seus baús.".to_owned(),
+        (false, Some((qual, ..))) => format!("Nenhuma vence mais no PvP que {}, que você já tem. A primeira é a melhor dos seus baús e pacotes.", nome(qual)),
+        (false, None) => "Nenhuma segue os ataques da sua comp do PvP. A primeira é a melhor dos seus baús e pacotes.".to_owned(),
     };
+    if nenhuma_fecha {
+        sobre += " Nenhuma fica completa com o que está na bolsa: junte mais fragmentos.";
+    }
     if conta.invocacoes.is_none() {
         sobre += " O jogo não mostrou as que você tem: confira antes de abrir.";
     }
-    pegar.extend(outras.into_iter().take(OUTRAS_INVOCACOES));
     (pegar, sobre)
 }
 

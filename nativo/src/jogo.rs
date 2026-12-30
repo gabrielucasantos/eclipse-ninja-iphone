@@ -619,12 +619,12 @@ pub fn ler_a_bolsa(player: &mut Player) -> Option<Bolsa> {
         let numero = |dados: &[Vec<f64>], i: usize| dados[i].first().map_or(0, |valor| *valor as u32);
         lidos.iter().map(|dados| (numero(dados, 0), numero(dados, 1))).collect::<Vec<_>>()
     };
-    let (itens, cartas) = (ler("#_items"), ler("#_cardItems"));
+    let (itens, cartas, fragmentos) = (ler("#_items"), ler("#_cardItems"), ler("#_beastFragments"));
     // Um item sem nome tiraria os outros do lugar: aí valem os nomes dos arquivos.
     let nomes = player.read_texts(MODELO_DOS_NINJAS, &format!("{BOLSA}.#_items.name")).unwrap_or_default();
     let nomes = if nomes.len() == itens.len() { nomes } else { vec![String::new(); itens.len()] };
     let itens: Vec<_> = itens.into_iter().zip(nomes).map(|((id, quantos), nome)| (id, quantos, nome)).collect();
-    (!itens.is_empty()).then_some(Bolsa { itens, cartas })
+    (!itens.is_empty()).then_some(Bolsa { itens, cartas, fragmentos })
 }
 
 fn esquecer_lutas(player: &mut Player) {

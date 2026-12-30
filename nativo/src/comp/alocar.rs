@@ -496,7 +496,7 @@ pub(super) mod tests {
 
     pub fn conta(bolsa: &[(u32, u32)], recursos: Recursos) -> Conta {
         let itens = bolsa.iter().map(|(id, quantos)| (*id, *quantos, String::new())).collect();
-        Conta { bolsa: Some(pacotes::Bolsa { itens, cartas: Vec::new() }), recursos, ..Conta::default() }
+        Conta { bolsa: Some(pacotes::Bolsa { itens, ..Default::default() }), recursos, ..Conta::default() }
     }
 
     pub fn foco<'a>(plano: &'a Plano, quando: Quando, titulo: &str) -> &'a Foco {

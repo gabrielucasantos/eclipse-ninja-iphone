@@ -1,5 +1,4 @@
-//! Os pacotes de escolha da bolsa: de qual pegar qual ninja, somando os fragmentos que o jogador já tem, e os baús que
-//! dão uma invocação inteira.
+//! Os pacotes de escolha da bolsa: de qual pegar qual ninja ou invocação, somando os fragmentos que o jogador já tem.
 
 use super::*;
 
@@ -20,13 +19,17 @@ const ESCOLHE: u32 = 3;
 pub struct Bolsa {
     pub itens: Vec<(u32, u32, String)>,
     pub cartas: Vec<(u32, u32)>,
+    /// Os fragmentos de invocação.
+    pub fragmentos: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Pacote {
     nome: String,
-    /// Os ninjas que dá para escolher e quantos fragmentos vêm de cada um.
+    /// Os ninjas, ou as invocações, que dá para escolher e quantos fragmentos vêm de cada um.
     ninjas: Vec<(u32, u32)>,
+    /// Se é de invocação e também dá ninja: só se escolhe um dos dois.
+    misto: bool,
 }
 
 #[derive(Debug, Default)]
@@ -38,8 +41,10 @@ pub struct Catalogo {
     pacotes: HashMap<u32, Pacote>,
     /// O nome de cada invocação.
     pub(super) invocacoes: HashMap<u32, String>,
-    /// O nome dos baús que dão uma invocação inteira, e quais.
-    baus: HashMap<u32, (String, Vec<u32>)>,
+    /// De que invocação é cada fragmento, quantos a completam e os baús e pacotes que os dão.
+    fragmentos: HashMap<u32, u32>,
+    completa: HashMap<u32, u32>,
+    de_invocar: HashMap<u32, Pacote>,
 }
 
 /// Os arquivos de prêmios têm um elemento por linha, com os valores em atributos.
@@ -74,16 +79,15 @@ impl Catalogo {
                 novo.precisa.insert(ninja, precisa);
             }
         })?;
-        // De que invocação é cada fragmento, e de quantos ela precisa.
-        let mut fragmentos: HashMap<u32, (u32, u32)> = HashMap::new();
         linhas(invocacoes, |linha| {
             let (qual, precisa) = (numero(linha, "beastId"), numero(linha, "beastFragmentNum"));
             if qual > 0 && precisa > 0 {
-                fragmentos.insert(numero(linha, "id"), (qual, precisa));
+                novo.fragmentos.insert(numero(linha, "id"), qual);
+                novo.completa.insert(qual, precisa);
                 novo.invocacoes.insert(qual, um(linha, "name").trim().to_owned());
             }
         })?;
-        let mut inteiras: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut de_invocar: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         let mut de_escolher: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         elementos(premios, |linha| {
             if numero::<u32>(linha, "reandomType") == ESCOLHE && numero::<u32>(linha, "randomNum") == 1 {
@@ -95,34 +99,21 @@ impl Catalogo {
             let Some(ninjas) = de_escolher.get_mut(&premio) else { return };
             if let Some(ninja) = novo.cartas.get(&item) {
                 ninjas.push((*ninja, quantos));
-            } else if let Some((qual, _)) = fragmentos.get(&item).filter(|(_, precisa)| quantos >= *precisa) {
-                inteiras.entry(premio).or_default().push(*qual);
+            } else if let Some(qual) = novo.fragmentos.get(&item).filter(|_| quantos > 0) {
+                de_invocar.entry(premio).or_default().push((*qual, quantos));
             }
         })?;
         linhas(itens, |linha| {
-            if let Some(ninjas) = de_escolher.get(&numero(linha, "val2")).filter(|ninjas| !ninjas.is_empty()) {
-                novo.pacotes.insert(numero(linha, "id"), Pacote { nome: um(linha, "name").to_owned(), ninjas: ninjas.clone() });
+            let (id, premio, nome) = (numero(linha, "id"), numero(linha, "val2"), um(linha, "name"));
+            let ninjas = de_escolher.get(&premio).filter(|ninjas| !ninjas.is_empty());
+            if let Some(quais) = de_invocar.get(&premio) {
+                novo.de_invocar.insert(id, Pacote { nome: nome.to_owned(), ninjas: quais.clone(), misto: ninjas.is_some() });
             }
-            if let Some(quais) = inteiras.get(&numero(linha, "val2")) {
-                novo.baus.insert(numero(linha, "id"), (um(linha, "name").to_owned(), quais.clone()));
+            if let Some(ninjas) = ninjas {
+                novo.pacotes.insert(id, Pacote { nome: nome.to_owned(), ninjas: ninjas.clone(), misto: false });
             }
         })?;
         Ok(novo)
-    }
-
-    /// Os baús da bolsa que dão uma invocação inteira à escolha: o nome, quantos e as opções.
-    pub(super) fn baus<'a>(&'a self, bolsa: &'a Bolsa) -> Vec<(&'a str, u32, &'a [u32])> {
-        let mut baus: Vec<(u32, &str, u32, &[u32])> = Vec::new();
-        for (id, quantos, nome) in bolsa.itens.iter().filter(|(_, quantos, _)| *quantos > 0) {
-            let Some((do_arquivo, quais)) = self.baus.get(id) else { continue };
-            let nome = if nome.is_empty() { do_arquivo } else { nome };
-            // O jogo separa em pilhas o que não cabe em uma casa.
-            match baus.iter_mut().find(|(outro, ..)| outro == id) {
-                Some(bau) => (bau.1, bau.2) = (nome, bau.2 + quantos),
-                None => baus.push((*id, nome, *quantos, quais)),
-            }
-        }
-        baus.into_iter().map(|(_, nome, quantos, quais)| (nome, quantos, quais)).collect()
     }
 }
 
@@ -135,9 +126,10 @@ pub(super) struct Escolha {
     /// Com quantos fragmentos fica depois deste pacote e dos anteriores, e de quantos precisa.
     pub fica: u32,
     pub precisa: u32,
+    pub misto: bool,
 }
 
-/// Os pacotes da bolsa que dão ninja à escolha, e o que o jogador já tem de cada ninja.
+/// Os pacotes da bolsa que dão ninja à escolha, e o que o jogador já tem de cada ninja. O mesmo vale para as invocações.
 pub(super) struct Guardados<'a> {
     pacotes: Vec<(String, u32, &'a Pacote)>,
     fragmentos: HashMap<u32, u32>,
@@ -146,9 +138,17 @@ pub(super) struct Guardados<'a> {
 
 impl<'a> Guardados<'a> {
     pub fn novos(catalogo: &'a Catalogo, bolsa: &Bolsa) -> Self {
+        Self::contar(&catalogo.pacotes, &catalogo.cartas, &catalogo.precisa, bolsa, &bolsa.cartas)
+    }
+
+    pub fn de_invocar(catalogo: &'a Catalogo, bolsa: &Bolsa) -> Self {
+        Self::contar(&catalogo.de_invocar, &catalogo.fragmentos, &catalogo.completa, bolsa, &bolsa.fragmentos)
+    }
+
+    fn contar(todos: &'a HashMap<u32, Pacote>, de_quem: &HashMap<u32, u32>, precisa: &'a HashMap<u32, u32>, bolsa: &Bolsa, soltos: &[(u32, u32)]) -> Self {
         let mut pacotes: Vec<(u32, String, u32, &Pacote)> = Vec::new();
         for (id, quantos, nome) in &bolsa.itens {
-            let Some(pacote) = catalogo.pacotes.get(id).filter(|_| *quantos > 0) else {
+            let Some(pacote) = todos.get(id).filter(|_| *quantos > 0) else {
                 continue;
             };
             // O jogo separa em pilhas o que não cabe em uma casa.
@@ -158,12 +158,12 @@ impl<'a> Guardados<'a> {
             }
         }
         let mut fragmentos = HashMap::new();
-        for (carta, quantos) in &bolsa.cartas {
-            if let Some(ninja) = catalogo.cartas.get(carta) {
+        for (carta, quantos) in soltos {
+            if let Some(ninja) = de_quem.get(carta) {
                 *fragmentos.entry(*ninja).or_default() += quantos;
             }
         }
-        Self { pacotes: pacotes.into_iter().map(|(_, nome, quantos, pacote)| (nome, quantos, pacote)).collect(), fragmentos, precisa: &catalogo.precisa }
+        Self { pacotes: pacotes.into_iter().map(|(_, nome, quantos, pacote)| (nome, quantos, pacote)).collect(), fragmentos, precisa }
     }
 
     pub fn pacotes(&self) -> usize {
@@ -210,7 +210,7 @@ impl<'a> Guardados<'a> {
                 if quantos > 0 {
                     restam[i] -= quantos;
                     fica += quantos * vem(i);
-                    escolhas.push(Escolha { pacote: self.pacotes[i].0.clone(), quantos, ninja, fica, precisa });
+                    escolhas.push(Escolha { pacote: self.pacotes[i].0.clone(), quantos, ninja, fica, precisa, misto: self.pacotes[i].2.misto });
                 }
             }
         }
@@ -255,17 +255,23 @@ pub(super) mod testes {
     }
 
     #[test]
-    fn so_o_bau_da_invocacao_inteira() {
-        let bolsa = Bolsa { itens: vec![(5, 1, String::new()), (1, 9, String::new()), (5, 2, "Baú Raro".into())], cartas: Vec::new() };
-        assert_eq!(catalogo().baus(&bolsa), [("Baú Raro", 3, &[20_000_023, 20_000_024][..])]);
-        assert!(catalogo().baus(&Bolsa::default()).is_empty());
+    fn soma_os_fragmentos_de_invocacao() {
+        let catalogo = catalogo();
+        let bolsa = Bolsa { itens: vec![(5, 2, String::new()), (1, 9, String::new())], fragmentos: vec![(925, 72), (924, 80)], ..Bolsa::default() };
+        let guardados = Guardados::de_invocar(&catalogo, &bolsa);
+        // A Lesma já está completa: o baú se perderia nela.
+        assert_eq!((guardados.pacotes(), guardados.ninjas()), (2, vec![20_000_023, 20_000_025]));
+        let (escolhas, sobram) = guardados.gastar(&[20_000_025]);
+        assert_eq!((escolhas[0].quantos, escolhas[0].fica, escolhas[0].precisa, sobram), (2, 82, 80, 0));
+        assert!(!escolhas[0].misto);
+        assert_eq!(Guardados::de_invocar(&catalogo, &Bolsa::default()).pacotes(), 0);
     }
 
     #[test]
     fn gasta_os_pacotes_no_que_mais_vale() {
         let catalogo = catalogo();
         let nada = || String::new();
-        let bolsa = Bolsa { itens: vec![(1, 2, nada()), (1, 1, nada()), (2, 9, nada()), (3, 1, "Caixa".into()), (4, 5, nada())], cartas: vec![(400, 25), (700, 99)] };
+        let bolsa = Bolsa { itens: vec![(1, 2, nada()), (1, 1, nada()), (2, 9, nada()), (3, 1, "Caixa".into()), (4, 5, nada())], cartas: vec![(400, 25), (700, 99)], ..Bolsa::default() };
         let guardados = Guardados::novos(&catalogo, &bolsa);
         // Sorteios não entram, e as pilhas do mesmo pacote somam.
         assert_eq!(guardados.pacotes(), 4);

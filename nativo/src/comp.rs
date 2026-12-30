@@ -872,8 +872,8 @@ impl Tatica {
 
     /// O que ela soma, no total, a quem está nessas casas.
     fn no_time(&self, casas: &[usize]) -> String {
-        let atributos: [(&str, fn(&Aumento) -> (f64, f64)); 3] =
-            [("ataque", |a| a.ataque), ("ninjutsu", |a| a.ninjutsu), ("vida", |a| a.vida)];
+        let atributos: [(&str, fn(&Aumento) -> (f64, f64)); 5] =
+            [("ataque", |a| a.ataque), ("ninjutsu", |a| a.ninjutsu), ("vida", |a| a.vida), ("defesa", |a| a.defesa), ("resistência", |a| a.resistencia)];
         let partes = atributos.iter().flat_map(|(nome, qual)| {
             let aumentos = || casas.iter().map(|&casa| qual(&self.casas[casa]));
             let (pontos, porcentagem) = aumentos().fold((0.0, 0.0), |(a, b), (c, d)| (a + c, b + d));
@@ -3400,6 +3400,8 @@ mod tests {
         assert_eq!(tatica.casas[8], Aumento { ninjutsu: (30.0, 5.0), ..Aumento::default() });
         assert_eq!(tatica.casas[0], Aumento { vida: (30.0, 5.0), ..Aumento::default() });
         assert_eq!([6, 7].map(|casa: usize| tatica.casas[casa].texto()), ["+30 defesa +5% defesa", "+30 resistência +5% resistência"]);
+        let total = tatica.no_time(&[6, 7]);
+        assert!(total.contains("+30 de defesa") && total.contains("+30 de resistência"), "{total}");
         let no_oito = tatica.no_nivel(8);
         assert_eq!((no_oito.casas[4].ataque, no_oito.casas[0].vida, no_oito.casas[0].ataque), ((1270.0, 5.0), (2540.0, 5.0), (0.0, 0.0)));
         assert_eq!(Tatica::do_jogo("A".into(), &[vec![1.0], vec![], vec![], vec![]]), None);
@@ -3865,7 +3867,7 @@ mod tests {
         fichas.pacotes = Some(pacotes::testes::catalogo());
         let com = |topo: Vec<TimeDoRanking>, itens: &[(u32, u32)], cartas: &[(u32, u32)]| {
             let itens = itens.iter().map(|(id, quantos)| (*id, *quantos, String::new())).collect();
-            let bolsa = Some(pacotes::Bolsa { itens, cartas: cartas.to_vec() });
+            let bolsa = Some(pacotes::Bolsa { itens, cartas: cartas.to_vec(), ..Default::default() });
             let conta = Conta { ranking: Some(topo), bolsa, ..conta(fortes(&[10_000_101, 20, 30, 50])) };
             montar(&fichas, conta, Aba::Evoluir, &|| false).unwrap().evolucao.unwrap()
         };
@@ -3896,26 +3898,31 @@ mod tests {
         fichas.pacotes = Some(pacotes::testes::catalogo());
         // Só a Lesma, a 24, segue os ataques do time.
         let invocacao = |id: u32| Habilidade { id, ..habilidade(1) };
-        fichas.habilidades.insert(20_000_633, invocacao(20_000_633));
+        for id in [20_000_633, 20_000_635] {
+            fichas.habilidades.insert(id, invocacao(id));
+        }
         fichas.habilidades.insert(20_000_634, Habilidade { persegue: BAIXA | ALTA | QUEDA | REPULSA, alvos: 4, vezes: 2, rende: [4.0; REGRAS.len()], ..invocacao(20_000_634) });
         let com = |quantos: u32, minhas: Option<Vec<u32>>| {
-            let bolsa = Some(pacotes::Bolsa { itens: vec![(5, quantos, String::new())], cartas: Vec::new() });
+            let bolsa = Some(pacotes::Bolsa { itens: vec![(5, quantos, String::new())], ..Default::default() });
             // Uma de outra classe é a mesma invocação.
             let ranking = Some(topo_com([20, 30, 50], &[1, 20_000_734]));
             let conta = Conta { ranking, bolsa, invocacoes: minhas, ..conta(fortes(&[10_000_101, 20, 30, 50])) };
             montar(&fichas, conta, Aba::Evoluir, &|| false).unwrap().evolucao.unwrap()
         };
         let evolucao = com(1, Some(Vec::new()));
-        let [lesma, cobra] = &evolucao.invocacoes[..] else { panic!("{evolucao:#?}") };
-        assert_eq!((&*lesma.nome, &*lesma.como, &*lesma.retrato), ("Lesma", "Escolha em Baú. Em 3 times do ranking.", "assets/bag/item/20000024.png"));
-        assert!(lesma.ganho > cobra.ganho && cobra.como.starts_with("Outra opção de Baú."), "{evolucao:#?}");
+        let [lesma, cobra, _] = &evolucao.invocacoes[..] else { panic!("{evolucao:#?}") };
+        assert_eq!((&*lesma.nome, &*lesma.como, &*lesma.retrato), ("Lesma", "Escolha em Baú: fica com 80 de 80 fragmentos. Em 3 times do ranking.", "assets/bag/item/20000024.png"));
+        assert!(lesma.ganho > cobra.ganho && cobra.como.starts_with("Outra opção de Baú:"), "{evolucao:#?}");
         // Com dois baús pega as duas; a que já tem não aparece.
-        assert!(com(2, Some(Vec::new())).invocacoes.iter().all(|uma| uma.como.starts_with("Escolha em")));
+        assert!(com(2, Some(Vec::new())).invocacoes[..2].iter().all(|uma| uma.como.starts_with("Escolha em")));
         let evolucao = com(1, Some(vec![20_000_024]));
-        assert_eq!(evolucao.invocacoes.iter().map(|uma| &*uma.nome).collect::<Vec<_>>(), ["Cobra"]);
+        assert_eq!(evolucao.invocacoes.iter().map(|uma| &*uma.nome).collect::<Vec<_>>(), ["Cobra", "Touro"]);
         assert!(evolucao.sobre_as_invocacoes.contains("Lesma, que você já tem"), "{}", evolucao.sobre_as_invocacoes);
         assert!(com(1, None).sobre_as_invocacoes.contains("confira"));
-        assert!(com(1, Some(vec![20_000_023, 20_000_024])).sobre_as_invocacoes.starts_with("Você já tem todas"));
+        assert!(com(1, Some(vec![20_000_023, 20_000_024, 20_000_025])).sobre_as_invocacoes.starts_with("Você já tem todas"));
+        // Só com fragmentos ela não fica completa, e o texto diz isso.
+        let evolucao = com(1, Some(vec![20_000_023, 20_000_024]));
+        assert!(evolucao.invocacoes[0].como.contains("fica com 5 de 80") && evolucao.sobre_as_invocacoes.contains("Nenhuma fica completa"), "{evolucao:#?}");
         assert!(com(0, None).sobre_as_invocacoes.starts_with("Você não tem baús"));
     }
 
