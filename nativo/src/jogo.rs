@@ -348,6 +348,8 @@ pub struct Jogo {
     detalhes: HashMap<u32, Dados>,
     /// Os ninjas do Teste do Ápice e o preço de cada um em fichas.
     apice: Option<Vec<(Ninja, u32)>>,
+    /// Os números das invocações do jogador.
+    invocacoes: Option<Vec<u32>>,
     /// Os times do ranking, da última vez que o app pediu.
     ranking: Option<Vec<TimeDoRanking>>,
     pub em_luta: bool,
@@ -703,7 +705,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, recursos, arquivo_dos_recursos, pedidos: None, detalhes: HashMap::new(), apice: None, ranking: None, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, recursos, arquivo_dos_recursos, pedidos: None, detalhes: HashMap::new(), apice: None, invocacoes: None, ranking: None, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador, para esta aba. Vazio antes de entrar no mundo.
@@ -738,7 +740,7 @@ impl Jogo {
         self.anotador.esquecer_as_passadas(&mut player);
         drop(player);
         let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
-        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking.clone(), bolsa, recursos: self.recursos.clone(), apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }
+        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking.clone(), bolsa, recursos: self.recursos.clone(), invocacoes: self.invocacoes.clone(), apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }
     }
 
     /// Começa a pedir ao servidor o que a melhor comp usa, sempre de novo. Continua em `andar_pedidos`.
@@ -748,7 +750,11 @@ impl Jogo {
             self.ranking = None;
         }
         let pedidos = Pedidos::novo(true, matches!(aba, Aba::Evoluir | Aba::Stack), aba.com_ranking(), aba == Aba::Apice);
-        self.pedidos = Some(if aba == Aba::Stack { pedidos.com_stack() } else { pedidos });
+        self.pedidos = Some(match aba {
+            Aba::Stack => pedidos.com_stack(),
+            Aba::Evoluir => pedidos.com_invocacoes(),
+            _ => pedidos,
+        });
     }
 
     /// Nada quando os pedidos acabaram; antes, o que está fazendo. No meio de uma luta não pede nada.
@@ -777,6 +783,7 @@ impl Jogo {
             ..antes
         });
         self.apice = pedidos.apice.take().or(self.apice.take());
+        self.invocacoes = pedidos.minhas.take().or(self.invocacoes.take());
         self.ranking = pedidos.times().or(self.ranking.take());
         None
     }

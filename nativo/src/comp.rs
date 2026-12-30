@@ -948,6 +948,8 @@ pub struct Conta {
     pub bolsa: Option<pacotes::Bolsa>,
     /// Só usados na aba Stack.
     pub recursos: alocar::Recursos,
+    /// Os números das invocações que ele tem. Só na aba Evoluir.
+    pub invocacoes: Option<Vec<u32>>,
     /// Os ninjas que o Teste do Ápice empresta e o preço de cada um em fichas.
     pub apice: Option<Vec<(Ninja, u32)>>,
     /// A patente escolhida no Teste do Ápice, de 0 (Genin) a 5 (Sábio).
@@ -2357,7 +2359,7 @@ fn preparar<'a>(
 ) -> Result<(Busca<'a>, Option<String>), String> {
     // Na aba Evoluir são várias buscas, e bastam mais curtas.
     let (voltas, aba) = if aba == Aba::Evoluir { (1, Aba::Pvp) } else { (PARTIDAS, aba) };
-    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, recursos: _, apice: _, patente: _, registro: _, em_luta } = conta;
+    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, recursos: _, invocacoes: _, apice: _, patente: _, registro: _, em_luta } = conta;
     let tente = if em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
     let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
     let ninjas = &ninjas[..];
@@ -3885,6 +3887,36 @@ mod tests {
         assert!(evolucao.sobre_os_resgates.starts_with("Nenhum ninja novo"), "{}", evolucao.sobre_os_resgates);
         // Fragmentos soltos, sem pacote, não entram.
         assert!(com(topo_com([20, 30, 40], &[1]), &[(9, 1)], &[(400, 80)]).resgates.is_empty());
+    }
+
+    #[test]
+    fn diz_que_invocacao_pegar_no_bau() {
+        let ninjas: [(u32, &str, &[u32]); 4] = [(10_000_101, "", &[]), (20, "A", &[2]), (30, "B", &[3]), (50, "D", &[6])];
+        let mut fichas = com_vida(fichas(&HABILIDADES, &ninjas, &[6, 1, 6, 6]));
+        fichas.pacotes = Some(pacotes::testes::catalogo());
+        // Só a Lesma, a 24, segue os ataques do time.
+        let invocacao = |id: u32| Habilidade { id, ..habilidade(1) };
+        fichas.habilidades.insert(20_000_633, invocacao(20_000_633));
+        fichas.habilidades.insert(20_000_634, Habilidade { persegue: BAIXA | ALTA | QUEDA | REPULSA, alvos: 4, vezes: 2, rende: [4.0; REGRAS.len()], ..invocacao(20_000_634) });
+        let com = |quantos: u32, minhas: Option<Vec<u32>>| {
+            let bolsa = Some(pacotes::Bolsa { itens: vec![(5, quantos, String::new())], cartas: Vec::new() });
+            // Uma de outra classe é a mesma invocação.
+            let ranking = Some(topo_com([20, 30, 50], &[1, 20_000_734]));
+            let conta = Conta { ranking, bolsa, invocacoes: minhas, ..conta(fortes(&[10_000_101, 20, 30, 50])) };
+            montar(&fichas, conta, Aba::Evoluir, &|| false).unwrap().evolucao.unwrap()
+        };
+        let evolucao = com(1, Some(Vec::new()));
+        let [lesma, cobra] = &evolucao.invocacoes[..] else { panic!("{evolucao:#?}") };
+        assert_eq!((&*lesma.nome, &*lesma.como, &*lesma.retrato), ("Lesma", "Escolha em Baú. Em 3 times do ranking.", "assets/bag/item/20000024.png"));
+        assert!(lesma.ganho > cobra.ganho && cobra.como.starts_with("Outra opção de Baú."), "{evolucao:#?}");
+        // Com dois baús pega as duas; a que já tem não aparece.
+        assert!(com(2, Some(Vec::new())).invocacoes.iter().all(|uma| uma.como.starts_with("Escolha em")));
+        let evolucao = com(1, Some(vec![20_000_024]));
+        assert_eq!(evolucao.invocacoes.iter().map(|uma| &*uma.nome).collect::<Vec<_>>(), ["Cobra"]);
+        assert!(evolucao.sobre_as_invocacoes.contains("Lesma, que você já tem"), "{}", evolucao.sobre_as_invocacoes);
+        assert!(com(1, None).sobre_as_invocacoes.contains("confira"));
+        assert!(com(1, Some(vec![20_000_023, 20_000_024])).sobre_as_invocacoes.starts_with("Você já tem todas"));
+        assert!(com(0, None).sobre_as_invocacoes.starts_with("Você não tem baús"));
     }
 
     #[test]

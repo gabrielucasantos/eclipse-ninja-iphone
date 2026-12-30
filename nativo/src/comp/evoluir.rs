@@ -3,7 +3,7 @@
 //! (mesmo nível, sem runas nem equipamentos), para um ninja novo não perder só por ainda não ter sido evoluído. Só
 //! aconselha: não troca nem compra nada.
 
-use super::pacotes::{Escolha, Guardados};
+use super::pacotes::{Bolsa, Catalogo, Escolha, Guardados};
 use super::*;
 
 /// Quantos ninjas mostrar em cada lista.
@@ -21,6 +21,11 @@ const MUITO_USADO: usize = 3;
 /// Quantos ninjas dos pacotes testar, dos mais fortes no PvP, e quantas linhas mostrar.
 const DOS_PACOTES: usize = 24;
 const LINHAS_DE_PACOTES: usize = 8;
+/// Quantas invocações mostrar além das que dá para pegar.
+const OUTRAS_INVOCACOES: usize = 2;
+/// Da invocação à habilidade dela, que muda de cem em cem com a classe do personagem mas faz o mesmo.
+const DA_HABILIDADE: u32 = 610;
+const HABILIDADES_DE_INVOCACAO: std::ops::Range<u32> = 20_000_611..20_001_111;
 /// Os cinco personagens principais.
 const PRINCIPAIS: [u32; 5] = [10_000_101, 10_000_201, 10_000_301, 10_000_401, 10_000_501];
 
@@ -42,6 +47,9 @@ pub struct Evolucao {
     /// O que pegar nos pacotes de escolha da bolsa, na ordem.
     pub resgates: Vec<Resgate>,
     pub sobre_os_resgates: String,
+    /// O que pegar nos baús de invocação da bolsa.
+    pub invocacoes: Vec<Resgate>,
+    pub sobre_as_invocacoes: String,
     /// Do que mais vence ao que menos vence.
     pub principais: Vec<Principal>,
     pub sobre_o_principal: String,
@@ -63,7 +71,7 @@ pub struct Lista {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Resgate {
-    /// O ninja a escolher.
+    /// O ninja ou a invocação a escolher.
     pub nome: String,
     pub retrato: String,
     /// De que pacote, e com quantos fragmentos fica.
@@ -97,7 +105,7 @@ pub struct Principal {
 
 impl Evolucao {
     pub fn imagens(&self) -> impl Iterator<Item = &str> {
-        let resgates = self.resgates.iter().map(|resgate| &*resgate.retrato);
+        let resgates = self.resgates.iter().chain(&self.invocacoes).map(|resgate| &*resgate.retrato);
         resgates.chain(self.listas.iter().flat_map(|lista| &lista.alvos).map(|alvo| &*alvo.retrato)).chain(self.principais.iter().map(|principal| &*principal.retrato))
     }
 }
@@ -369,6 +377,78 @@ fn lista_de_dano(titulo: &'static str, modos: &[(&str, Vec<(u32, f64, Vec<String
     Lista { titulo, sobre: sobre.into(), alvos }
 }
 
+/// A invocação desta habilidade, de qualquer classe.
+fn da_habilidade(habilidade: u32) -> Option<u32> {
+    HABILIDADES_DE_INVOCACAO.contains(&habilidade).then(|| 20_000_001 + (habilidade - HABILIDADES_DE_INVOCACAO.start) % 100)
+}
+
+/// O que pegar nos baús que dão uma invocação inteira. Cada uma entra na comp do PvP, que se ajeita em volta dela, e a
+/// régua é a melhor das que o jogador já tem: ele só usa uma por vez.
+fn invocar(busca: &Busca, base: &(Time, f64), catalogo: &Catalogo, bolsa: &Bolsa, conta: &Conta, ranking: &[TimeDoRanking]) -> (Vec<Resgate>, String) {
+    let baus = catalogo.baus(bolsa);
+    if baus.is_empty() {
+        return (Vec::new(), "Você não tem baús de escolher invocação na bolsa.".into());
+    }
+    let equipada = conta.talentos.as_ref().and_then(|talentos| da_habilidade(talentos.invocacao?));
+    let minhas: Vec<u32> = conta.invocacoes.iter().flatten().copied().chain(equipada).collect();
+    let vence = |qual: &u32| {
+        let habilidade = qual + DA_HABILIDADE;
+        busca.fichas.habilidades.get(&habilidade)?;
+        let mut melhor = None;
+        let time = Time { invocacao: Some(habilidade), ..base.0.clone() };
+        busca.subir(time, |novo| novo.ordem.iter().all(|um| base.0.ordem.contains(um)), &mut melhor);
+        Some((*qual, melhor?.1))
+    };
+    let melhores = |quais: &[u32]| {
+        let usam = |qual: u32| ranking.iter().filter(|time| time.talentos.iter().any(|id| da_habilidade(*id) == Some(qual))).count();
+        let mut todas: Vec<(u32, f64, usize)> = em_partes(quais, vence).into_iter().flatten().map(|(qual, vence)| (qual, vence, usam(qual))).collect();
+        todas.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+        todas
+    };
+    let mut opcoes: Vec<u32> = baus.iter().flat_map(|(.., quais)| *quais).copied().filter(|qual| !minhas.contains(qual)).collect();
+    opcoes.sort_unstable();
+    opcoes.dedup();
+    if opcoes.is_empty() {
+        return (Vec::new(), "Você já tem todas as invocações dos seus baús.".into());
+    }
+    let opcoes = melhores(&opcoes);
+    let minha = melhores(&minhas).first().copied();
+    let regua = minha.map_or(base.1, |(_, vence, _)| vence);
+    let nome = |qual: u32| catalogo.invocacoes.get(&qual).cloned().unwrap_or_default();
+    let mut restam: Vec<u32> = baus.iter().map(|(_, quantos, _)| *quantos).collect();
+    let (mut pegar, mut outras) = (Vec::new(), Vec::new());
+    for (qual, vence, usam) in &opcoes {
+        let dela = |i: &usize| baus[*i].2.contains(qual);
+        let livre = (0..baus.len()).filter(dela).find(|i| restam[*i] > 0);
+        let Some(bau) = livre.or_else(|| (0..baus.len()).find(dela)) else { continue };
+        let usam = match usam {
+            0 => String::new(),
+            1 => " Em 1 time do ranking.".to_owned(),
+            quantos => format!(" Em {quantos} times do ranking."),
+        };
+        let como = format!("{} {}.{usam}", if livre.is_some() { "Escolha em" } else { "Outra opção de" }, baus[bau].0);
+        let linha = Resgate { nome: nome(*qual), retrato: format!("assets/bag/item/{qual}.png"), como, recruta: false, ganho: uma_casa(vence - regua) };
+        if livre.is_some() {
+            restam[bau] -= 1;
+            pegar.push(linha);
+        } else {
+            outras.push(linha);
+        }
+    }
+    let melhora = pegar.first().is_some_and(|linha| linha.ganho > 0.0);
+    let mut sobre = match (melhora, minha) {
+        (true, Some((qual, ..))) => format!("O número é quantas lutas a mais venceria em cada 100 no PvP do que com {}, a melhor que você já tem.", nome(qual)),
+        (true, None) => "O número é quantas lutas a mais venceria em cada 100 no PvP do que sem invocação.".to_owned(),
+        (false, Some((qual, ..))) => format!("Nenhuma vence mais no PvP que {}, que você já tem. A primeira é a melhor dos seus baús.", nome(qual)),
+        (false, None) => "Nenhuma segue os ataques da sua comp do PvP. A primeira é a melhor dos seus baús.".to_owned(),
+    };
+    if conta.invocacoes.is_none() {
+        sobre += " O jogo não mostrou as que você tem: confira antes de abrir.";
+    }
+    pegar.extend(outras.into_iter().take(OUTRAS_INVOCACOES));
+    (pegar, sobre)
+}
+
 pub(super) fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool + Sync)) -> Result<Montagem, String> {
     const SEM_RANKING: &str = "Não deu para ver os times do ranking, e sem eles não há com o que comparar.";
     let tente = if conta.em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
@@ -420,6 +500,10 @@ pub(super) fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool
     base.1 = adversarios.vence(&busca.lado(&base.0));
     let (vantagem, times) = (adversarios.vantagem, adversarios.quantos());
     busca.adversarios = Some(adversarios);
+    let (invocacoes, sobre_as_invocacoes) = match fichas.pacotes.as_ref().zip(conta.bolsa.as_ref()) {
+        Some((catalogo, bolsa)) => invocar(&busca, &base, catalogo, bolsa, &conta, &ranking),
+        None => (Vec::new(), format!("O jogo não mandou a sua bolsa. {tente}")),
+    };
     let (base, vence_hoje) = base;
 
     let testes: Vec<usize> = (busca.disponiveis..busca.unidades.len()).collect();
@@ -501,7 +585,7 @@ pub(super) fn montar(fichas: &Fichas, conta: Conta, desistiu: &(dyn Fn() -> bool
     let outra = !conta.formacao.is_empty() && !conta.formacao.iter().all(|id| tres.contains(id));
     let formacao = outra.then(|| busca.com_estes(&conta.formacao, desistiu)).flatten();
     let formacao = formacao.map(|(time, vence)| Formacao { time: busca.nomes(&time), vence });
-    let evolucao = Evolucao { time_de_hoje: busca.nomes(&base), times, formacao, listas, resgates, sobre_os_resgates, principais, sobre_o_principal };
+    let evolucao = Evolucao { time_de_hoje: busca.nomes(&base), times, formacao, listas, resgates, sobre_os_resgates, invocacoes, sobre_as_invocacoes, principais, sobre_o_principal };
     let aviso = "Compara todos no mesmo nível e sem equipamentos, em lutas simuladas. É uma estimativa: a fórmula de dano fica no servidor.";
     Ok(Montagem { titulo: "Evoluir (que ninjas buscar e qual personagem usar)", aviso: Some(aviso.into()), sugestoes: Vec::new(), evolucao: Some(evolucao), padrao: None })
 }

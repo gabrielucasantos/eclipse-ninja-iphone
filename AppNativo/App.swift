@@ -1840,13 +1840,17 @@ final class CompViewController: UIViewController {
         }
         let resgates: [Resgate]
         let sobreOsResgates: String
+        /// O que pegar nos baús de invocação.
+        let invocacoes: [Resgate]
+        let sobreAsInvocacoes: String
         let principais: [Principal]
         let sobreOPrincipal: String
 
         enum CodingKeys: String, CodingKey {
-            case times, formacao, listas, resgates, principais
+            case times, formacao, listas, resgates, invocacoes, principais
             case timeDeHoje = "time_de_hoje"
             case sobreOsResgates = "sobre_os_resgates"
+            case sobreAsInvocacoes = "sobre_as_invocacoes"
             case sobreOPrincipal = "sobre_o_principal"
         }
     }
@@ -2277,7 +2281,7 @@ final class CompViewController: UIViewController {
         let listas = [lista("Para o PvP", "+12,4%"), lista("Para a Ilusão", "+142%"), lista("Para o PvE (chefes)", "+78%")].joined(separator: ",")
         let principais = [principal("Scarlet Blaze", false, 60.5), principal("Azure Fang", true, 50)].joined(separator: ",")
         let resgate = #"{"nome": "Gaara [Fifth Kazekage]", "retrato": "", "como": "Escolha em 2 pacotes 2026 Slot Machine Lucky Pack III: fica com 85 de 80 fragmentos.", "recruta": true, "ganho": 3.4}"#
-        let evolucao = #"{"time_de_hoje": \#(time), "times": 50, "formacao": {"time": \#(time), "vence": 38.2}, "listas": [\#(listas)], "resgates": [\#(resgate)], "sobre_os_resgates": "Comece pelo primeiro: com o que está na sua bolsa já dá para recrutar.", "principais": [\#(principais)], "sobre_o_principal": "Vale testar Scarlet Blaze."}"#
+        let evolucao = #"{"time_de_hoje": \#(time), "times": 50, "formacao": {"time": \#(time), "vence": 38.2}, "listas": [\#(listas)], "resgates": [\#(resgate)], "sobre_os_resgates": "Comece pelo primeiro: com o que está na sua bolsa já dá para recrutar.", "invocacoes": [\#(resgate)], "sobre_as_invocacoes": "O número é quantas lutas a mais venceria em cada 100 no PvP do que com Lesma, a melhor que você já tem.", "principais": [\#(principais)], "sobre_o_principal": "Vale testar Scarlet Blaze."}"#
         if let evolucao = try? JSONDecoder().decode(Evolucao.self, from: Data(evolucao.utf8)) {
             try? png(FolhaDaComp("Evoluir", evolucao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-evoluir.png"))
         }
@@ -2520,7 +2524,11 @@ private final class FolhaDaComp: UIView {
         self.imagens = imagens
         self.naTela = naTela
         super.init(frame: .zero)
-        montar(titulo, [hoje(evolucao)] + evolucao.listas.prefix(2).map(alvos), evolucao.listas.dropFirst(2).map(alvos) + [resgates(evolucao), principais(evolucao)])
+        montar(titulo, [hoje(evolucao)] + evolucao.listas.prefix(2).map(alvos), evolucao.listas.dropFirst(2).map(alvos) + [
+            resgates("O que pegar nos seus pacotes", evolucao.sobreOsResgates, evolucao.resgates),
+            resgates("Qual invocação pegar no baú", evolucao.sobreAsInvocacoes, evolucao.invocacoes),
+            principais(evolucao),
+        ])
     }
 
     init(_ titulo: String, _ padrao: CompViewController.Padrao, imagens: [String: UIImage], naTela: Bool = false) {
@@ -2583,8 +2591,8 @@ private final class FolhaDaComp: UIView {
         String(format: "%.1f", valor).replacingOccurrences(of: ".", with: ",")
     }
 
-    private func resgates(_ evolucao: CompViewController.Evolucao) -> UIView {
-        let linhas = evolucao.resgates.enumerated().map { i, resgate -> UIView in
+    private func resgates(_ titulo: String, _ sobre: String, _ resgates: [CompViewController.Evolucao.Resgate]) -> UIView {
+        let linhas = resgates.enumerated().map { i, resgate -> UIView in
             let ganho = letra(diferenca(resgate.ganho) + "%", 17, peso: .black, cor: Cor.viva)
             apertar(ganho)
             let recruta = letra("Já dá para recrutar", 10, peso: .bold, cor: Tinta.ciano)
@@ -2593,7 +2601,7 @@ private final class FolhaDaComp: UIView {
             let textos = coluna(partes, 1)
             return linha([numero(i + 1), figura(resgate.retrato, 38, redonda: true), textos, ganho])
         }
-        return painel("O que pegar nos seus pacotes", [letra(evolucao.sobreOsResgates, 11)] + linhas)
+        return painel(titulo, [letra(sobre, 11)] + linhas)
     }
 
     private func alvos(_ lista: CompViewController.Evolucao.Lista) -> UIView {

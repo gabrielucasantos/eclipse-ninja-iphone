@@ -545,7 +545,7 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
         return;
     };
     let conta = comp::Conta { patente, ..conta };
-    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, recursos, apice: _, patente: _, registro: _, em_luta } = &conta;
+    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, recursos, invocacoes: _, apice: _, patente: _, registro: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
         "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}, {} de perto com peças; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; peças: {}; joias: {}; invocações: {}; em luta: {em_luta}",
@@ -594,8 +594,8 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
                 {
                     tracing::warn!("Comp: sem a origem dos ninjas: {e}");
                 }
-                if let [cartas, itens, premios, vem] = &da_bolsa[..] {
-                    let catalogo = comp::pacotes::Catalogo::ler([cartas, itens, premios, vem]);
+                if let [cartas, itens, premios, vem, invocacoes] = &da_bolsa[..] {
+                    let catalogo = comp::pacotes::Catalogo::ler([cartas, itens, premios, vem, invocacoes]);
                     fichas.pacotes = catalogo.inspect_err(|e| tracing::warn!("Comp: sem os pacotes: {e}")).ok();
                 }
                 if let [ajuda, pergaminhos, folhas] = &dos_custos[..] {

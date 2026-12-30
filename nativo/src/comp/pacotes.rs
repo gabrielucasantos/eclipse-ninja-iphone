@@ -1,14 +1,16 @@
-//! Os pacotes de escolha da bolsa: de qual pegar qual ninja, somando os fragmentos que o jogador já tem.
+//! Os pacotes de escolha da bolsa: de qual pegar qual ninja, somando os fragmentos que o jogador já tem, e os baús que
+//! dão uma invocação inteira.
 
 use super::*;
 
-/// As cartas e fragmentos, os itens comuns, o tipo de cada prêmio e o que vem em cada um. Os prêmios também estão
+/// As cartas e fragmentos, os itens comuns, o tipo de cada prêmio, o que vem em cada um e as invocações. Os prêmios também estão
 /// em `rewardtransfercfg.xml`, mas lá faltam os dos pacotes mais novos.
-pub const ARQUIVOS: [&str; 4] = [
+pub const ARQUIVOS: [&str; 5] = [
     "config/bag/conf/carditemcfg.xml",
     "config/bag/conf/commonitemcfg.xml",
     "config/reward/rewardconfig.xml",
     "config/reward/rewarditemconfig.xml",
+    "config/throughthebeast/summonbeastfragmentcfg.xml",
 ];
 /// `reandomType` (assim mesmo, no arquivo) do prêmio em que o jogador escolhe; nos outros é sorteio.
 const ESCOLHE: u32 = 3;
@@ -34,6 +36,10 @@ pub struct Catalogo {
     /// Quantos fragmentos recrutam cada ninja.
     precisa: HashMap<u32, u32>,
     pacotes: HashMap<u32, Pacote>,
+    /// O nome de cada invocação.
+    pub(super) invocacoes: HashMap<u32, String>,
+    /// O nome dos baús que dão uma invocação inteira, e quais.
+    baus: HashMap<u32, (String, Vec<u32>)>,
 }
 
 /// Os arquivos de prêmios têm um elemento por linha, com os valores em atributos.
@@ -58,8 +64,8 @@ fn elementos(fechado: &[u8], mut cada: impl FnMut(&Linha)) -> Result<(), String>
 
 impl Catalogo {
     /// Os arquivos na ordem de `ARQUIVOS`.
-    pub fn ler(arquivos: [&[u8]; 4]) -> Result<Self, String> {
-        let [cartas, itens, premios, vem] = arquivos;
+    pub fn ler(arquivos: [&[u8]; 5]) -> Result<Self, String> {
+        let [cartas, itens, premios, vem, invocacoes] = arquivos;
         let mut novo = Self::default();
         linhas(cartas, |linha| {
             let (carta, ninja, precisa) = (numero(linha, "id"), numero(linha, "ninja"), numero(linha, "cardFragNum"));
@@ -68,6 +74,16 @@ impl Catalogo {
                 novo.precisa.insert(ninja, precisa);
             }
         })?;
+        // De que invocação é cada fragmento, e de quantos ela precisa.
+        let mut fragmentos: HashMap<u32, (u32, u32)> = HashMap::new();
+        linhas(invocacoes, |linha| {
+            let (qual, precisa) = (numero(linha, "beastId"), numero(linha, "beastFragmentNum"));
+            if qual > 0 && precisa > 0 {
+                fragmentos.insert(numero(linha, "id"), (qual, precisa));
+                novo.invocacoes.insert(qual, um(linha, "name").trim().to_owned());
+            }
+        })?;
+        let mut inteiras: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut de_escolher: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         elementos(premios, |linha| {
             if numero::<u32>(linha, "reandomType") == ESCOLHE && numero::<u32>(linha, "randomNum") == 1 {
@@ -75,18 +91,38 @@ impl Catalogo {
             }
         })?;
         elementos(vem, |linha| {
-            if let Some(ninjas) = de_escolher.get_mut(&numero(linha, "id"))
-                && let Some(ninja) = novo.cartas.get(&numero(linha, "itemId"))
-            {
-                ninjas.push((*ninja, numero(linha, "num")));
+            let (premio, item, quantos) = (numero(linha, "id"), numero(linha, "itemId"), numero(linha, "num"));
+            let Some(ninjas) = de_escolher.get_mut(&premio) else { return };
+            if let Some(ninja) = novo.cartas.get(&item) {
+                ninjas.push((*ninja, quantos));
+            } else if let Some((qual, _)) = fragmentos.get(&item).filter(|(_, precisa)| quantos >= *precisa) {
+                inteiras.entry(premio).or_default().push(*qual);
             }
         })?;
         linhas(itens, |linha| {
             if let Some(ninjas) = de_escolher.get(&numero(linha, "val2")).filter(|ninjas| !ninjas.is_empty()) {
                 novo.pacotes.insert(numero(linha, "id"), Pacote { nome: um(linha, "name").to_owned(), ninjas: ninjas.clone() });
             }
+            if let Some(quais) = inteiras.get(&numero(linha, "val2")) {
+                novo.baus.insert(numero(linha, "id"), (um(linha, "name").to_owned(), quais.clone()));
+            }
         })?;
         Ok(novo)
+    }
+
+    /// Os baús da bolsa que dão uma invocação inteira à escolha: o nome, quantos e as opções.
+    pub(super) fn baus<'a>(&'a self, bolsa: &'a Bolsa) -> Vec<(&'a str, u32, &'a [u32])> {
+        let mut baus: Vec<(u32, &str, u32, &[u32])> = Vec::new();
+        for (id, quantos, nome) in bolsa.itens.iter().filter(|(_, quantos, _)| *quantos > 0) {
+            let Some((do_arquivo, quais)) = self.baus.get(id) else { continue };
+            let nome = if nome.is_empty() { do_arquivo } else { nome };
+            // O jogo separa em pilhas o que não cabe em uma casa.
+            match baus.iter_mut().find(|(outro, ..)| outro == id) {
+                Some(bau) => (bau.1, bau.2) = (nome, bau.2 + quantos),
+                None => baus.push((*id, nome, *quantos, quais)),
+            }
+        }
+        baus.into_iter().map(|(_, nome, quantos, quais)| (nome, quantos, quais)).collect()
     }
 }
 
@@ -203,15 +239,26 @@ pub(super) mod testes {
         comprimir(&texto)
     }
 
-    /// O pacote 1 dá 30 do ninja 40 ou 10 do 60; o 2 é sorteio; o 3 dá 5 do 60.
+    /// O pacote 1 dá 30 do ninja 40 ou 10 do 60; o 2 é sorteio; o 3 dá 5 do 60. O 5 dá a Cobra ou a Lesma inteiras, ou
+    /// uns fragmentos do Touro.
     pub fn catalogo() -> Catalogo {
         let cartas = fechar(&["id=600 ninja=60 cardFragNum=80", "id=400 ninja=40 cardFragNum=80", "id=700 ninja=0 cardFragNum=80"]);
-        let itens = fechar(&["id=1 name=Um val2=11", "id=2 name=Dois val2=12", "id=3 name=Três val2=13", "id=4 name=Outro val2=0"]);
-        let premios = [(11, 3), (12, 1), (13, 3)].map(|(id, tipo)| format!("<rewardCfg id=\"{id}\" reandomType=\"{tipo}\" randomNum=\"1\"/>\n"));
-        let vem = [(11, 400, 30), (11, 600, 10), (12, 400, 80), (13, 600, 5)];
+        let itens = fechar(&["id=1 name=Um val2=11", "id=2 name=Dois val2=12", "id=3 name=Três val2=13", "id=4 name=Outro val2=0", "id=5 name=Baú val2=14"]);
+        let premios = [(11, 3), (12, 1), (13, 3), (14, 3)].map(|(id, tipo)| format!("<rewardCfg id=\"{id}\" reandomType=\"{tipo}\" randomNum=\"1\"/>\n"));
+        let vem = [(11, 400, 30), (11, 600, 10), (12, 400, 80), (13, 600, 5), (14, 923, 80), (14, 924, 80), (14, 925, 5)];
         let vem = vem.map(|(id, item, num)| format!("\t<rewardItemCfg id=\"{id}\" itemId=\"{item}\" sure=\"\" num=\"{num}\" name=\"\"/>\n"));
         let (premios, vem) = (comprimir(&format!("<rewardConfig>\n{}</rewardConfig>\n", premios.concat())), comprimir(&vem.concat()));
-        Catalogo::ler([&cartas, &itens, &premios, &vem]).unwrap()
+        let invocacoes = [(923, "Cobra"), (924, "Lesma"), (925, "Touro")];
+        let invocacoes = invocacoes.map(|(id, nome)| format!("id={id} name={nome} beastFragmentNum=80 beastId={}", 20_000_000 + id - 900));
+        let invocacoes = fechar(&invocacoes.each_ref().map(String::as_str));
+        Catalogo::ler([&cartas, &itens, &premios, &vem, &invocacoes]).unwrap()
+    }
+
+    #[test]
+    fn so_o_bau_da_invocacao_inteira() {
+        let bolsa = Bolsa { itens: vec![(5, 1, String::new()), (1, 9, String::new()), (5, 2, "Baú Raro".into())], cartas: Vec::new() };
+        assert_eq!(catalogo().baus(&bolsa), [("Baú Raro", 3, &[20_000_023, 20_000_024][..])]);
+        assert!(catalogo().baus(&Bolsa::default()).is_empty());
     }
 
     #[test]

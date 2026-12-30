@@ -117,6 +117,9 @@ pub struct Pedidos {
     pub pecas: Option<Vec<Peca>>,
     pub joias: Option<Vec<(u32, u32, u32)>>,
     pub invocacoes: Vec<Invocacao>,
+    /// Os números das que o jogador tem, e se é para pedir também o treino de cada uma.
+    pub minhas: Option<Vec<u32>>,
+    treinos: bool,
     pub casas: Option<Vec<(u32, usize)>>,
     /// Os logo acima do jogador no geral: a posição lá e a identificação.
     acima: Vec<[f64; 4]>,
@@ -150,6 +153,8 @@ impl Pedidos {
             pecas: None,
             joias: None,
             invocacoes: Vec::new(),
+            minhas: None,
+            treinos: false,
             casas: None,
             acima: Vec::new(),
             times: Vec::new(),
@@ -160,6 +165,13 @@ impl Pedidos {
     /// Pede também o que só a aba Stack usa.
     pub fn com_stack(mut self) -> Self {
         self.fila.extend([Passo::Pecas, Passo::Joias, Passo::Casas, Passo::Invocacoes]);
+        self.treinos = true;
+        self
+    }
+
+    /// Pede também quais invocações ele tem, para a aba Evoluir.
+    pub fn com_invocacoes(mut self) -> Self {
+        self.fila.push_back(Passo::Invocacoes);
         self
     }
 
@@ -359,8 +371,12 @@ impl Pedidos {
             Passo::Invocacoes => {
                 let lista = ler("result.summonMonsterList.summonMonsterInfo", &["summonMonsterId", "haveSummonMonster"]);
                 let tem = lista.iter().filter(|dados| dados[1].first().is_some_and(|tem| *tem > 0.0));
-                let treinos: Vec<_> = tem.filter_map(|dados| dados[0].first()).map(|id| Passo::Treino(*id)).collect();
-                self.fila.extend(treinos);
+                let minhas: Vec<u32> = tem.filter_map(|dados| dados[0].first()).map(|id| *id as u32).collect();
+                if self.treinos {
+                    self.fila.extend(minhas.iter().map(|id| Passo::Treino(f64::from(*id))));
+                }
+                // Uma lista vazia de tudo é o jogo que mudou, e não quem não tem nenhuma.
+                self.minhas = (!lista.is_empty()).then_some(minhas);
             }
             Passo::Treino(qual) => {
                 let campos = ["level", "blockList.block.blockId", "blockList.block.unlockFlag", "blockList.block.canUnlock"];
