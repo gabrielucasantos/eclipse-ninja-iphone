@@ -6,6 +6,7 @@ use crate::aplicar::{PAGINA_DO_APICE, VER};
 use crate::comp::alocar::extras::{DADOS_DA_PECA, Invocacao, Peca};
 use crate::comp::alocar::myoboku::{DADOS_DO_PONTO, Treino};
 use crate::comp::alocar::{Assistente, Recursos};
+use crate::comp::exame::Andar;
 use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, Ninja, TimeDoRanking, principal};
 use crate::jogo::{
     BOLSA, DADOS_DA_AJUDA, DADOS_DO_NINJA, DADOS_DOS_NOS, LISTA_DAS_TATICAS, LISTA_DOS_NINJAS, MODELO_DAS_TATICAS, MODELO_DOS_NINJAS,
@@ -87,6 +88,8 @@ enum Passo {
     Treino(f64),
     /// Um dos treinos do Monte Myoboku, pelo número dele.
     Myoboku(usize),
+    /// O andar do Teste Shinobi que o jogador disse; 0 é aquele em que ele está.
+    Exame(u32),
     PluginDoRanking,
     /// Quem está logo acima do jogador em poder.
     Geral,
@@ -138,6 +141,7 @@ pub struct Pedidos {
     acima: Vec<[f64; 4]>,
     times: Vec<TimeDoRanking>,
     pub apice: Option<Vec<(Ninja, u32)>>,
+    pub exame: Option<Andar>,
 }
 
 impl Pedidos {
@@ -173,7 +177,14 @@ impl Pedidos {
             acima: Vec::new(),
             times: Vec::new(),
             apice: None,
+            exame: None,
         }
+    }
+
+    /// Pede também o andar do Teste Shinobi; 0 é aquele em que o jogador está.
+    pub fn com_exame(mut self, andar: u32) -> Self {
+        self.fila.push_back(Passo::Exame(andar));
+        self
     }
 
     /// Pede também o que só a aba Stack usa.
@@ -201,6 +212,7 @@ impl Pedidos {
             Some(Passo::Pecas | Passo::Casas) => "Vendo seus equipamentos…",
             Some(Passo::Invocacoes | Passo::Treino(_)) => "Vendo suas invocações…",
             Some(Passo::Myoboku(_)) => "Vendo seu Monte Myoboku…",
+            Some(Passo::Exame(_)) => "Vendo o andar do Teste Shinobi…",
             Some(Passo::Apice) => "Vendo os ninjas do Teste do Ápice…",
             Some(Passo::Taticas | Passo::Talentos | Passo::TalentosDoApice | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
             _ => "Pedindo seus ninjas ao jogo…",
@@ -226,7 +238,7 @@ impl Pedidos {
                 Some(true) => self.guardar(player, &atual),
                 Some(false) => self.falhou(&atual.passo, "o jogo recusou"),
                 None => {
-                    let baixa = matches!(atual.passo, Passo::PluginDoRanking | Passo::Ajuda | Passo::Invocacoes | Passo::Myoboku(_));
+                    let baixa = matches!(atual.passo, Passo::PluginDoRanking | Passo::Ajuda | Passo::Invocacoes | Passo::Myoboku(_) | Passo::Exame(_));
                     let prazo = if baixa { PRAZO_DO_PLUGIN } else { PRAZO };
                     if agora.duration_since(atual.desde) < prazo {
                         self.atual = Some(atual);
@@ -346,6 +358,8 @@ impl Pedidos {
                 // Com o tipo 0 o jogo baixa o plugin e não pede nada ao servidor.
                 pedir(player, "rank.command::RequestRankDataCommand", &[numero(0.0), NO_SERVIDOR])
             }
+            // Sem atualizar a tela do teste. Mesmo com o andar dito, é o que faz o jogo carregar a lista deles.
+            Passo::Exame(_) => pedir(player, "exam.cmd::GetExamInfoCommand", &[Argument::Bool(false)]),
             Passo::Apice => pedir(player, "ninja.command::RequestFormationTroopCommand", &APICE),
             Passo::Geral => pedir(player, PLUGIN_DO_RANKING, &GERAL),
             Passo::Ranking => pedir(player, PLUGIN_DO_RANKING, &RANKING),
@@ -478,6 +492,24 @@ impl Pedidos {
                 if !time.ninjas.is_empty() {
                     self.times.push(time);
                 }
+            }
+            Passo::Exame(dito) => {
+                const DO_ANDAR: [&str; 2] = ["enemyIds", "battlePower"];
+                let mut numero = ler("data", &["currentLevel"]);
+                // Depois do último andar não há inimigos.
+                let mut andar = ler("levelData", &DO_ANDAR);
+                if *dito > 0 {
+                    numero = vec![vec![vec![f64::from(*dito)]]];
+                    andar = player.read_list("exam.conf::ExamConf", &format!("findLevelData({dito})"), &DO_ANDAR).unwrap_or_default();
+                }
+                let eu = player.read_list("base::ApplicationData", "singleton.selfInfo", &["battlePower"]).unwrap_or_default();
+                let valor = |lido: &[Dados], i: usize| lido.first().and_then(|dados| dados[i].first()).copied();
+                self.exame = valor(&numero, 0).map(|numero| Andar {
+                    numero: numero as u32,
+                    inimigos: andar.first().map_or(Vec::new(), |dados| dados[0].iter().map(|id| *id as u32).filter(|id| *id > 0).collect()),
+                    recomendado: valor(&andar, 1).unwrap_or(0.0),
+                    meu_poder: valor(&eu, 0).unwrap_or(0.0),
+                });
             }
             Passo::Apice => {
                 let mut todos: Vec<(Ninja, u32)> = Vec::new();
@@ -818,6 +850,28 @@ pub mod tests {
         assert!(tudo(&mut pedidos, &mut player, RAPIDO) <= PRAZO_DO_PLUGIN + RAPIDO);
         assert!(pedidos.myoboku.is_empty());
         assert_eq!(chamar(&mut player, "ouvintes(0)"), "0");
+    }
+
+    #[test]
+    fn ve_o_andar_do_exame_e_nada_mais() {
+        let player = jogo();
+        let mut player = player.lock().unwrap();
+        let ver = |player: &mut Player, andar: u32| {
+            let mut pedidos = Pedidos::novo(false, false, false, false).com_exame(andar);
+            tudo(&mut pedidos, player, RAPIDO);
+            pedidos.exame
+        };
+        let andar = ver(&mut player, 0).unwrap();
+        assert_eq!(andar, Andar { numero: 541, inimigos: vec![11_015_321, 11_011_701], recomendado: 1_800_000.0, meu_poder: 1_234_567.0 });
+        // O que ele disse vale mais que aquele em que está.
+        assert_eq!(ver(&mut player, 600).unwrap(), Andar { numero: 600, inimigos: vec![600, 11_011_701], recomendado: 6000.0, meu_poder: 1_234_567.0 });
+        assert!(ver(&mut player, 900).unwrap().inimigos.is_empty());
+        chamar(&mut player, "noAndar(701)");
+        assert_eq!(ver(&mut player, 0).unwrap(), Andar { numero: 701, inimigos: Vec::new(), recomendado: 0.0, meu_poder: 1_234_567.0 });
+        // Só a consulta, sem mexer na tela do teste.
+        assert_eq!(chamar(&mut player, "registro(0)"), "exame:false exame:false exame:false exame:false");
+        chamar(&mut player, "calar(4)");
+        assert_eq!(ver(&mut player, 600), None);
     }
 
     #[test]

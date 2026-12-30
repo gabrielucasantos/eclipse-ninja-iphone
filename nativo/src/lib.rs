@@ -522,12 +522,12 @@ pub extern "C" fn en_envios() -> u64 {
 }
 
 /// Começa a montar o melhor time com os ninjas do jogador; sai em `en_comp`. A aba é 0 Força, 1 Coração,
-/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking, 7 a raposa e 8 Stack; a patente, de 0 Genin a 5 Sábio, só
-/// conta no Ápice. Pede tudo de novo ao servidor. Pedir outra abandona a conta da anterior.
+/// 2 Vontade, 3 PvP, 4 Evoluir, 5 Teste do Ápice, 6 o padrão do ranking, 7 a raposa, 8 Stack e 9 o Teste Shinobi; a patente, de 0 Genin
+/// a 5 Sábio, só conta no Ápice, e no Teste Shinobi é o andar, ou 0 para aquele em que ele está. Pede tudo de novo ao servidor. Pedir outra abandona a conta da anterior.
 #[unsafe(no_mangle)]
 pub extern "C" fn en_montar_comp(aba: i32, patente: i32) {
     let aba = comp::Aba::nova(aba);
-    com_jogo(|jogo| jogo.pedir(aba));
+    com_jogo(|jogo| jogo.pedir(aba, patente.max(0) as u32));
     let mut comp = app().comp.lock().unwrap();
     *comp = (comp.0 + 1, Comp::Pedindo(aba, patente.max(0) as usize));
 }
@@ -545,10 +545,10 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
         return;
     };
     let conta = comp::Conta { patente, ..conta };
-    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, recursos, invocacoes: _, apice: _, patente: _, registro: _, em_luta } = &conta;
+    let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, recursos, invocacoes: _, apice: _, patente: _, exame, registro: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
-        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}, {} de perto com peças; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; peças: {}; joias: {}; invocações: {}; Myoboku: {:?}; em luta: {em_luta}",
+        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}, {} de perto com peças; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; peças: {}; joias: {}; invocações: {}; Myoboku: {:?}; Teste Shinobi: {exame:?}; em luta: {em_luta}",
         ninjas.len(),
         formacao.len(),
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),

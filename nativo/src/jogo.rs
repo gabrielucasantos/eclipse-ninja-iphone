@@ -7,6 +7,7 @@ use crate::comp::alocar::Recursos;
 use crate::comp::aprendizado::Aprendizado;
 use crate::comp::combate::Combate;
 use crate::comp::pacotes::Bolsa;
+use crate::comp::exame::Andar;
 use crate::comp::{Aba, Conta, Ninja, Talentos, Tatica, TimeDoRanking, principal};
 use crate::conta::{Conexao, Sessao, tunel};
 use crate::carregadores;
@@ -348,6 +349,7 @@ pub struct Jogo {
     detalhes: HashMap<u32, Dados>,
     /// Os ninjas do Teste do Ápice e o preço de cada um em fichas.
     apice: Option<Vec<(Ninja, u32)>>,
+    exame: Option<Andar>,
     /// Os números das invocações do jogador.
     invocacoes: Option<Vec<u32>>,
     /// Os times do ranking, da última vez que o app pediu.
@@ -705,7 +707,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, recursos, arquivo_dos_recursos, pedidos: None, detalhes: HashMap::new(), apice: None, invocacoes: None, ranking: None, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, recursos, arquivo_dos_recursos, pedidos: None, detalhes: HashMap::new(), apice: None, exame: None, invocacoes: None, ranking: None, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador, para esta aba. Vazio antes de entrar no mundo.
@@ -740,19 +742,23 @@ impl Jogo {
         self.anotador.esquecer_as_passadas(&mut player);
         drop(player);
         let ajudas = self.ajudas.clone().or_else(|| self.ajudas_guardadas());
-        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking.clone(), bolsa, recursos: self.recursos.clone(), invocacoes: self.invocacoes.clone(), apice: self.apice.clone(), patente: 0, registro: self.anotador.registro.clone(), em_luta: self.em_luta }
+        Conta { ninjas, formacao, talentos, taticas, ajudas, ranking: self.ranking.clone(), bolsa, recursos: self.recursos.clone(), invocacoes: self.invocacoes.clone(), apice: self.apice.clone(), patente: 0, exame: self.exame.clone(), registro: self.anotador.registro.clone(), em_luta: self.em_luta }
     }
 
     /// Começa a pedir ao servidor o que a melhor comp usa, sempre de novo. Continua em `andar_pedidos`.
-    pub fn pedir(&mut self, aba: Aba) {
+    /// `andar` só conta no Teste Shinobi; 0 é aquele em que o jogador está.
+    pub fn pedir(&mut self, aba: Aba, andar: u32) {
         // No meio de uma luta não dá para pedir, e vale o último visto.
         if !self.em_luta {
             self.ranking = None;
+            // Um andar velho daria o time errado.
+            self.exame = None;
         }
         let pedidos = Pedidos::novo(true, matches!(aba, Aba::Evoluir | Aba::Stack), aba.com_ranking(), aba == Aba::Apice);
         self.pedidos = Some(match aba {
             Aba::Stack => pedidos.com_stack(),
             Aba::Evoluir => pedidos.com_invocacoes(),
+            Aba::Exame => pedidos.com_exame(andar),
             _ => pedidos,
         });
     }
@@ -784,6 +790,7 @@ impl Jogo {
             ..antes
         });
         self.apice = pedidos.apice.take().or(self.apice.take());
+        self.exame = pedidos.exame.take().or(self.exame.take());
         self.invocacoes = pedidos.minhas.take().or(self.invocacoes.take());
         self.ranking = pedidos.times().or(self.ranking.take());
         None

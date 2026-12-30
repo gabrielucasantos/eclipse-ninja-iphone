@@ -35,6 +35,7 @@ pub mod aprendizado;
 pub mod combate;
 mod duelo;
 pub mod evoluir;
+pub mod exame;
 mod meta;
 pub mod pacotes;
 pub mod padrao;
@@ -56,6 +57,8 @@ pub enum Aba {
     Raposa,
     /// As metas de atributos que saem dos times do ranking.
     Stack,
+    /// O Teste Shinobi, no andar em que o jogador está.
+    Exame,
 }
 
 struct Regra {
@@ -117,6 +120,7 @@ impl Aba {
             6 => Self::Padrao,
             7 => Self::Raposa,
             8 => Self::Stack,
+            9 => Self::Exame,
             _ => Self::Forca,
         }
     }
@@ -129,7 +133,7 @@ impl Aba {
     /// A posição em `REGRAS` e em `Habilidade::rende`.
     fn indice(self) -> usize {
         match self {
-            Self::Evoluir | Self::Apice | Self::Padrao | Self::Stack => Self::Pvp as usize,
+            Self::Evoluir | Self::Apice | Self::Padrao | Self::Stack | Self::Exame => Self::Pvp as usize,
             Self::Raposa => REGRAS.len() - 1,
             _ => self as usize,
         }
@@ -952,8 +956,10 @@ pub struct Conta {
     pub invocacoes: Option<Vec<u32>>,
     /// Os ninjas que o Teste do Ápice empresta e o preço de cada um em fichas.
     pub apice: Option<Vec<(Ninja, u32)>>,
-    /// A patente escolhida no Teste do Ápice, de 0 (Genin) a 5 (Sábio).
+    /// A patente escolhida no Teste do Ápice, de 0 (Genin) a 5 (Sábio); no Teste Shinobi, o andar que o jogador disse, ou 0.
     pub patente: usize,
+    /// O andar do Teste Shinobi.
+    pub exame: Option<exame::Andar>,
     /// As lutas dele no PvP e no Teste do Ápice.
     pub registro: Registro,
     /// No meio de uma luta o app não pede nada ao servidor.
@@ -2306,6 +2312,9 @@ pub fn montar(
     if aba == Aba::Apice {
         return apice::montar(fichas, conta, desistiu);
     }
+    if aba == Aba::Exame {
+        return exame::montar(fichas, conta, desistiu);
+    }
     if aba == Aba::Padrao {
         return padrao::montar(fichas, &conta);
     }
@@ -2359,7 +2368,7 @@ fn preparar<'a>(
 ) -> Result<(Busca<'a>, Option<String>), String> {
     // Na aba Evoluir são várias buscas, e bastam mais curtas.
     let (voltas, aba) = if aba == Aba::Evoluir { (1, Aba::Pvp) } else { (PARTIDAS, aba) };
-    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, recursos: _, invocacoes: _, apice: _, patente: _, registro: _, em_luta } = conta;
+    let Conta { ninjas, formacao: _, talentos, taticas, ajudas, ranking, bolsa: _, recursos: _, invocacoes: _, apice: _, patente: _, exame: _, registro: _, em_luta } = conta;
     let tente = if em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
     let nivel = ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map_or(1, |ninja| ninja.nivel);
     let ninjas = &ninjas[..];
@@ -3830,6 +3839,32 @@ mod tests {
         let placar = sugestao.placar.unwrap();
         assert_eq!((placar.vitorias, placar.times.len(), placar.com_os_atributos), (3, 3, None));
         assert_eq!(placar.times[0].ninjas[1], "D");
+    }
+
+    #[test]
+    fn no_exame_o_time_e_para_o_andar() {
+        let ninjas: [(u32, &str, &[u32]); 7] =
+            [(10_000_101, "", &[]), (20, "A", &[2, 6]), (30, "B", &[3, 6]), (40, "C", &[4, 6]), (50, "D", &[6]), (900, "Vilão", &[1, 2]), (901, "Chefe", &[6])];
+        let fichas = com_vida(fichas(&HABILIDADES, &ninjas, &[6, 1, 6, 6]));
+        let no_andar = |inimigos: &[u32]| {
+            let andar = exame::Andar { numero: 541, inimigos: inimigos.to_vec(), recomendado: 2000.0, meu_poder: 1000.0 };
+            montar(&fichas, Conta { exame: Some(andar), ..conta(fortes(&[10_000_101, 20, 30, 40, 50])) }, Aba::Exame, &|| false)
+        };
+        // Há andares com um inimigo só, e um que falta nas fichas não derruba os outros.
+        for inimigos in [&[900, 901, 900, 901][..], &[901], &[900, 77]] {
+            let montagem = no_andar(inimigos).unwrap();
+            let sugestao = &montagem.sugestoes[0];
+            assert!(sugestao.ninjas.iter().all(|ninja| ninja.id < 900 || principal(ninja.id).is_some()));
+            assert!(sugestao.observacao.starts_with("Andar 541, contra ") && sugestao.observacao.contains("50% do recomendado"), "{}", sugestao.observacao);
+            assert!(!montagem.aviso.unwrap_or_default().contains("ranking"));
+        }
+        assert!(no_andar(&[]).unwrap_err().contains("todos os andares"));
+        // No meio de uma luta sobra o último andar visto: o de outro não serve.
+        let velho = exame::Andar { numero: 5, inimigos: vec![900], ..exame::Andar::default() };
+        let no_10 = montar(&fichas, Conta { exame: Some(velho), patente: 10, ..conta(fortes(&[10_000_101, 20, 30, 40, 50])) }, Aba::Exame, &|| false);
+        assert!(no_10.unwrap_err().contains("não mandou o andar"));
+        let sem = montar(&fichas, conta(fortes(&[10_000_101, 20, 30, 40, 50])), Aba::Exame, &|| false);
+        assert!(sem.unwrap_err().contains("não mandou o andar"));
     }
 
     #[test]

@@ -87,6 +87,7 @@ package base {
         private var ninjas:Object = {list: [], bag: {available: false}, storage: {available: false}};
         public function getModel(nome:String):Object { return nome == "ninja#0" ? ninjas : nome == "bag" ? BagModel.instance : null; }
         public static var nivel:int = 60;
+        public var selfInfo:Object = {battlePower: 1234567};
         // Como se o servidor já tivesse avisado de dois ninjas, que também marca a lista como pronta.
         public static function abrir(nivel:int):String {
             ApplicationData.nivel = nivel;
@@ -283,6 +284,32 @@ package user.command {
     }
 }
 
+package exam.conf {
+    public class ExamConf {
+        public static function findLevelData(andar:int):Object {
+            return andar > 700 ? null : {enemyIds: Vector.<uint>([andar, 11011701, 0, 0]), battlePower: 10 * andar};
+        }
+    }
+}
+
+package exam.cmd {
+    import com.tencent.morefun.framework.base.Command;
+
+    public class GetExamInfoCommand extends Command {
+        public static var andar:int = 541;
+        public var updateView:Boolean;
+        public var data:Object, levelData:Object;
+        public function GetExamInfoCommand(updateView:Boolean) { this.updateView = updateView; }
+        override public function nome():String { return "exame:" + updateView; }
+        // Depois do 700 o jogo não acha o andar. Os lugares sem inimigo vêm com 0.
+        override public function responder():void {
+            data = {currentLevel: andar};
+            if (andar <= 700) levelData = {enemyIds: Vector.<uint>([11015321, 11011701, 0, 0]), battlePower: 1800000};
+            finish();
+        }
+    }
+}
+
 package serverProto.frogPractice {
     public class ProtoFrogPracticeReq { public var chapterId:int, pageId:int, type:int = -1; }
 }
@@ -366,11 +393,14 @@ package {
     import rank.command.RequestRankDataCommand;
     import com.tencent.morefun.naruto.plugin.rank.command.RequestRankInfoCommand;
     import user.command.GetOtherUserInfoCommand;
+    import exam.cmd.GetExamInfoCommand;
+    import exam.conf.ExamConf;
 
     public class Principal extends MovieClip {
-        private static var usadas:Array = [NinjaModel, RequestNinjaListCommand, RequestNinjaDetailCommand, TacticQueryCommand, QueryNinjaAidCommand, RequestRankDataCommand, RequestRankInfoCommand, GetOtherUserInfoCommand, ProtoFrogPracticeReq, ProtoFrogPracticeRsp];
+        private static var usadas:Array = [NinjaModel, RequestNinjaListCommand, RequestNinjaDetailCommand, TacticQueryCommand, QueryNinjaAidCommand, RequestRankDataCommand, RequestRankInfoCommand, GetOtherUserInfoCommand, ProtoFrogPracticeReq, ProtoFrogPracticeRsp, ExamConf];
         public function Principal() { addEventListener(Event.ENTER_FRAME, function(_:Event):void { Servidor.atender(); }); }
         public static function registro(_:int):String { return Servidor.registro(0); }
+        public static function noAndar(andar:int):String { GetExamInfoCommand.andar = andar; return ""; }
         public static function calar(quantos:int):String { return Servidor.calar(quantos); }
         public static function abrir(nivel:int):String { return ApplicationData.abrir(nivel); }
         public static function ouvintes(_:int):String { return "" + ProtocalUtil.instance.ouvintes(); }

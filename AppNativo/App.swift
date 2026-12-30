@@ -986,6 +986,12 @@ private final class Aplicador {
         tela?.present(pergunta, animated: true)
     }
 
+    /// Tudo na formação normal, sem perguntar: quem chama já perguntou.
+    func aplicarTudo(_ sugestao: CompViewController.Sugestao) {
+        guard espera == nil, let time = sugestao.paraAplicar else { return }
+        aplicar(time, sugestao.paraOResto ?? "", nil)
+    }
+
     private func aplicar(_ time: String, _ resto: String, _ patente: Int?) {
         guard let tela else { return }
         en_aplicar(Int32(patente ?? -1), time, resto)
@@ -1127,20 +1133,20 @@ final class PainelViewController: UIViewController {
             pvp.widthAnchor.constraint(equalTo: meio.widthAnchor, multiplier: 1.55),
         ])
 
-        let botoes = zip(["Perseguição", "Esotérica", "Ataque Básico", "Kurama"], [CompViewController.Destino.forca, .mente, .vontade, .raposa]).map { nome, destino -> UIButton in
+        let botoes = zip(["Perseguição", "Esotérica", "Ataque Básico", "Kurama", "Teste Shinobi"], [CompViewController.Destino.forca, .mente, .vontade, .raposa, .exame]).map { nome, destino -> UIButton in
             let botao = Self.botaoLeve(nome, nil)
             botao.configuration?.attributedTitle = Self.negrito(nome, 11)
-            botao.configuration?.contentInsets = .init(top: 8, leading: 4, bottom: 8, trailing: 4)
+            botao.configuration?.contentInsets = .init(top: 6, leading: 4, bottom: 6, trailing: 4)
             botao.addAction(UIAction { [weak self] _ in self?.abrir(destino) }, for: .touchUpInside)
             return botao
         }
-        let fileiras = [botoes.prefix(2), botoes.suffix(2)].map { dois -> UIView in
+        let fileiras = [botoes[..<2], botoes[2..<4], botoes[4...]].map { dois -> UIView in
             let fileira = UIStackView(arrangedSubviews: Array(dois))
             fileira.spacing = 4
             fileira.distribution = .fillProportionally
             return fileira
         }
-        ilusao.mostrar([Self.apagada("Escolha onde vai lutar"), Self.folga()] + fileiras)
+        ilusao.mostrar([Self.folga()] + fileiras)
         arrumar()
         relogio = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] relogio in
             guard let self else { return relogio.invalidate() }
@@ -1911,7 +1917,7 @@ final class CompViewController: UIViewController {
     }
 
     /// O que a tela monta, na ordem de `opcoes`.
-    fileprivate enum Destino: Int { case forca, mente, vontade, pvp, evoluir, apice, raposa, stack }
+    fileprivate enum Destino: Int { case forca, mente, vontade, pvp, evoluir, apice, raposa, stack, exame }
 
     private static let opcoes = [
         Opcao(nome: "Ilusão de Perseguição", arquivo: "forca", simbolo: "link", sobre: "Ilusão Infinita"),
@@ -1922,6 +1928,7 @@ final class CompViewController: UIViewController {
         Opcao(nome: "Teste do Ápice", arquivo: "apice", simbolo: "crown.fill", sobre: "Um time por patente", aba: 5),
         Opcao(nome: "Evento Kurama", arquivo: "raposa", simbolo: "pawprint.fill", sobre: "Raposa de Nove Caudas", aba: 7),
         Opcao(nome: "Stack", arquivo: "stack", simbolo: "square.stack.3d.up.fill", sobre: "O que focar primeiro", aba: 8),
+        Opcao(nome: "Teste Shinobi", arquivo: "exame", simbolo: "building.columns.fill", sobre: "Para o seu andar", aba: 9),
     ]
     /// As patentes do Teste do Ápice, na ordem que `en_montar_comp` espera. Só a tocada é montada.
     private static let patentes = [("Genin", 14), ("Chunin", 17), ("Jonin", 20), ("Kage", 23), ("Super Kage", 26), ("Sábio", 30)].map {
@@ -1939,7 +1946,11 @@ final class CompViewController: UIViewController {
     private lazy var patentes = montarBotoes(CompViewController.patentes) { [weak self] qual in
         self?.montar(.apice, patente: qual)
     }
-    private lazy var outraPatente = botao("Outra patente", nil) { $0.perguntarAPatente() }
+    /// No Teste Shinobi, o andar.
+    private lazy var outraPatente = botao("Outra patente", nil) { $0.destino == .exame ? $0.perguntarOAndar() : $0.perguntarAPatente() }
+    /// O jogador já mandou aplicar assim que o time ficar pronto.
+    private var aplicarAoMontar = false
+    private var perguntou = false
     /// Vai e volta entre a comp do PvP e o que focar.
     private lazy var stack = botao("Stack", nil) { $0.montar($0.destino == .pvp ? .stack : .pvp) }
     private lazy var refazer = icone("Montar de novo", "arrow.clockwise") {
@@ -2050,6 +2061,8 @@ final class CompViewController: UIViewController {
             tudo.trailingAnchor.constraint(equalTo: area.trailingAnchor, constant: -8),
             tudo.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
+        // O andar é perguntado quando a tela aparece.
+        if destino == .exame { return limpar() }
         guard destino == .apice else { return montar(destino) }
         if let i = Self.patentes.firstIndex(where: { $0.nome == Self.patente }) { montar(.apice, patente: i) } else { perguntarAPatente() }
     }
@@ -2087,6 +2100,43 @@ final class CompViewController: UIViewController {
         return tudo
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard destino == .exame, !perguntou else { return }
+        perguntou = true
+        perguntarOAndar()
+    }
+
+    private func perguntarOAndar() {
+        // O de antes, se ainda estiver sendo montado, não entra no jogo por baixo da pergunta.
+        aplicarAoMontar = false
+        let pergunta = UIAlertController(
+            title: "Teste Shinobi",
+            message: "Em que andar você está? Vazio usa o andar que o jogo informar.\n\n“Montar e aplicar” troca formação, talentos, tática e itens. Se algo for cobrado, para na hora.",
+            preferredStyle: .alert)
+        pergunta.addTextField { campo in
+            campo.keyboardType = .numberPad
+            campo.placeholder = "Andar"
+        }
+        let comecar = { [weak self, weak pergunta] (aplica: Bool) in
+            guard let self else { return }
+            // Só um número muito grande não cabe: o motor diz que esse andar não existe.
+            let escrito = pergunta?.textFields?.first?.text ?? ""
+            let andar = escrito.isEmpty ? 0 : Int(Int32(escrito) ?? .max)
+            montar(.exame, patente: andar, deNovo: true)
+            aplicarAoMontar = aplica
+        }
+        let tudo = UIAlertAction(title: "Montar e aplicar", style: .default) { _ in comecar(true) }
+        pergunta.addAction(tudo)
+        pergunta.preferredAction = tudo
+        pergunta.addAction(UIAlertAction(title: "Só montar", style: .default) { _ in comecar(false) })
+        pergunta.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { [weak self] _ in
+            guard let self, folha == nil, espera?.isValid != true else { return }
+            if memoria.ultima("exame") == nil { dismiss(animated: true) } else { montar(.exame) }
+        })
+        present(pergunta, animated: true)
+    }
+
     private func perguntarAPatente() {
         limpar()
         patentes.isHidden = false
@@ -2110,10 +2160,12 @@ final class CompViewController: UIViewController {
         limpar()
         self.destino = destino
         qualPatente = patente
+        aplicarAoMontar = false
         escolhida = destino == .apice ? Self.patentes[patente] : Self.opcoes[destino.rawValue]
         nome.text = escolhida.nome
         rolagem.isHidden = false
-        outraPatente.isHidden = destino != .apice
+        outraPatente.isHidden = destino != .apice && destino != .exame
+        outraPatente.configuration?.attributedTitle = PainelViewController.negrito(destino == .exame ? "Outro andar" : "Outra patente", 13)
         stack.isHidden = destino != .pvp && destino != .stack
         stack.configuration?.attributedTitle = PainelViewController.negrito(destino == .pvp ? "Stack" : "PvP", 13)
         if destino == .apice { UserDefaults.standard.set(escolhida.nome, forKey: "patente") }
@@ -2155,6 +2207,8 @@ final class CompViewController: UIViewController {
 
     /// `nova` é o JSON da que acabou de chegar do motor.
     private func abrir(_ resposta: Resposta, nova: String? = nil) {
+        let aplica = aplicarAoMontar && nova != nil
+        aplicarAoMontar = false
         guard let montagem = resposta.montagem, !montagem.sugestoes.isEmpty || montagem.evolucao != nil || montagem.padrao != nil else {
             let erro = resposta.erro ?? "Não deu para montar os times."
             // Recarregar e falhar não some com a que já estava salva.
@@ -2184,6 +2238,7 @@ final class CompViewController: UIViewController {
         refazer.isHidden = false
         aplicar.isHidden = sugestaoAberta?.paraAplicar == nil
         mostrar()
+        if aplica, let sugestaoAberta { aplicador.aplicarTudo(sugestaoAberta) }
     }
 
     private func mostrar() {
