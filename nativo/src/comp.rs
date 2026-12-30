@@ -52,6 +52,8 @@ pub enum Aba {
     Padrao,
     /// O evento da raposa de nove caudas.
     Raposa,
+    /// As metas de atributos que saem dos times do ranking.
+    Stack,
 }
 
 struct Regra {
@@ -112,19 +114,20 @@ impl Aba {
             5 => Self::Apice,
             6 => Self::Padrao,
             7 => Self::Raposa,
+            8 => Self::Stack,
             _ => Self::Forca,
         }
     }
 
     /// Se precisa dos times do ranking.
     pub fn com_ranking(self) -> bool {
-        matches!(self, Self::Pvp | Self::Evoluir | Self::Padrao)
+        matches!(self, Self::Pvp | Self::Evoluir | Self::Padrao | Self::Stack)
     }
 
     /// A posição em `REGRAS` e em `Habilidade::rende`.
     fn indice(self) -> usize {
         match self {
-            Self::Evoluir | Self::Apice | Self::Padrao => Self::Pvp as usize,
+            Self::Evoluir | Self::Apice | Self::Padrao | Self::Stack => Self::Pvp as usize,
             Self::Raposa => REGRAS.len() - 1,
             _ => self as usize,
         }
@@ -2277,6 +2280,9 @@ pub fn montar(
     if aba == Aba::Padrao {
         return padrao::montar(fichas, &conta);
     }
+    if aba == Aba::Stack {
+        return padrao::montar(fichas, &conta).map(|montagem| Montagem { titulo: "Stack", ..montagem });
+    }
     let registro = conta.registro.clone();
     let trios = padrao::trios_dele(conta.ranking.as_deref().unwrap_or_default(), &conta.ninjas);
     let (mut busca, aviso) = preparar(fichas, conta, &[], aba, desistiu)?;
@@ -2732,7 +2738,7 @@ mod tests {
         assert_eq!(nomes(Aba::Forca).iter().filter(|nome| nome.starts_with('P')).count(), 3);
         assert_eq!(nomes(Aba::Coracao).iter().filter(|nome| nome.starts_with('E')).count(), 3);
         assert!(nomes(Aba::Vontade).contains(&"A1".to_owned()));
-        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|n| Aba::nova(n) as usize), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| Aba::nova(n) as usize), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
         // Quem troca de aba não espera a busca da outra.
         assert!(montar(&fichas, conta(meus(&ids)), Aba::Pvp, &|| true).is_err());
     }
@@ -3914,6 +3920,16 @@ mod tests {
         assert_eq!((padrao.trios[0].times, padrao.trios[0].no_topo, &padrao.trios[1].faltam[..]), (3, 1, &["D".to_owned()][..]));
         assert_eq!((&*padrao.principais, &*padrao.vezes[0].quem, &*padrao.vezes[0].onde), ("Azul 4", "A 4", "Fica na frente 4."));
         assert_eq!(padrao.vezes[3].quem, "Personagem principal 4");
+        // Com menos de 10 times não há meta; com 11, saem os percentis 50, 75 e 90 da soma.
+        assert!(padrao.stack.is_empty());
+        let com_fichas = |i: u32| {
+            let fichas = [20, 30, 40, 10_000_101].map(|id| Ninja { id, iniciativa: Some(f64::from(100 + i)), ..Ninja::default() });
+            TimeDoRanking { fichas: fichas.to_vec(), ..time(i + 1, [20, 30, 40], [2, 4, 7, 6]) }
+        };
+        let onze = Conta { ranking: Some((0..11).map(com_fichas).collect()), ..conta.clone() };
+        let stack = montar(&fichas, onze, Aba::Stack, &|| false).unwrap().padrao.unwrap().stack;
+        assert!(stack[0].onde.starts_with("Ranking: 420 / 430 / 436 (11 times)."), "{stack:#?}");
+        assert_eq!((stack.len(), &*stack[1].onde), (5, "1º ataque 105 / 108 / 109"));
         // Sem as casas ou sem o ranking não inventa nada.
         let sem = |ranking| montar(&fichas, Conta { ranking, ..conta.clone() }, Aba::Padrao, &|| false);
         let vazio = sem(Some(vec![sem_casas(vec![20, 30, 40]); 3])).unwrap().padrao.unwrap();

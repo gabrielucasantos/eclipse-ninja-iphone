@@ -8,6 +8,8 @@ const NINJAS: usize = 12;
 const TRIOS: usize = 5;
 /// Até que posição um time conta como dos melhores.
 const MELHORES: u32 = 10;
+/// Com menos times que isto, não há meta.
+const AMOSTRA: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Padrao {
@@ -23,6 +25,8 @@ pub struct Padrao {
     pub modelo: Vec<Membro>,
     pub sobre_o_modelo: String,
     pub sobre: String,
+    /// As metas de atributos que saem dos times do ranking, e onde o jogador está. Vazio com poucos times.
+    pub stack: Vec<Vez>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -118,6 +122,63 @@ pub(super) fn trios_dele(ranking: &[TimeDoRanking], ninjas: &[Ninja]) -> Vec<Tre
     trios_do(ranking).0.into_iter().filter_map(|(ids, _)| Tres::try_from(ids).ok()).filter(|ids| ids.iter().all(tem)).collect()
 }
 
+/// Os percentis 50, 75 e 90, interpolando entre os vizinhos.
+fn metas(mut valores: Vec<f64>) -> Option<[f64; 3]> {
+    if valores.len() < AMOSTRA {
+        return None;
+    }
+    valores.sort_by(f64::total_cmp);
+    Some([0.5, 0.75, 0.9].map(|parte| {
+        let posto = parte * (valores.len() - 1) as f64;
+        let (baixo, alto) = (valores[posto.floor() as usize], valores[posto.ceil() as usize]);
+        baixo + (alto - baixo) * posto.fract()
+    }))
+}
+
+fn tres_metas([media, bom, agressivo]: [f64; 3]) -> String {
+    format!("{media:.0} / {bom:.0} / {agressivo:.0}")
+}
+
+/// A soma do 1º ataque do time, e depois os atributos de quem age em cada vez. `meu` é o nome e o 1º ataque dos quatro
+/// do jogador.
+// shortcut: se o jogador está no ranking, o time dele entra na conta; tirar quando der para saber qual é.
+fn stack(vistos: &[Visto], meu: Option<Vec<(String, f64)>>) -> Vec<Vez> {
+    let ficha = |visto: &Visto, vez: usize| {
+        let id = visto.ordem[vez].0;
+        visto.time.fichas.iter().find(|ninja| ninja.id == id || principal(ninja.id) == Some(id)).cloned()
+    };
+    let somas: Vec<f64> = vistos.iter().filter_map(|visto| (0..TAMANHO_DO_TIME).map(|vez| ficha(visto, vez)?.iniciativa).sum()).collect();
+    let amostra = somas.len();
+    let mut linhas = Vec::new();
+    if let Some(time) = metas(somas.clone()) {
+        let mut onde = format!("Ranking: {} ({amostra} times).", tres_metas(time));
+        if let Some(meu) = meu {
+            let soma: f64 = meu.iter().map(|(_, iniciativa)| iniciativa).sum();
+            let atras = somas.iter().filter(|outra| **outra < soma).count();
+            let cada = meu.iter().map(|(nome, iniciativa)| format!("{nome} {iniciativa:.0}")).collect::<Vec<_>>().join(", ");
+            onde += &format!(" Você: {soma:.0} ({cada}), na frente de {:.0}% deles.", 100.0 * atras as f64 / amostra as f64);
+        }
+        linhas.push(Vez { quem: "1º ataque do time (soma)".into(), onde });
+    }
+    let atributos: [(&str, fn(&Ninja) -> Option<f64>); 5] = [
+        ("1º ataque", |n| n.iniciativa),
+        ("ataque", |n| n.ataque),
+        ("ninjutsu", |n| n.ninjutsu),
+        ("defesa", |n| n.defesa),
+        ("resistência", |n| n.resistencia),
+    ];
+    for vez in 0..TAMANHO_DO_TIME {
+        let partes: Vec<String> = atributos.iter().filter_map(|(nome, qual)| {
+            let valores = vistos.iter().filter_map(|visto| qual(&ficha(visto, vez)?)).collect();
+            Some(format!("{nome} {}", tres_metas(metas(valores)?)))
+        }).collect();
+        if !partes.is_empty() {
+            linhas.push(Vez { quem: format!("Quem age em {}º", vez + 1), onde: partes.join("; ") });
+        }
+    }
+    linhas
+}
+
 pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Result<Montagem, String> {
     let tente = if conta.em_luta { DEPOIS_DA_LUTA } else { DE_NOVO };
     let ranking = conta.ranking.as_deref().filter(|times| !times.is_empty());
@@ -204,6 +265,14 @@ pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Result<Montagem, String>
     if !abre.is_empty() {
         sobre += &format!(" Em {} de {} times, quem age primeiro é o ninja com mais iniciativa.", abre.iter().filter(|sim| **sim).count(), abre.len());
     }
+    // Os três da formação e o principal, só se o jogo mandou o 1º ataque dos quatro.
+    let dos_meus = conta.formacao.iter().copied().chain(conta.ninjas.iter().find(|ninja| principal(ninja.id).is_some()).map(|ninja| ninja.id));
+    let meu = dos_meus.map(|id| {
+        let iniciativa = conta.ninjas.iter().find(|ninja| ninja.id == id)?.iniciativa?;
+        let quem = if principal(id).is_some() { "Seu personagem".to_owned() } else { nome(id) };
+        Some((quem, iniciativa))
+    });
+    let meu = meu.collect::<Option<Vec<_>>>().filter(|meu| meu.len() == TAMANHO_DO_TIME);
     let topo = vistos.iter().filter(|visto| visto.no_topo()).count();
     let padrao = Padrao {
         times: ranking.len(),
@@ -214,6 +283,7 @@ pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Result<Montagem, String>
         modelo: modelo.collect(),
         sobre_o_modelo,
         sobre,
+        stack: stack(&vistos, meu),
     };
     let pesos = if topo > 0 { " Os 10 primeiros contam 3 vezes, até o 25º contam 2, e o resto 1." } else { "" };
     let aviso = format!("{} times do ranking.{pesos} Ser muito usado não prova que é o melhor: também conta ser fácil de conseguir.", ranking.len());

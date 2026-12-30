@@ -1832,9 +1832,11 @@ final class CompViewController: UIViewController {
         /// O time a copiar, na ordem de ação; vazio se o jogador não tem nenhum dos trios.
         let modelo: [Sugestao.Membro]
         let sobreOModelo, sobre: String
+        /// As metas de atributos do ranking; vazio com poucos times.
+        let stack: [Vez]
 
         enum CodingKeys: String, CodingKey {
-            case times, ninjas, vezes, trios, principais, modelo, sobre
+            case times, ninjas, vezes, trios, principais, modelo, sobre, stack
             case sobreOModelo = "sobre_o_modelo"
         }
     }
@@ -1861,7 +1863,7 @@ final class CompViewController: UIViewController {
     }
 
     /// O que a tela monta, na ordem de `opcoes`.
-    fileprivate enum Destino: Int { case forca, mente, vontade, pvp, padrao, evoluir, apice, raposa }
+    fileprivate enum Destino: Int { case forca, mente, vontade, pvp, padrao, evoluir, apice, raposa, stack }
 
     private static let opcoes = [
         Opcao(nome: "Ilusão de Perseguição", arquivo: "forca", simbolo: "link", sobre: "Ilusão Infinita"),
@@ -1872,6 +1874,7 @@ final class CompViewController: UIViewController {
         Opcao(nome: "Evoluir", arquivo: "evoluir", simbolo: "arrow.up.circle.fill", sobre: "O que buscar", aba: 4),
         Opcao(nome: "Teste do Ápice", arquivo: "apice", simbolo: "crown.fill", sobre: "Um time por patente", aba: 5),
         Opcao(nome: "Evento Kurama", arquivo: "raposa", simbolo: "pawprint.fill", sobre: "Raposa de Nove Caudas", aba: 7),
+        Opcao(nome: "Stack", arquivo: "stack", simbolo: "square.stack.3d.up.fill", sobre: "Metas de atributos", aba: 8),
     ]
     /// As patentes do Teste do Ápice, na ordem que `en_montar_comp` espera. Só a tocada é montada.
     private static let patentes = [("Genin", 14), ("Chunin", 17), ("Jonin", 20), ("Kage", 23), ("Super Kage", 26), ("Sábio", 30)].map {
@@ -1892,6 +1895,7 @@ final class CompViewController: UIViewController {
     private lazy var outraPatente = botao("Outra patente", nil) { $0.perguntarAPatente() }
     /// Vai e volta entre o time do jogador e o que o topo usa.
     private lazy var ranking = botao("Padrão do ranking", nil) { $0.montar($0.destino == .pvp ? .padrao : .pvp) }
+    private lazy var stack = botao("Stack", nil) { $0.montar(.stack) }
     private lazy var refazer = icone("Montar de novo", "arrow.clockwise") { $0.montar($0.destino, patente: $0.qualPatente, deNovo: true) }
     private let aplicar = PainelViewController.botaoCheio("Aplicar no jogo")
     private lazy var aplicador = Aplicador(self)
@@ -1914,7 +1918,7 @@ final class CompViewController: UIViewController {
     private var demora: String {
         escolhida.arquivo.hasPrefix("apice")
             ? "Testando times de \(escolhida.nome), \(escolhida.sobre.lowercased())…"
-            : escolhida.arquivo == "padrao" ? "Contando os times do ranking…" : "Montando os times com seus ninjas…"
+            : escolhida.arquivo == "padrao" || escolhida.arquivo == "stack" ? "Contando os times do ranking…" : "Montando os times com seus ninjas…"
     }
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
@@ -1964,7 +1968,7 @@ final class CompViewController: UIViewController {
             guard let self, let sugestao = self.sugestaoAberta else { return }
             aplicador.perguntar(sugestao, patente: destino == .apice ? qualPatente : nil)
         }, for: .touchUpInside)
-        let topo = UIStackView(arrangedSubviews: [voltar, outraPatente, ranking, escolha, nome, refazer, salvar, aplicar])
+        let topo = UIStackView(arrangedSubviews: [voltar, outraPatente, ranking, stack, escolha, nome, refazer, salvar, aplicar])
         topo.spacing = 8
         topo.alignment = .center
         topo.heightAnchor.constraint(equalToConstant: 42).isActive = true
@@ -2032,7 +2036,7 @@ final class CompViewController: UIViewController {
         folha?.removeFromSuperview()
         folha = nil
         sugestoes = []
-        [patentes, rolagem, outraPatente, ranking, refazer, salvar, aplicar, escolha].forEach { $0.isHidden = true }
+        [patentes, rolagem, outraPatente, ranking, stack, refazer, salvar, aplicar, escolha].forEach { $0.isHidden = true }
         escolha.removeAllSegments()
         nome.text = nil
         recado.isHidden = false
@@ -2047,8 +2051,9 @@ final class CompViewController: UIViewController {
         nome.text = escolhida.nome
         rolagem.isHidden = false
         outraPatente.isHidden = destino != .apice
-        ranking.isHidden = destino != .pvp && destino != .padrao
-        ranking.configuration?.attributedTitle = PainelViewController.negrito(destino == .padrao ? "Meu time" : "Padrão do ranking", 13)
+        ranking.isHidden = destino != .pvp && destino != .padrao && destino != .stack
+        stack.isHidden = destino != .pvp && destino != .padrao
+        ranking.configuration?.attributedTitle = PainelViewController.negrito(destino != .pvp ? "Meu time" : "Padrão do ranking", 13)
         if destino == .apice { UserDefaults.standard.set(escolhida.nome, forKey: "patente") }
         // O do Ápice muda a cada luta: é sempre montado de novo.
         if destino != .apice, !deNovo, let pronta = memoria.recente(escolhida.arquivo) { return abrir(pronta) }
@@ -2207,7 +2212,7 @@ final class CompViewController: UIViewController {
         let falta = #"{"nome": "Sasuke [Susano'o]", "retrato": "", "onde": "Age em 1º (4), 2º (3), 3º (1). Casa mais usada: na frente embaixo (2).", "tem": false, "times": 8, "no_topo": 6}"#
         let trio = #"{"ninjas": ["Kakuzu [Earth Grudge Fear]", "Itachi Uchiha [Susano'o]", "Sasuke [Susano'o]"], "times": 5, "no_topo": 3, "faltam": ["Sasuke [Susano'o]"]}"#
         let ordem = #"{"quem": "Kakuzu 16, Sasuke 4, Pain - Tendo 3", "onde": "Fica na frente 22, no meio 3."}"#
-        let padrao = #"{"times": 50, "ninjas": [\#(usado), \#(falta), \#(usado)], "vezes": [\#(ordem), \#(ordem), \#(ordem), \#(ordem)], "trios": [\#(trio)], "principais": "Crimson Fist 13, Scarlet Blaze 6", "modelo": [\#(ninjas.joined(separator: ","))], "sobre_o_modelo": "As casas são cópia do 9º do ranking, que usa a sua classe.", "sobre": "A coluna da frente age primeiro."}"#
+        let padrao = #"{"times": 50, "ninjas": [\#(usado), \#(falta), \#(usado)], "vezes": [\#(ordem), \#(ordem), \#(ordem), \#(ordem)], "trios": [\#(trio)], "principais": "Crimson Fist 13, Scarlet Blaze 6", "modelo": [\#(ninjas.joined(separator: ","))], "sobre_o_modelo": "As casas são cópia do 9º do ranking, que usa a sua classe.", "sobre": "A coluna da frente age primeiro.", "stack": [\#(ordem)]}"#
         if let padrao = try? JSONDecoder().decode(Padrao.self, from: Data(padrao.utf8)) {
             try? png(FolhaDaComp("Padrão do ranking", padrao, imagens: [:])).write(to: pasta.appendingPathComponent("comp-padrao.png"))
         }
@@ -2447,7 +2452,11 @@ private final class FolhaDaComp: UIView {
         self.imagens = imagens
         self.naTela = naTela
         super.init(frame: .zero)
-        montar(titulo, [modelo(padrao), ordem(padrao)], [usados(padrao), trios(padrao)])
+        if titulo == "Stack" {
+            montar(titulo, [metas(padrao)], [ordem(padrao)])
+        } else {
+            montar(titulo, [modelo(padrao), ordem(padrao)], [usados(padrao), trios(padrao)])
+        }
     }
 
     private func montar(_ titulo: String, _ aEsquerda: [UIView], _ aDireita: [UIView]) {
@@ -2559,6 +2568,15 @@ private final class FolhaDaComp: UIView {
             linha([numero(i + 1), coluna([letra(vez.quem, 11.5, peso: .bold), letra(vez.onde, 10, cor: Cor.apagada)], 1)])
         }
         return painel("Quem age em cada vez", [letra(padrao.sobre, 11)] + linhas)
+    }
+
+    private func metas(_ padrao: CompViewController.Padrao) -> UIView {
+        let linhas = padrao.stack.map { meta in
+            coluna([letra(meta.quem, 11.5, peso: .bold), letra(meta.onde, 10, cor: Cor.apagada)], 1)
+        }
+        let sobre = letra(linhas.isEmpty ? "Precisa de pelo menos 10 times do ranking com os atributos."
+            : "Cada trio de números: metade do ranking / 75% / 90%.", 11)
+        return painel("Stack", [sobre] + linhas)
     }
 
     private func usados(_ padrao: CompViewController.Padrao) -> UIView {
