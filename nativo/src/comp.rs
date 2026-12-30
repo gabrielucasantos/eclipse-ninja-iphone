@@ -3930,6 +3930,12 @@ mod tests {
         let stack = montar(&fichas, onze, Aba::Stack, &|| false).unwrap().padrao.unwrap().stack;
         assert!(stack[0].onde.starts_with("Ranking: 420 / 430 / 436 (11 times)."), "{stack:#?}");
         assert_eq!((stack.len(), &*stack[1].onde), (5, "1º ataque 105 / 108 / 109"));
+        // Com o time do jogador: onde ele está, quanto falta para passar mais cinco e o que upar em cada um.
+        let mut minha = Conta { ranking: Some((0..11).map(com_fichas).collect()), formacao: vec![20, 30, 40], ..conta.clone() };
+        minha.ninjas.iter_mut().for_each(|ninja| ninja.iniciativa = Some(102.0));
+        let stack = montar(&fichas, minha, Aba::Stack, &|| false).unwrap().padrao.unwrap().stack;
+        assert!(stack[0].onde.ends_with("na frente de 18% deles. Com +17 de 1º ataque você passa mais 5."), "{stack:#?}");
+        assert_eq!((stack.len(), &*stack[1].onde), (9, "Falta 1º ataque +6 (5%), contra o mesmo ninja no ranking."));
         // Sem as casas ou sem o ranking não inventa nada.
         let sem = |ranking| montar(&fichas, Conta { ranking, ..conta.clone() }, Aba::Padrao, &|| false);
         let vazio = sem(Some(vec![sem_casas(vec![20, 30, 40]); 3])).unwrap().padrao.unwrap();

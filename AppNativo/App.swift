@@ -2575,7 +2575,7 @@ private final class FolhaDaComp: UIView {
             coluna([letra(meta.quem, 11.5, peso: .bold), letra(meta.onde, 10, cor: Cor.apagada)], 1)
         }
         let sobre = letra(linhas.isEmpty ? "Precisa de pelo menos 10 times do ranking com os atributos."
-            : "Cada trio de números: metade do ranking / 75% / 90%.", 11)
+            : "Upar está em ordem: primeiro o ninja a que mais falta. Cada trio de números: metade do ranking / 75% / 90%.", 11)
         return painel("Stack", [sobre] + linhas)
     }
 
