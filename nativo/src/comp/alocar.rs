@@ -1,8 +1,10 @@
-//! Onde gastar os materiais para ganhar 1º ataque: a Ajuda Ninja e o Pergaminho Secreto. Os custos e os ganhos vêm das
+//! Onde gastar os materiais para ganhar 1º ataque: a Ajuda Ninja, o Pergaminho Secreto e os `extras`. Os custos e os ganhos vêm das
 //! tabelas do jogo; o que o jogador já tem, do que o jogo mostrou. Só aconselha: não gasta nada.
 
 use super::padrao::Vez;
 use super::*;
+
+pub mod extras;
 
 /// Os nós da Ajuda Ninja, os pergaminhos e as folhas deles, na ordem que `Tabelas::ler` espera.
 pub const ARQUIVOS: [&str; 3] =
@@ -66,6 +68,10 @@ const ESTUDO: [(&str, &str); 40] = [
 pub struct Recursos {
     pub ajuda: Vec<Assistente>,
     pub pergaminhos: Vec<Pergaminho>,
+    pub invocacoes: Vec<extras::Invocacao>,
+    pub pecas: Vec<extras::Peca>,
+    /// As joias e runas da bolsa: o número, a exp e quantas.
+    pub joias: Vec<(u32, u32, u32)>,
 }
 
 /// Um ninja liberado da Ajuda Ninja.
@@ -133,6 +139,8 @@ pub struct Tabelas {
     pergaminhos: HashMap<u32, (String, BTreeMap<u32, Nivel>)>,
     /// Páginas e moedas.
     folhas: HashMap<u32, BTreeMap<u32, Nivel>>,
+    /// Sem elas o resto ainda vale.
+    pub extras: Option<extras::Tabelas>,
 }
 
 impl Tabelas {
@@ -254,10 +262,12 @@ impl Caminho {
 
 /// Um trecho de um caminho: o número dele e o que custa e rende.
 type Trecho = (usize, Passo);
+/// O que fazer agora, o que fazer depois e o que sobra.
+type Alocado = (Vec<Trecho>, Vec<Trecho>, [u32; 3]);
 
 /// O melhor uso de `tem`, um trecho por vez, sempre o que mais rende pelo que gasta; e, com o que sobrar, o que mais
 /// rende pelo que falta juntar. No empate vale o primeiro caminho. Um material escasso pesa mais que um que sobra.
-fn alocar(caminhos: &[Caminho], tem: [u32; 3]) -> (Vec<Trecho>, Vec<Trecho>, [u32; 3]) {
+fn alocar(caminhos: &[Caminho], tem: [u32; 3]) -> Alocado {
     let valor = |custo: [u32; 3]| (0..3).map(|i| f64::from(custo[i]) / f64::from(tem[i].max(1))).sum::<f64>();
     let rende = |passo: &Passo, custo: [u32; 3]| f64::from(passo.ganho) / valor(custo);
     let melhor = |a: Option<(f64, usize, usize, Passo)>, b: (f64, usize, usize, Passo)| match a {
@@ -290,9 +300,31 @@ fn alocar(caminhos: &[Caminho], tem: [u32; 3]) -> (Vec<Trecho>, Vec<Trecho>, [u3
     (agora, depois.into_iter().map(|(_, i, _, passo)| (i, passo)).collect(), resta)
 }
 
-fn quantos(custo: [u32; 3]) -> String {
-    let partes = MATERIAIS.iter().zip(custo).filter(|(_, quantos)| *quantos > 0).map(|((_, nome), quantos)| format!("{quantos} {nome}"));
+fn quantos(custo: [u32; 3], nomes: &[&str; 3]) -> String {
+    let partes = nomes.iter().zip(custo).filter(|(_, quantos)| *quantos > 0).map(|(nome, quantos)| format!("{quantos} {nome}"));
     partes.collect::<Vec<_>>().join(", ")
+}
+
+/// As linhas de um sistema: no máximo `limites` do que já dá para fazer e do que falta juntar.
+fn escrever(linhas: &mut Vec<Vez>, sistema: &str, caminhos: &[Caminho], (agora, depois, sobra): &Alocado, nomes: &[&str; 3], atributo: &str, limites: (usize, usize)) {
+    for (i, (qual, passo)) in agora.iter().take(limites.0).enumerate() {
+        let moedas = if passo.moedas > 0 { format!(" e {} moedas", passo.moedas) } else { String::new() };
+        let onde = format!("Do {} ao {}: +{} de {atributo}. Gasta {}{moedas}.", caminhos[*qual].de, passo.ate, passo.ganho, quantos(passo.custo, nomes));
+        linhas.push(Vez { quem: format!("{}. {sistema}: {}", i + 1, caminhos[*qual].nome), onde });
+    }
+    let resto: Vec<u32> = agora.iter().skip(limites.0).map(|(_, passo)| passo.ganho).collect();
+    if !resto.is_empty() {
+        linhas.push(Vez { quem: format!("{sistema}: e mais {}", resto.len()), onde: format!("+{} de {atributo}. Gaste os de cima e monte de novo para ver.", resto.iter().sum::<u32>()) });
+    }
+    for (qual, passo) in depois.iter().take(limites.1) {
+        let onde = format!("Até o {}: +{} de {atributo}. Falta juntar {}.", passo.ate, passo.ganho, quantos(passo.falta(*sobra), nomes));
+        linhas.push(Vez { quem: format!("Depois, {sistema}: {}", caminhos[*qual].nome), onde });
+    }
+}
+
+fn na_bolsa(conta: &Conta, id: u32) -> u32 {
+    let itens = conta.bolsa.iter().flat_map(|bolsa| &bolsa.itens);
+    itens.filter(|(item, ..)| *item == id).map(|(_, quantos, _)| quantos).sum()
 }
 
 /// As linhas da aba Stack que dizem onde gastar.
@@ -302,33 +334,21 @@ pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Vec<Vez> {
         return vec![aviso("Sem as tabelas de custo", "O jogo não entregou os custos agora. Tente de novo mais tarde.")];
     };
     let mut linhas = Vec::new();
-    let itens = conta.bolsa.as_ref().map(|bolsa| &bolsa.itens);
-    if itens.is_none() {
+    if conta.bolsa.is_none() {
         linhas.push(aviso("Sua bolsa não veio", "Abra a bolsa no jogo e monte de novo: por enquanto a conta é como se ela estivesse vazia."));
     }
-    let tem = MATERIAIS.map(|(id, _)| itens.into_iter().flatten().filter(|(item, ..)| *item == id).map(|(_, quantos, _)| quantos).sum::<u32>());
+    let tem = MATERIAIS.map(|(id, _)| na_bolsa(conta, id));
     let caminhos = tabelas.caminhos(&conta.recursos, fichas);
     let (agora, depois, sobra) = alocar(&caminhos, tem);
-    let na_bolsa = MATERIAIS.iter().zip(tem).map(|((_, nome), quantos)| format!("{quantos} {nome}")).collect::<Vec<_>>().join(", ");
+    let materiais = MATERIAIS.iter().zip(tem).map(|((_, nome), quantos)| format!("{quantos} {nome}")).collect::<Vec<_>>().join(", ");
     let total: u32 = agora.iter().map(|(_, passo)| passo.ganho).sum();
     let resultado = if agora.is_empty() { "Nada que dê 1º ataque cabe nisso ainda.".to_owned() } else { format!("Gastando na ordem abaixo: +{total} de 1º ataque.") };
-    linhas.push(Vez { quem: "Com o que você tem".into(), onde: format!("{na_bolsa}. {resultado}") });
+    linhas.push(Vez { quem: "Com o que você tem".into(), onde: format!("{materiais}. {resultado}") });
     // Cada sistema gasta o seu material: as linhas de um não podem esconder as do outro.
+    let nomes = MATERIAIS.map(|(_, nome)| nome);
     for sistema in ["Ajuda Ninja", "Pergaminho"] {
-        let dele = |(qual, _): &&Trecho| caminhos[*qual].sistema == sistema;
-        for (i, (qual, passo)) in agora.iter().filter(dele).take(LINHAS).enumerate() {
-            let moedas = if passo.moedas > 0 { format!(" e {} moedas", passo.moedas) } else { String::new() };
-            let onde = format!("Do {} ao {}: +{} de 1º ataque. Gasta {}{moedas}.", caminhos[*qual].de, passo.ate, passo.ganho, quantos(passo.custo));
-            linhas.push(Vez { quem: format!("{}. {sistema}: {}", i + 1, caminhos[*qual].nome), onde });
-        }
-        let resto: Vec<u32> = agora.iter().filter(dele).skip(LINHAS).map(|(_, passo)| passo.ganho).collect();
-        if !resto.is_empty() {
-            linhas.push(Vez { quem: format!("{sistema}: e mais {}", resto.len()), onde: format!("+{} de 1º ataque. Gaste os de cima e monte de novo para ver.", resto.iter().sum::<u32>()) });
-        }
-        for (qual, passo) in depois.iter().filter(dele).take(PROXIMOS) {
-            let onde = format!("Até o {}: +{} de 1º ataque. Falta juntar {}.", passo.ate, passo.ganho, quantos(passo.falta(sobra)));
-            linhas.push(Vez { quem: format!("Depois, {sistema}: {}", caminhos[*qual].nome), onde });
-        }
+        let dele = |trechos: &[Trecho]| trechos.iter().filter(|(qual, _)| caminhos[*qual].sistema == sistema).cloned().collect::<Vec<_>>();
+        escrever(&mut linhas, sistema, &caminhos, &(dele(&agora), dele(&depois), sobra), &nomes, "1º ataque", (LINHAS, PROXIMOS));
     }
     if conta.recursos.ajuda.is_empty() {
         linhas.push(aviso("Ajuda Ninja", "Não deu para ler seus níveis. Abra uma vez a tela da Ajuda Ninja no jogo e monte de novo."));
@@ -341,22 +361,25 @@ pub(super) fn montar(fichas: &Fichas, conta: &Conta) -> Vec<Vez> {
     if conta.recursos.pergaminhos.is_empty() {
         linhas.push(aviso("Pergaminho Secreto", "Abra uma vez a tela do Pergaminho Secreto no jogo e monte de novo: o app só vê seus níveis por ela."));
     }
-    linhas.push(aviso("Fora da conta", "Caverna, Refino e Invocação ainda não entram."));
+    match &tabelas.extras {
+        Some(extras) => linhas.extend(extras::montar(extras, fichas, conta)),
+        None => linhas.push(aviso("Invocação, runas e magatamas", "O jogo não entregou as tabelas agora. Tente de novo mais tarde.")),
+    }
     linhas
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::Write;
 
-    fn fechar(texto: &str) -> Vec<u8> {
+    pub fn fechar(texto: &str) -> Vec<u8> {
         let mut fechado = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         fechado.write_all(texto.as_bytes()).unwrap();
         fechado.finish().unwrap()
     }
 
-    fn linha(campos: &[(&str, &str)]) -> String {
+    pub fn linha(campos: &[(&str, &str)]) -> String {
         let campos: String = campos.iter().map(|(nome, valor)| format!("\t\t<{nome}>{valor}</{nome}>\n")).collect();
         format!("\t<row>\n{campos}\t</row>\n")
     }
@@ -383,7 +406,7 @@ mod tests {
         Assistente { numero, nivel, abertos, custo }
     }
 
-    fn conta(bolsa: &[(u32, u32)], recursos: Recursos) -> Conta {
+    pub fn conta(bolsa: &[(u32, u32)], recursos: Recursos) -> Conta {
         let itens = bolsa.iter().map(|(id, quantos)| (*id, *quantos, String::new())).collect();
         Conta { bolsa: Some(pacotes::Bolsa { itens, cartas: Vec::new() }), recursos, ..Conta::default() }
     }
@@ -392,7 +415,7 @@ mod tests {
     fn gasta_primeiro_onde_rende_mais() {
         let fichas = Fichas { custos: Some(tabelas()), ..Fichas::default() };
         // O 1 está no fim do nível 1; o 2, no começo dele, onde cada poção rende mais.
-        let recursos = Recursos { ajuda: vec![assistente(1, 2, 0, 8), assistente(2, 1, 0, 3)], pergaminhos: Vec::new() };
+        let recursos = Recursos { ajuda: vec![assistente(1, 2, 0, 8), assistente(2, 1, 0, 3)], ..Recursos::default() };
         let linhas = montar(&fichas, &conta(&[(10_190_675, 7)], recursos.clone()));
         assert_eq!(linhas[1].onde, "Do nível 1 nó 0 ao nível 1 nó 2: +22 de 1º ataque. Gasta 6 Poções de Treino.");
         // Sobra uma poção: para os 50 do nível 2 faltam 15.
@@ -407,7 +430,7 @@ mod tests {
     fn o_estudo_desempata_os_pergaminhos() {
         let fichas = Fichas { custos: Some(tabelas()), ..Fichas::default() };
         let pergaminho = |id: u32, folha: u32| Pergaminho { id, nivel: 1, folhas: vec![(7, folha)] };
-        let de = |lista| conta(&[(10_190_903, 4), (10_190_904, 4)], Recursos { ajuda: Vec::new(), pergaminhos: lista });
+        let de = |lista| conta(&[(10_190_903, 4), (10_190_904, 4)], Recursos { pergaminhos: lista, ..Recursos::default() });
         let linhas = montar(&fichas, &de(vec![pergaminho(1_000_001, 1), pergaminho(1_000_002, 1)]));
         assert_eq!(linhas[1].quem, "1. Pergaminho: Arcane Mastery");
         assert_eq!(linhas[1].onde, "Do nível 1 ao nível 2: +18 de 1º ataque. Gasta 4 Páginas do Pergaminho, 4 Elixires de Mantra e 50000 moedas.");
@@ -420,7 +443,7 @@ mod tests {
     #[test]
     fn nao_inventa_quando_o_custo_nao_bate() {
         let fichas = Fichas { custos: Some(tabelas()), ..Fichas::default() };
-        let recursos = Recursos { ajuda: vec![assistente(1, 1, 0, 99), assistente(2, 2, 2, 0)], pergaminhos: Vec::new() };
+        let recursos = Recursos { ajuda: vec![assistente(1, 1, 0, 99), assistente(2, 2, 2, 0)], ..Recursos::default() };
         let linhas = montar(&fichas, &conta(&[(10_190_675, 100)], recursos));
         assert!(linhas[0].onde.contains("Nada que dê 1º ataque"), "{linhas:#?}");
         assert!(linhas.iter().any(|linha| linha.onde.starts_with("1 ninjas ficaram de fora")), "{linhas:#?}");
@@ -448,7 +471,7 @@ mod tests {
         let pergaminhos = tabelas.pergaminhos.keys().map(|id| Pergaminho { id: *id, nivel: 1, folhas: vec![(1_000_001, 1), (1_000_002, 1)] }).collect();
         let fichas = Fichas { custos: Some(tabelas), ..Fichas::default() };
         let inicio = std::time::Instant::now();
-        let linhas = montar(&fichas, &conta(&[(10_190_675, 60_000), (10_190_903, 9_000), (10_190_904, 5_000)], Recursos { ajuda, pergaminhos }));
+        let linhas = montar(&fichas, &conta(&[(10_190_675, 60_000), (10_190_903, 9_000), (10_190_904, 5_000)], Recursos { ajuda, pergaminhos, ..Recursos::default() }));
         println!("{:?} {linhas:#?}", inicio.elapsed());
     }
 }

@@ -2,6 +2,7 @@
 //! abrir as telas dele. São só consultas, uma de cada vez.
 
 use crate::aplicar::PAGINA_DO_APICE;
+use crate::comp::alocar::extras::{DADOS_DA_PECA, Invocacao, Peca};
 use crate::comp::alocar::{Assistente, Recursos};
 use crate::comp::{NIVEL_DA_AJUDA, NIVEL_DAS_TATICAS, Ninja, TimeDoRanking, principal};
 use crate::jogo::{
@@ -41,6 +42,9 @@ fn fichas_do_tempo(acaba: f64, agora: f64) -> u32 {
     ((acaba - agora) / UMA_FICHA).max(0.0) as u32
 }
 
+/// Onde o jogo guarda o treino de cada invocação que já consultou.
+const TREINOS: &str = "singleton.getModel('throughTheBeastModel').beastDevInfoDic";
+
 /// Com menos times que isso, o uso não diz nada.
 const TIMES_NO_MINIMO: usize = 3;
 
@@ -61,6 +65,12 @@ enum Passo {
     Ajuda,
     /// Os pacotes, os fragmentos e os materiais, para as abas Evoluir e Stack.
     Bolsa,
+    /// O que os ninjas usam, e as joias e runas da bolsa, para a aba Stack.
+    Pecas,
+    Joias,
+    /// As invocações do jogador, e o treino de uma delas.
+    Invocacoes,
+    Treino(f64),
     PluginDoRanking,
     Ranking,
     /// O time de um jogador do ranking: a posição dele e a identificação.
@@ -70,6 +80,11 @@ enum Passo {
 impl Passo {
     fn do_ranking(&self) -> bool {
         matches!(self, Self::PluginDoRanking | Self::Ranking | Self::Time(_))
+    }
+
+    /// Sem estes a comp sai do mesmo jeito.
+    fn dispensavel(&self) -> bool {
+        self.do_ranking() || matches!(self, Self::Bolsa | Self::Pecas | Self::Joias | Self::Invocacoes | Self::Treino(_))
     }
 }
 
@@ -95,6 +110,9 @@ pub struct Pedidos {
     pub ajudas: Option<Vec<(u32, u32)>>,
     /// Os mesmos, com os nós de atributos.
     pub nos: Option<Vec<Assistente>>,
+    pub pecas: Option<Vec<Peca>>,
+    pub joias: Option<Vec<(u32, u32, u32)>>,
+    pub invocacoes: Vec<Invocacao>,
     times: Vec<TimeDoRanking>,
     pub apice: Option<Vec<(Ninja, u32)>>,
     /// Se tudo o que é da conta do jogador respondeu.
@@ -124,10 +142,19 @@ impl Pedidos {
             detalhes: HashMap::new(),
             ajudas: None,
             nos: None,
+            pecas: None,
+            joias: None,
+            invocacoes: Vec::new(),
             times: Vec::new(),
             apice: None,
             completo: da_conta,
         }
+    }
+
+    /// Pede também o que só a aba Stack usa.
+    pub fn com_stack(mut self) -> Self {
+        self.fila.extend([Passo::Pecas, Passo::Joias, Passo::Invocacoes]);
+        self
     }
 
     pub fn andamento(&self) -> String {
@@ -138,7 +165,9 @@ impl Pedidos {
         }
         let texto = match self.atual.as_ref().map(|atual| &atual.passo).or(self.fila.front()) {
             Some(passo) if passo.do_ranking() => "Vendo os times do ranking…",
-            Some(Passo::Bolsa) => "Vendo a sua bolsa…",
+            Some(Passo::Bolsa | Passo::Joias) => "Vendo a sua bolsa…",
+            Some(Passo::Pecas) => "Vendo seus equipamentos…",
+            Some(Passo::Invocacoes | Passo::Treino(_)) => "Vendo suas invocações…",
             Some(Passo::Apice) => "Vendo os ninjas do Teste do Ápice…",
             Some(Passo::Taticas | Passo::Talentos | Passo::TalentosDoApice | Passo::Ajuda) => "Pedindo táticas, talentos e ajuda ninja…",
             _ => "Pedindo seus ninjas ao jogo…",
@@ -157,7 +186,7 @@ impl Pedidos {
                 Some(true) => self.guardar(player, &atual),
                 Some(false) => self.falhou(&atual.passo, "o jogo recusou"),
                 None => {
-                    let baixa = matches!(atual.passo, Passo::PluginDoRanking | Passo::Ajuda);
+                    let baixa = matches!(atual.passo, Passo::PluginDoRanking | Passo::Ajuda | Passo::Invocacoes);
                     let prazo = if baixa { PRAZO_DO_PLUGIN } else { PRAZO };
                     if agora.duration_since(atual.desde) < prazo {
                         self.atual = Some(atual);
@@ -167,6 +196,8 @@ impl Pedidos {
                     // Sem um, os outros times também não devem vir.
                     if atual.passo.do_ranking() {
                         self.fila.clear();
+                    } else if let Passo::Treino(_) = atual.passo {
+                        self.fila.retain(|passo| !matches!(passo, Passo::Treino(_)));
                     }
                 }
             }
@@ -199,7 +230,7 @@ impl Pedidos {
         // A identificação de outro jogador não vai para o relatório.
         let qual = if let Passo::Time(_) = passo { "Time".into() } else { format!("{passo:?}") };
         tracing::warn!("Pedido da comp: {qual}: {motivo}");
-        self.completo &= passo.do_ranking() || *passo == Passo::Bolsa;
+        self.completo &= passo.dispensavel();
     }
 
     fn comecar(&mut self, player: &mut Player, passo: &Passo) -> Inicio {
@@ -243,6 +274,13 @@ impl Pedidos {
                 Some(_) => Inicio::Pediu(None),
                 None => Inicio::Falhou,
             },
+            Passo::Pecas => pedir(player, "ninja.command::RequestNinjaPackageCommand", &[numero(1.0)]),
+            // O 4 são as joias e runas; do servidor.
+            Passo::Joias => pedir(player, "bag.command::GetBagTabDataCommand", &[numero(4.0), Argument::Bool(true)]),
+            Passo::Invocacoes => pedir(player, "throughTheBeast.command::ProtoGetAllSummonMonsterCmd", &[]),
+            Passo::Treino(qual) => {
+                pedir(player, "throughTheBeast.command::BeastDevQueryCommand", &[numero(*qual), Argument::Bool(false)])
+            }
             Passo::PluginDoRanking => {
                 if tem_o_plugin(player) {
                     return Inicio::Pulou;
@@ -296,6 +334,44 @@ impl Pedidos {
                 let lista = ler("rsp.ninjaList", &DADOS_DA_AJUDA);
                 self.ajudas = (!lista.is_empty()).then(|| ajudas_liberadas(&lista));
                 self.nos = self.ajudas.as_ref().map(|_| Recursos::da_ajuda(&ler("rsp.ninjaList", &DADOS_DOS_NOS)));
+            }
+            Passo::Pecas => {
+                let ninjas = ler("ninjas", &["id", "equipments.id"]);
+                let donos: Vec<u32> = ninjas.iter().flat_map(|dados| {
+                    let id = dados[0].first().map_or(0, |id| *id as u32);
+                    std::iter::repeat_n(id, dados[1].len())
+                }).collect();
+                let pecas = ler("ninjas.equipments", &DADOS_DA_PECA);
+                if donos.len() == pecas.len() {
+                    let pecas = donos.into_iter().zip(&pecas).map(|(dono, dados)| Peca::do_jogo(dono, dados));
+                    self.pecas = Some(pecas.filter(|peca| (1..=5).contains(&peca.lugar)).collect());
+                } else {
+                    tracing::warn!("Pedido da comp: {} peças para {} donos", pecas.len(), donos.len());
+                }
+            }
+            Passo::Joias => {
+                let numero = |dados: &Dados, i: usize| dados[i].first().map_or(0, |valor| *valor as u32);
+                let lista = ler("data", &["id", "exp", "num"]);
+                self.joias = Some(lista.iter().map(|dados| (numero(dados, 0), numero(dados, 1), numero(dados, 2))).collect());
+            }
+            Passo::Invocacoes => {
+                let lista = ler("result.summonMonsterList.summonMonsterInfo", &["summonMonsterId", "haveSummonMonster"]);
+                let tem = lista.iter().filter(|dados| dados[1].first().is_some_and(|tem| *tem > 0.0));
+                let treinos: Vec<_> = tem.filter_map(|dados| dados[0].first()).map(|id| Passo::Treino(*id)).collect();
+                self.fila.extend(treinos);
+            }
+            Passo::Treino(qual) => {
+                let campos = ["level", "blockList.block.blockId", "blockList.block.unlockFlag", "blockList.block.canUnlock"];
+                let lido = player.read_list(MODELO_DOS_NINJAS, &format!("{TREINOS}.{}", *qual as u32), &campos).unwrap_or_default();
+                if let Some(dados) = lido.first().filter(|dados| dados[1].len() == dados[2].len() && dados[1].len() == dados[3].len()) {
+                    let casas = |quais: &dyn Fn(usize) -> bool| dados[1].iter().enumerate().filter(|(i, _)| quais(*i)).map(|(_, id)| *id as u32).collect();
+                    self.invocacoes.push(Invocacao {
+                        id: *qual as u32,
+                        livro: dados[0].first().map_or(0, |livro| *livro as u32),
+                        feitas: casas(&|i| dados[2][i] > 0.0),
+                        prontas: casas(&|i| dados[2][i] <= 0.0 && dados[3][i] > 0.0),
+                    });
+                }
             }
             Passo::Ranking => {
                 let lista = ler("model.list", &["order", "key.uin", "key.roleId", "key.svrId", "level"]);

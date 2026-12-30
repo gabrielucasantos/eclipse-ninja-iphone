@@ -38,7 +38,7 @@ O Ruffle roda dentro do app, sem navegador.
   relatório, as linhas começam com "Autocombate:".
 - `nativo/src/comp/evoluir.rs`: os melhores ninjas que faltam para o PvP, a Ilusão e os chefes. A comp do PvP é a régua: os
   times do ranking são fortalecidos até ela vencer metade.
-- `AppNativo/aviso.wav`: o som dos avisos, um trecho da música de vitória do jogo (`btl_rslt.mp3`), mais baixo.
+- `AppNativo/aviso-alto.wav`: o som dos avisos, um trecho da música de vitória do jogo (`btl_rslt.mp3`), 15 dB mais alto.
 - O modo da raposa é a aba 7 de `comp.rs`: a comp conta as barreiras do Evento Kurama.
 - `AppNativo/`: telas, toque, teclado, som e medição.
 

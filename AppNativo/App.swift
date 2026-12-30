@@ -1383,6 +1383,7 @@ private final class Agenda {
     private static let antes: Double = 5 * 60
     /// O iOS guarda 64 avisos por app.
     private static let maximo = 60
+    private static let categoria = "evento"
     /// Fora da `Rede.unica`, que entrega ao motor tudo o que recebe.
     private let rede: URLSession = {
         let modo = URLSessionConfiguration.ephemeral
@@ -1433,6 +1434,13 @@ private final class Agenda {
 
     // MARK: Avisos
 
+    /// Com a pré-visualização oculta, o iOS trocaria o nome do evento por "Notificação".
+    func mostrarNomes() {
+        central.setNotificationCategories([UNNotificationCategory(
+            identifier: Self.categoria, actions: [], intentIdentifiers: [],
+            hiddenPreviewsBodyPlaceholder: "O evento está para abrir.", options: .hiddenPreviewsShowTitle)])
+    }
+
     /// Ao abrir o app: marca os avisos dos próximos dias, nos servidores em que ele escolheu algum.
     func renovarAvisos() {
         for onde in 0...1 where escolhidos.contains(where: { $0.hasPrefix("\(onde)|") }) { buscar(onde) { _ in } }
@@ -1478,8 +1486,9 @@ private final class Agenda {
                 guard quando > agora + 1, quando < evento.abre || chave == recem else { continue }
                 let aviso = UNMutableNotificationContent()
                 aviso.title = evento.nome
-                aviso.body = "\(onde == 0 ? "S1 — Origem" : "S2 — Penumbra"): abre às \(Self.relogio(evento.abre))"
-                aviso.sound = UNNotificationSound(named: UNNotificationSoundName("aviso.wav"))
+                aviso.body = "\(evento.nome) abre às \(Self.relogio(evento.abre)) no \(onde == 0 ? "S1 — Origem" : "S2 — Penumbra")."
+                aviso.categoryIdentifier = Self.categoria
+                aviso.sound = UNNotificationSound(named: UNNotificationSoundName("aviso-alto.wav"))
                 let gatilho = UNTimeIntervalNotificationTrigger(timeInterval: quando - agora, repeats: false)
                 pedidos.append((quando, UNNotificationRequest(identifier: identidade, content: aviso, trigger: gatilho)))
             }
@@ -3473,6 +3482,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             try? FileManager.default.removeItem(at: registro)
         }
         UNUserNotificationCenter.current().delegate = self
+        Agenda.unica.mostrarNomes()
         Rede.unica.iniciar()
         guard en_preparar(pasta.path, registro.path) else { fatalError("O motor não iniciou") }
 

@@ -549,7 +549,7 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
     let comp::Conta { ninjas, formacao, talentos, taticas, ajudas, ranking, bolsa, recursos, apice: _, patente: _, registro: _, em_luta } = &conta;
     let taticas = taticas.as_ref().map(|taticas| taticas.iter().map(comp::Tatica::resumo).collect::<Vec<_>>());
     tracing::warn!(
-        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; em luta: {em_luta}",
+        "Comp: {} ninjas, {} na formação, {} com atributos, {} despertos; talentos: {talentos:?}; táticas: {taticas:?}; ajuda: {ajudas:?}; times do ranking: {:?}; bolsa: {:?}; ajuda com nós: {}; pergaminhos: {}; peças: {}; joias: {}; invocações: {}; em luta: {em_luta}",
         ninjas.len(),
         formacao.len(),
         ninjas.iter().filter(|ninja| ninja.ataque.is_some()).count(),
@@ -557,7 +557,10 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
         ranking.as_ref().map(Vec::len),
         bolsa.as_ref().map(|bolsa| (bolsa.itens.len(), bolsa.cartas.len())),
         recursos.ajuda.len(),
-        recursos.pergaminhos.len()
+        recursos.pergaminhos.len(),
+        recursos.pecas.len(),
+        recursos.joias.len(),
+        recursos.invocacoes.len()
     );
     app.rede.spawn(async move {
         let resultado = async {
@@ -574,10 +577,13 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
                     da_bolsa.extend(publicacao.atender(caminho, 0).await.ok().flatten());
                 }
             }
-            let mut dos_custos = Vec::new();
+            let (mut dos_custos, mut dos_extras) = (Vec::new(), Vec::new());
             if aba == comp::Aba::Stack {
                 for caminho in comp::alocar::ARQUIVOS {
                     dos_custos.extend(publicacao.atender(caminho, 0).await.ok().flatten());
+                }
+                for caminho in comp::alocar::extras::ARQUIVOS {
+                    dos_extras.extend(publicacao.atender(caminho, 0).await.ok().flatten());
                 }
             }
             // A conta demora: fora das threads da rede.
@@ -595,6 +601,10 @@ fn montar_comp(aba: comp::Aba, patente: usize) {
                 if let [ajuda, pergaminhos, folhas] = &dos_custos[..] {
                     let custos = comp::alocar::Tabelas::ler([ajuda, pergaminhos, folhas]);
                     fichas.custos = custos.inspect_err(|e| tracing::warn!("Comp: sem os custos: {e}")).ok();
+                }
+                if let (Some(custos), [joias, invocacoes, livros, desenhos, casas, avancos]) = (&mut fichas.custos, &dos_extras[..]) {
+                    let extras = comp::alocar::extras::Tabelas::ler([joias, invocacoes, livros, desenhos, casas, avancos]);
+                    custos.extras = extras.inspect_err(|e| tracing::warn!("Comp: sem as joias e invocações: {e}")).ok();
                 }
                 let desistiu = || app.comp.lock().unwrap().0 != pedido;
                 comp::montar(&fichas, conta, aba, &desistiu)

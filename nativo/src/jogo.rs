@@ -341,6 +341,8 @@ pub struct Jogo {
     /// Os níveis da ajuda ninja e dos pergaminhos, para a aba Stack; vão para o arquivo quando mudam.
     recursos: Recursos,
     arquivo_dos_recursos: PathBuf,
+    /// Quando os equipamentos e as invocações responderam.
+    recursos_em: Option<Instant>,
     /// O que a melhor comp está pedindo ao servidor.
     pedidos: Option<Pedidos>,
     /// Os ninjas que vieram sem atributos na lista do jogo, pelo número de cada um na conta, e quando vieram.
@@ -705,7 +707,7 @@ impl Jogo {
             }
             player.fetch_root_movie(inicio.to_string(), Vec::new(), Box::new(|_| {}));
         }
-        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, recursos, arquivo_dos_recursos, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate: Combate::default() }, som))
+        Ok((Self { player, tarefas, antes: Instant::now(), teclado, conexao, publicacao, quadros: 0, logica: Duration::ZERO, desenho: Duration::ZERO, ritmo: (Instant::now(), 0, Duration::ZERO, Duration::ZERO), de_fundo: false, tamanho, nitidez: Nitidez::nova(tamanho.pontos, tamanho.altura), afastado: 1.0, em_luta: false, ultima_luta: Instant::now(), luta_aberta: false, anotador, aplicar: None, ajudas: None, ajudas_vistas: Instant::now(), arquivo_das_ajudas, recursos, arquivo_dos_recursos, recursos_em: None, pedidos: None, detalhes: HashMap::new(), apice: None, pedidos_em: None, arquivo_do_ranking, carregando: false, limpezas: 0, motivos: String::new(), acumulo: Instant::now(), busca: Instant::now(), paradas: Instant::now(), soltas: 0, proposta: 0.0, esperando: None, voltas: 0, volta: Instant::now(), travadas: Travadas::default(), combate: Combate::default() }, som))
     }
 
     /// O que o jogo já recebeu do servidor sobre o jogador, para esta aba. Vazio antes de entrar no mundo.
@@ -746,7 +748,9 @@ impl Jogo {
     /// Começa a pedir ao servidor o que falta para a melhor comp. Continua em `andar_pedidos`.
     pub fn pedir(&mut self, aba: Aba) {
         let vale = self.pedidos_em.is_some_and(|quando| quando.elapsed() < VALIDADE_DOS_PEDIDOS);
-        self.pedidos = Some(Pedidos::novo(!vale, matches!(aba, Aba::Evoluir | Aba::Stack), aba.com_ranking() && self.ranking_guardado().is_none(), aba == Aba::Apice));
+        let pedidos = Pedidos::novo(!vale, matches!(aba, Aba::Evoluir | Aba::Stack), aba.com_ranking() && self.ranking_guardado().is_none(), aba == Aba::Apice);
+        let em_dia = self.recursos_em.is_some_and(|quando| quando.elapsed() < VALIDADE_DOS_PEDIDOS);
+        self.pedidos = Some(if aba == Aba::Stack && !em_dia { pedidos.com_stack() } else { pedidos });
     }
 
     /// Nada quando os pedidos acabaram; antes, o que está fazendo. No meio de uma luta não pede nada.
@@ -765,6 +769,17 @@ impl Jogo {
         if let Some(ajuda) = pedidos.nos.take() {
             self.trocar_recursos(Recursos { ajuda, ..self.recursos.clone() });
         }
+        let invocacoes = std::mem::take(&mut pedidos.invocacoes);
+        if pedidos.pecas.is_some() && pedidos.joias.is_some() && !invocacoes.is_empty() {
+            self.recursos_em = Some(Instant::now());
+        }
+        let antes = self.recursos.clone();
+        self.trocar_recursos(Recursos {
+            pecas: pedidos.pecas.take().unwrap_or(antes.pecas),
+            joias: pedidos.joias.take().unwrap_or(antes.joias),
+            invocacoes: if invocacoes.is_empty() { antes.invocacoes } else { invocacoes },
+            ..antes
+        });
         self.apice = pedidos.apice.take().or(self.apice.take());
         if pedidos.completo {
             self.pedidos_em = Some(Instant::now());
@@ -799,6 +814,7 @@ impl Jogo {
         self.trocar_recursos(Recursos {
             ajuda: nos.unwrap_or_else(|| self.recursos.ajuda.clone()),
             pergaminhos: pergaminhos.unwrap_or_else(|| self.recursos.pergaminhos.clone()),
+            ..self.recursos.clone()
         });
         if let Some((lista, _)) = lista {
             self.trocar_ajudas(ajudas_liberadas(&lista));
@@ -808,7 +824,7 @@ impl Jogo {
     fn trocar_recursos(&mut self, recursos: Recursos) {
         if self.recursos != recursos {
             if let Err(e) = std::fs::write(&self.arquivo_dos_recursos, serde_json::json!(recursos).to_string()) {
-                tracing::error!("Não guardou os níveis da ajuda e dos pergaminhos: {e}");
+                tracing::error!("Não guardou o que o jogador já evoluiu: {e}");
             }
             self.recursos = recursos;
         }
